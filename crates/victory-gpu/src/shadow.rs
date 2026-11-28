@@ -107,7 +107,9 @@ pub(crate) struct Shadow {
     place: Option<(windows::Win32::Graphics::Direct3D12::ID3D12Heap, u64)>,
     /// Bytes of this copy whose GPU-visible side is system memory because no
     /// device-local side was made, and why ([crate::residency::Fallback]);
-    /// counted in [crate::residency] while the copy lives.
+    /// counted in [crate::residency] while the copy lives. The number is the
+    /// copy's allocation size (rounded up to the copy machinery's 64 KiB where
+    /// it rounds); a view's own copy counts the length asked for.
     fallback: (u64, crate::residency::Fallback),
     /// With [`by_address`]: how many bytes of its lifetime cap this copy holds.
     address_card: u64,
@@ -417,16 +419,21 @@ fn card_for(size: u64) -> Result<CardSide, crate::residency::Fallback> {
     match card_room_for(size) {
         Ok(buffer) => Ok(CardSide::Vram(buffer)),
         Err(why) => {
-            if !card_all() || size >= 1 << 30 {
+            if !card_all() || size >= 1 << 30 || !cards() {
                 return Err(why);
             }
             // Two sides all the same, the card's in the PC's memory.
-            let host = host().ok_or(crate::residency::Fallback::HostUnavailable)?;
-            if !cards() || !host.card_ready() {
+            let Some(host) = host() else {
+                return Err(crate::residency::Fallback::HostUnavailable);
+            };
+            if !host.card_ready() {
                 return Err(crate::residency::Fallback::HostUnavailable);
             }
-            let (buffer, _) =
-                host.shared_buffer(size).ok_or(crate::residency::Fallback::AllocationFailed)?;
+            let Some((buffer, _)) = host.shared_buffer(size) else {
+                // The copy stays single-sided staging, as before: the reason it
+                // has no card side is still the refusal, not this failure.
+                return Err(why);
+            };
             CARD_BYTES[0].fetch_add(size, Ordering::Relaxed);
             Ok(CardSide::Ram(buffer, why))
         }
@@ -570,12 +577,17 @@ fn window_card_for(size: u64) -> Result<CardSide, crate::residency::Fallback> {
                 return Err(why);
             }
             // Two sides all the same, the card's in the PC's memory.
-            let host = host().ok_or(crate::residency::Fallback::HostUnavailable)?;
+            let Some(host) = host() else {
+                return Err(crate::residency::Fallback::HostUnavailable);
+            };
             if !host.card_ready() {
                 return Err(crate::residency::Fallback::HostUnavailable);
             }
-            let (buffer, _) =
-                host.shared_buffer(size).ok_or(crate::residency::Fallback::AllocationFailed)?;
+            let Some((buffer, _)) = host.shared_buffer(size) else {
+                // As in `card_for`: the work is single-sided staging either way,
+                // and the reason no card side was made is the refusal.
+                return Err(why);
+            };
             WINDOW_CARD_BYTES.fetch_add(size, Ordering::Relaxed);
             Ok(CardSide::Ram(buffer, why))
         }
@@ -6111,6 +6123,26 @@ mod window_tests {
         assert!(reserve_cap(&used, 2, 5));
         assert_eq!(used.load(Ordering::Relaxed), 5);
         assert!(!reserve_cap(&used, u64::MAX, 5), "no overflow");
+    }
+
+    /// A by-address copy's cap is given back when the copy goes: the release
+    /// lives in `Shadow::drop`, not in the caller.
+    #[test]
+    fn the_by_address_cap_is_given_back_when_a_copy_goes() {
+        let host = crate::host::host().expect("a D3D12 device (WARP is enough)");
+        let (buffer, data) = host.shared_buffer_now(1 << 16).expect("a shared buffer");
+        // SAFETY: a live buffer of 64 KiB with its mapping.
+        let gpu = unsafe { buffer.GetGPUVirtualAddress() };
+        let mut shadow = super::Shadow::new(buffer, data, gpu, 0, 1 << 16);
+        let before = super::ADDRESS_CARD_USED.load(std::sync::atomic::Ordering::Relaxed);
+        shadow.address_card = 1 << 16;
+        super::ADDRESS_CARD_USED.fetch_add(1 << 16, std::sync::atomic::Ordering::Relaxed);
+        drop(shadow);
+        assert_eq!(
+            super::ADDRESS_CARD_USED.load(std::sync::atomic::Ordering::Relaxed),
+            before,
+            "the copy's lifetime cap comes back when it goes"
+        );
     }
 
     /// An ask that may take any window takes the longest that holds all of

@@ -1,4 +1,6 @@
-//! Host-memory admission for speculative texture work and reusable upload storage.
+//! Host-memory admission for speculative texture work and reusable upload storage,
+//! and the placement ledger: which heap class the API reports for the host buffers
+//! the layer creates, and which copies had to stay in system memory.</br>
 use std::sync::OnceLock;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use windows_sys::Win32::System::SystemInformation::{GlobalMemoryStatusEx, MEMORYSTATUSEX};
@@ -337,9 +339,15 @@ pub(crate) fn placement_line(memory: Option<[[u64; 4]; 2]>) {
         Fallback::SwitchOff,
         Fallback::ViewCopy,
     ];
-    let report = std::env::var_os("VICTORY_MEMORY_REPORT").is_some_and(|v| v != "0");
+    // `VICTORY_MEMORY_REPORT=0` silences the line; =1 forces it when no copy is
+    // in system memory; unset prints it only while such a copy is alive.
+    let asked = std::env::var_os("VICTORY_MEMORY_REPORT");
+    if asked.as_deref().is_some_and(|v| v == "0") {
+        return;
+    }
+    let forced = asked.is_some();
     let live_bytes: u64 = ORDER.iter().map(|r| FALLBACK_LIVE[r.index()][1].load(Ordering::Relaxed)).sum();
-    if !report && live_bytes == 0 {
+    if !forced && live_bytes == 0 {
         return;
     }
     let (mut live_count, mut total_count, mut total_bytes) = (0u64, 0u64, 0u64);
@@ -374,13 +382,14 @@ pub(crate) fn placement_line(memory: Option<[[u64; 4]; 2]>) {
         }
         None => (0, 0, 0, 0),
     };
+    let (live_mb, total_mb) = (live_bytes >> 20, total_bytes >> 20);
     let detail = if reasons.is_empty() { String::new() } else { format!(": {reasons}") };
     tracing::info!(
-        "memory placement: host buffers made since the start, as the API reports them: device-local {dl_n} ({dl_mb} MB), \
-         CPU-visible {cv_n} ({cv_mb} MB), staging {up_n} ({up_mb} MB), readback {rb_n} ({rb_mb} MB), \
-         CPU-mapped VRAM {mv_n} ({mv_mb} MB), other {ot_n} ({ot_mb} MB); copies whose GPU-visible side is system memory, \
-         alive {live_count} ({live_bytes} MB){detail}, {total_count} ({total_bytes} MB) made since the start; \
-         DXGI local {local_used}/{local_budget} MB, shared {shared_used}/{shared_budget} MB"
+        "memory placement: host buffers the copy and transfer machinery made since the start, as the API reports them: \
+         device-local {dl_n} ({dl_mb} MB), CPU-visible {cv_n} ({cv_mb} MB), staging {up_n} ({up_mb} MB), \
+         readback {rb_n} ({rb_mb} MB), CPU-mapped VRAM {mv_n} ({mv_mb} MB), other {ot_n} ({ot_mb} MB); copies whose \
+         GPU-visible side is system memory, alive {live_count} ({live_mb} MB){detail}, {total_count} ({total_mb} MB) \
+         made since the start; DXGI local {local_used}/{local_budget} MB, shared {shared_used}/{shared_budget} MB"
     );
 }
 

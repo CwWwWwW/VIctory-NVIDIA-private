@@ -223,11 +223,15 @@ placement policy, the transfer machinery or the rendering paths was changed.
 - every copy that has no device-local side is counted while it lives and when it goes, with the
   reason: budget line, byte cap, allocation failure, host compare unavailable, not eligible
   (size thresholds / 1 GiB), switch off, or a view's own bytes (`ViewCopy`);
-- one line every five seconds (`VICTORY_MEMORY_REPORT=1` forces it even with no fallbacks) reports
-  the created bytes by API-reported class, the live fallback copies and their reasons, and the
-  DXGI LOCAL and NON_LOCAL budget/usage groups side by side, so the layer's own counters can be
-  compared with what the system accounts. Nothing is claimed about physical residency: heap class
-  and DXGI usage are the API's report, not a per-resource residency query.
+- one line every five seconds reports the host buffers the copy and transfer machinery made
+  since the start by API-reported class, the copies currently living in system memory with their
+  reasons, and the DXGI LOCAL and NON_LOCAL budget/usage groups. The class figures are cumulative
+  creation totals, not live bytes, and cover buffers only: textures, render targets, depth
+  resources, descriptor heaps and the swap chain are not in this ledger. `VICTORY_MEMORY_REPORT=1`
+  forces the line when no fallback is alive; `=0` silences it. Only the live fallback bytes and the
+  existing live card-side counters (`shadow::card_stats`, `live_span_bytes`) can be read against
+  DXGI usage; the class totals cannot. Nothing here is a per-resource residency query: the heap
+  class and DXGI usage are the API's report, not proof of physical placement.
 
 This is the measurement base for Phase 3; it is why the code now says which side a copy has.
 
@@ -258,8 +262,9 @@ VRAM is not reserved in the texture queue's accounting, so changing it without h
 texture starvation. The GPU→CPU channels of 6.5 stay in system memory (small, one-way, polled once
 a frame) and are documented as the justified exception; the audit did not establish that moving
 them to VRAM plus a readback is safe without hardware. No room test is added for render targets,
-depth and twins (6.7): refusing them changes what the title renders, so the placement line's
-tracked-vs-DXGI numbers are what will show whether the process overshoots its budget. No Evict,
+depth and twins (6.7): refusing them changes what the title renders; whether the whole process (textures, render
+targets and driver memory included) stays inside its budget is observable through DXGI usage and,
+on hardware, GPUView/ETW, not from this ledger's class totals. No Evict,
 SetResidencyPriority or reservation API is added: there is no evidence of OS paging to act on, and
 evicting resources a submission may name is a known device-loss hazard (6.9 stays in place).
 

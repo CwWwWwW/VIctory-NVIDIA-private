@@ -12207,9 +12207,9 @@ mod placement_tests {
     /// system-memory side, the two staging kinds, and device-local memory.
     #[test]
     fn host_buffers_land_in_the_heap_the_api_reports() {
-        let Some(host) = crate::host::host() else {
-            return;
-        };
+        // WARP is enough for this and windows-latest provides it; a run without
+        // any D3D12 device should be a failure here, not a silent pass.
+        let host = crate::host::host().expect("a D3D12 device for the heap-class test");
         let (shared, _) = host.shared_buffer_now(4096).expect("a shared buffer");
         assert_eq!(crate::residency::class_of(&shared), HeapClass::CpuVisible);
         let (upload, _) = host.upload_buffer(4096).expect("an upload buffer");
