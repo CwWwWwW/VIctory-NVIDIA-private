@@ -113,6 +113,11 @@ pub(crate) struct Shadow {
     fallback: (u64, crate::residency::Fallback),
     /// With [`by_address`]: how many bytes of its lifetime cap this copy holds.
     address_card: u64,
+    /// How many bytes of [`WINDOW_CARD_BYTES`] this copy added; given back by
+    /// `Drop`. Only a device-local side is counted there: a window or by-address
+    /// copy that fell back to system memory does not consume the window VRAM
+    /// budget (it is counted in [`crate::residency`] instead).
+    window_card: u64,
 }
 
 /// What a copy in the card's memory ([`cards`]) has beside the buffer
@@ -3007,14 +3012,15 @@ impl Drop for Shadow {
             CARD_BYTES[0].fetch_sub(self.width(), Ordering::Relaxed);
         }
         if let Some(card) = &mut self.card {
-            if window {
-                WINDOW_CARD_BYTES.fetch_sub(card.size, Ordering::Relaxed);
-            } else {
+            if !window {
                 CARD_BYTES[0].fetch_sub(card.size, Ordering::Relaxed);
             }
             if card.before.get_mut().unwrap_or_else(|e| e.into_inner()).is_some() {
                 CARD_BYTES[1].fetch_sub(card_hash_bytes(card.size), Ordering::Relaxed);
             }
+        }
+        if self.window_card != 0 {
+            WINDOW_CARD_BYTES.fetch_sub(self.window_card, Ordering::Relaxed);
         }
     }
 }
@@ -3508,6 +3514,7 @@ impl Shadow {
             place: None,
             fallback: (0, crate::residency::Fallback::ViewCopy),
             address_card: 0,
+            window_card: 0,
         }
     }
 
@@ -5811,8 +5818,12 @@ pub(crate) fn by_address(start: u64, len: u64) -> Option<Arc<Shadow>> {
     };
     crate::host::name(&staging, || format!("title memory {start:#x}+{len:#x} by address, the CPU's side"));
     crate::host::name(&buffer, || format!("title memory {start:#x}+{len:#x} by address"));
-    // (Counted down with the windows' on the card when it goes.)
-    WINDOW_CARD_BYTES.fetch_add(len, Ordering::Relaxed);
+    // Only a device-local side consumes the window VRAM budget
+    // (`WINDOW_CARD_BYTES`); a fallback is system memory and lives in the
+    // placement ledger instead. Both are given back by `Shadow::drop`.
+    if on_card_there {
+        WINDOW_CARD_BYTES.fetch_add(len, Ordering::Relaxed);
+    }
     // SAFETY: a live buffer.
     let gpu = unsafe { buffer.GetGPUVirtualAddress() };
     let mut shadow = Shadow::new(buffer, data, gpu, start, len);
@@ -5821,6 +5832,7 @@ pub(crate) fn by_address(start: u64, len: u64) -> Option<Arc<Shadow>> {
     shadow.card = Some(Card::new(staging, len));
     if on_card_there {
         shadow.address_card = len;
+        shadow.window_card = len;
     } else {
         shadow.fallback = (len, why);
         crate::residency::fallback_add(len, why);
@@ -5904,16 +5916,21 @@ fn loose(address: u64, end: u64, unsized_ask: bool, any: bool) -> Option<Arc<Sha
     // With room for windows on the card (`window_card_most`): shaders get a
     // buffer there, and the one just made is the CPU's side. Refused, the window
     // stays single-sided in system memory: counted in `crate::residency`.
-    let (buffer, card, fallback) = match window_card_for(len) {
+    let (buffer, card, fallback, window_card) = match window_card_for(len) {
         Ok(CardSide::Vram(on_card)) => {
             crate::host::name(&on_card, || format!("title memory {start:#x}+{len:#x} on the card"));
-            (on_card, Some(Card::new(staging, len)), (0, crate::residency::Fallback::ViewCopy))
+            (
+                on_card,
+                Some(Card::new(staging, len)),
+                (0, crate::residency::Fallback::ViewCopy),
+                len,
+            )
         }
         Ok(CardSide::Ram(on_card, why)) => {
             crate::host::name(&on_card, || format!("title memory {start:#x}+{len:#x} in the PC's memory"));
-            (on_card, Some(Card::new(staging, len)), (len, why))
+            (on_card, Some(Card::new(staging, len)), (len, why), 0)
         }
-        Err(why) => (staging, None, (len, why)),
+        Err(why) => (staging, None, (len, why), 0),
     };
     // SAFETY: a live buffer.
     let gpu = unsafe { buffer.GetGPUVirtualAddress() };
@@ -5926,6 +5943,7 @@ fn loose(address: u64, end: u64, unsized_ask: bool, any: bool) -> Option<Arc<Sha
     shadow.window = true;
     shadow.card = card;
     shadow.fallback = fallback;
+    shadow.window_card = window_card;
     if fallback.0 != 0 {
         crate::residency::fallback_add(fallback.0, fallback.1);
     }
@@ -6142,6 +6160,27 @@ mod window_tests {
             super::ADDRESS_CARD_USED.load(std::sync::atomic::Ordering::Relaxed),
             before,
             "the copy's lifetime cap comes back when it goes"
+        );
+    }
+
+    /// A window's device-local side leaves the window VRAM budget when the copy
+    /// goes, and a system-memory fallback never took any of it.
+    #[test]
+    fn a_window_side_is_given_back_when_the_copy_goes() {
+        let host = crate::host::host().expect("a D3D12 device (WARP is enough)");
+        let (buffer, data) = host.shared_buffer_now(1 << 16).expect("a shared buffer");
+        // SAFETY: a live buffer of 64 KiB with its mapping.
+        let gpu = unsafe { buffer.GetGPUVirtualAddress() };
+        let mut shadow = super::Shadow::new(buffer, data, gpu, 0, 1 << 16);
+        let before = super::WINDOW_CARD_BYTES.load(std::sync::atomic::Ordering::Relaxed);
+        shadow.window = true;
+        shadow.window_card = 1 << 16;
+        super::WINDOW_CARD_BYTES.fetch_add(1 << 16, std::sync::atomic::Ordering::Relaxed);
+        drop(shadow);
+        assert_eq!(
+            super::WINDOW_CARD_BYTES.load(std::sync::atomic::Ordering::Relaxed),
+            before,
+            "the window's card side count comes back when it goes"
         );
     }
 
