@@ -1,0 +1,29 @@
+name: CI memory probe
+
+# Temporary workflow used only from the CwWwWwW fork's ci/* validation branches.
+# It is never part of a pull request to trustno1-coder/VIctory-NVIDIA.
+
+on:
+  push:
+    branches:
+      - "ci/**"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  test:
+    runs-on: windows-latest
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v5
+      - run: rustup toolchain install
+      - uses: Swatinem/rust-cache@v2
+      - name: Build check (workspace, all targets, all features)
+        run: cargo check --workspace --all-targets --all-features --locked
+      - name: Tests (workspace)
+        run: cargo test --workspace --locked
