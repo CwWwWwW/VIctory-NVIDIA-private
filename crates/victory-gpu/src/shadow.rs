@@ -105,6 +105,12 @@ pub(crate) struct Shadow {
     /// and the bytes from the buffer's first byte to `start` (the heap
     /// begins on a 64 KiB line; a title buffer need not).
     place: Option<(windows::Win32::Graphics::Direct3D12::ID3D12Heap, u64)>,
+    /// Bytes of this copy whose GPU-visible side is system memory because no
+    /// device-local side was made, and why ([crate::residency::Fallback]);
+    /// counted in [crate::residency] while the copy lives.
+    fallback: (u64, crate::residency::Fallback),
+    /// With [`by_address`]: how many bytes of its lifetime cap this copy holds.
+    address_card: u64,
 }
 
 /// What a copy in the card's memory ([`cards`]) has beside the buffer
@@ -134,6 +140,29 @@ struct Card {
     me: std::sync::OnceLock<std::sync::Weak<Shadow>>,
     /// The buffers' bytes (the title buffer's, rounded up to 64 KiB).
     size: u64,
+}
+
+impl Card {
+    /// A copy's two sides: `staging` is the CPU's side it is made with.
+    fn new(staging: ID3D12Resource, size: u64) -> Card {
+        Card {
+            staging,
+            before: Mutex::default(),
+            dirty: Mutex::default(),
+            sent: Mutex::default(),
+            touched: Default::default(),
+            me: std::sync::OnceLock::new(),
+            size,
+        }
+    }
+}
+
+/// The side shaders see of a copy: a buffer in the card's own memory, or (with
+/// `VICTORY_CARD_ALL` / `VICTORY_WINDOWS_OWN`) a second system-memory buffer
+/// when the card had no room, with the reason no card side was made.
+enum CardSide {
+    Vram(ID3D12Resource),
+    Ram(ID3D12Resource, crate::residency::Fallback),
 }
 
 /// Whether the host copies of big title buffers are in the card's own
@@ -379,23 +408,29 @@ pub(crate) fn card_hash_bytes(size: u64) -> u64 {
     (size / PIECE as u64 + 2) * 16
 }
 
-/// A buffer of `size` bytes in the card's memory for a title buffer's
-/// copy, if the copy is to be there: [`cards`] is on, the size is within
-/// [`card_limits`] and below 1 GiB (the compare counts in 32 bits), and the
-/// host has what it takes (`Host::card_ready`).
-fn card_for(size: u64) -> Option<ID3D12Resource> {
-    let there = card_room_for(size);
-    if there.is_some() || !card_all() || size >= 1 << 30 {
-        return there;
+/// The side shaders see for a title buffer's copy of `size` bytes, if it is to
+/// have one: [`cards`] is on, the size is within [`card_limits`] and below
+/// 1 GiB (the compare counts in 32 bits), and the host has what it takes
+/// (`Host::card_ready`). `Err` is why not: the copy then stays single-sided in
+/// system memory, counted in [`crate::residency`] by the caller.
+fn card_for(size: u64) -> Result<CardSide, crate::residency::Fallback> {
+    match card_room_for(size) {
+        Ok(buffer) => Ok(CardSide::Vram(buffer)),
+        Err(why) => {
+            if !card_all() || size >= 1 << 30 {
+                return Err(why);
+            }
+            // Two sides all the same, the card's in the PC's memory.
+            let host = host().ok_or(crate::residency::Fallback::HostUnavailable)?;
+            if !cards() || !host.card_ready() {
+                return Err(crate::residency::Fallback::HostUnavailable);
+            }
+            let (buffer, _) =
+                host.shared_buffer(size).ok_or(crate::residency::Fallback::AllocationFailed)?;
+            CARD_BYTES[0].fetch_add(size, Ordering::Relaxed);
+            Ok(CardSide::Ram(buffer, why))
+        }
     }
-    // Two sides all the same, the card's in the PC's memory.
-    let host = host()?;
-    if !cards() || !host.card_ready() {
-        return None;
-    }
-    let (buffer, _) = host.shared_buffer(size)?;
-    CARD_BYTES[0].fetch_add(size, Ordering::Relaxed);
-    Some(buffer)
 }
 
 /// Whether every title buffer's copy has two sides, however small
@@ -413,17 +448,20 @@ fn card_all() -> bool {
 }
 
 /// [`card_for`] in the card's own memory.
-fn card_room_for(size: u64) -> Option<ID3D12Resource> {
+fn card_room_for(size: u64) -> Result<ID3D12Resource, crate::residency::Fallback> {
+    use crate::residency::Fallback;
     if !cards() {
-        return None;
+        return Err(Fallback::SwitchOff);
     }
     let (least, most) = card_limits();
     if size < least || size >= 1 << 30 {
-        return None;
+        return Err(Fallback::NotEligible);
     }
-    let host = host()?;
+    let Some(host) = host() else {
+        return Err(Fallback::HostUnavailable);
+    };
     if !host.card_ready() {
-        return None;
+        return Err(Fallback::HostUnavailable);
     }
     crate::ahead::want_card();
     // Only while the card has room: with this copy on it, a fifth of the
@@ -458,19 +496,21 @@ fn card_room_for(size: u64) -> Option<ID3D12Resource> {
                 crate::frame::current()
             );
         }
-        return None;
+        return Err(Fallback::Budget);
     }
     if CARD_BYTES[0].fetch_add(size, Ordering::Relaxed) + size > most {
         CARD_BYTES[0].fetch_sub(size, Ordering::Relaxed);
-        return None;
+        return Err(Fallback::Cap);
     }
     // (one made ahead, if it is of that size and one is in store: `crate::ahead`)
     let ahead = if size == crate::ahead::SIZE { crate::ahead::card() } else { None };
-    let buffer = ahead.or_else(|| host.uav_buffer(size));
-    if buffer.is_none() {
-        CARD_BYTES[0].fetch_sub(size, Ordering::Relaxed);
+    match ahead.or_else(|| host.uav_buffer(size)) {
+        Some(buffer) => Ok(buffer),
+        None => {
+            CARD_BYTES[0].fetch_sub(size, Ordering::Relaxed);
+            Err(Fallback::AllocationFailed)
+        }
     }
-    buffer
 }
 
 /// The most bytes of windows outside buffers whose copies go to the card's
@@ -520,21 +560,26 @@ fn default_window_card_mb(local_vram_budget: Option<u64>) -> u64 {
 /// Bytes alive of windows' card sides ([`window_card_most`]).
 static WINDOW_CARD_BYTES: AtomicU64 = AtomicU64::new(0);
 
-/// A buffer in the card's memory for a window of `size` bytes, if it is to
-/// be there ([`window_card_most`]).
-fn window_card_for(size: u64) -> Option<ID3D12Resource> {
-    let there = window_room_for(size);
-    if there.is_some() || !windows_own() || !cards() {
-        return there;
+/// The side shaders see for a window of `size` bytes, if it is to have one
+/// ([`window_card_most`]); `Err` is why not.
+fn window_card_for(size: u64) -> Result<CardSide, crate::residency::Fallback> {
+    match window_room_for(size) {
+        Ok(buffer) => Ok(CardSide::Vram(buffer)),
+        Err(why) => {
+            if !windows_own() || !cards() {
+                return Err(why);
+            }
+            // Two sides all the same, the card's in the PC's memory.
+            let host = host().ok_or(crate::residency::Fallback::HostUnavailable)?;
+            if !host.card_ready() {
+                return Err(crate::residency::Fallback::HostUnavailable);
+            }
+            let (buffer, _) =
+                host.shared_buffer(size).ok_or(crate::residency::Fallback::AllocationFailed)?;
+            WINDOW_CARD_BYTES.fetch_add(size, Ordering::Relaxed);
+            Ok(CardSide::Ram(buffer, why))
+        }
     }
-    // Two sides all the same, the card's in the PC's memory.
-    let host = host()?;
-    if !host.card_ready() {
-        return None;
-    }
-    let (buffer, _) = host.shared_buffer(size)?;
-    WINDOW_CARD_BYTES.fetch_add(size, Ordering::Relaxed);
-    Some(buffer)
 }
 
 /// The most bytes of windows outside buffers that lie in the card's memory
@@ -593,29 +638,34 @@ fn windows_own() -> bool {
 }
 
 /// [`window_card_for`] in the card's own memory.
-fn window_room_for(size: u64) -> Option<ID3D12Resource> {
+fn window_room_for(size: u64) -> Result<ID3D12Resource, crate::residency::Fallback> {
+    use crate::residency::Fallback;
     let most = window_card_most();
     if most == 0 || !cards() {
-        return None;
+        return Err(Fallback::SwitchOff);
     }
-    let host = host()?;
+    let Some(host) = host() else {
+        return Err(Fallback::HostUnavailable);
+    };
     if !host.card_ready() {
-        return None;
+        return Err(Fallback::HostUnavailable);
     }
     if let Some([budget, used, ..]) = host.video_memory()
         && used + size > budget / 10 * 8
     {
-        return None;
+        return Err(Fallback::Budget);
     }
     if WINDOW_CARD_BYTES.fetch_add(size, Ordering::Relaxed) + size > most {
         WINDOW_CARD_BYTES.fetch_sub(size, Ordering::Relaxed);
-        return None;
+        return Err(Fallback::Cap);
     }
-    let buffer = host.uav_buffer(size);
-    if buffer.is_none() {
-        WINDOW_CARD_BYTES.fetch_sub(size, Ordering::Relaxed);
+    match host.uav_buffer(size) {
+        Some(buffer) => Ok(buffer),
+        None => {
+            WINDOW_CARD_BYTES.fetch_sub(size, Ordering::Relaxed);
+            Err(Fallback::AllocationFailed)
+        }
     }
-    buffer
 }
 
 /// What went up, by send: its number, and the offsets, in order and joined
@@ -2906,12 +2956,31 @@ mod merge_tests {
 /// snapshot still holds) and the bytes of title memory they copy.
 static LIVE: [std::sync::atomic::AtomicU64; 2] = [const { std::sync::atomic::AtomicU64::new(0) }; 2];
 
+/// Bytes of by-address copies currently counted against their lifetime cap
+/// (`VICTORY_MEMORY_CARD_MB`), given back when the copy goes.
+static ADDRESS_CARD_USED: AtomicU64 = AtomicU64::new(0);
+
+/// Takes `len` bytes of the cap `most` that `used` counts, if they fit; never
+/// takes part of it.
+fn reserve_cap(used: &AtomicU64, len: u64, most: u64) -> bool {
+    used.fetch_update(Ordering::Relaxed, Ordering::Relaxed, |used| {
+        used.checked_add(len).filter(|&n| n <= most)
+    })
+    .is_ok()
+}
+
 impl Drop for Shadow {
     fn drop(&mut self) {
         if self.place.is_some() {
             // Never counted with the copies (`Shadow::placed`).
             crate::inplace::gone(self.window, self.len);
             return;
+        }
+        if self.fallback.0 != 0 {
+            crate::residency::fallback_freed(self.fallback.0, self.fallback.1);
+        }
+        if self.address_card != 0 {
+            ADDRESS_CARD_USED.fetch_sub(self.address_card, Ordering::Relaxed);
         }
         LIVE[0].fetch_sub(1, Ordering::Relaxed);
         LIVE[1].fetch_sub(self.len, Ordering::Relaxed);
@@ -3425,6 +3494,8 @@ impl Shadow {
             wc: AtomicU8::new(0),
             mapped: false,
             place: None,
+            fallback: (0, crate::residency::Fallback::ViewCopy),
+            address_card: 0,
         }
     }
 
@@ -5479,30 +5550,26 @@ fn lookup(address: u64, len: u64, any: bool) -> Option<Arc<Shadow>> {
             entry.shadow = Some(Arc::new(shadow));
             return entry.shadow.clone();
         }
-        let (buffer, data) = host()?.shared_buffer(size)?;
-        crate::host::name(&buffer, || format!("title buffer {:#x}+{len:#x}", key.0));
+        let (staging, data) = host()?.shared_buffer(size)?;
+        crate::host::name(&staging, || format!("title buffer {:#x}+{len:#x}", key.0));
         // A big one, with `cards`: shaders get a buffer in the card's own
-        // memory, and the one just made is the CPU's side.
-        let (buffer, card) = match card_for(size) {
-            Some(on_card) => {
+        // memory, and the one just made is the CPU's side. Refused, the copy
+        // stays single-sided in system memory: counted in `crate::residency`.
+        let (buffer, card, fallback) = match card_for(size) {
+            Ok(CardSide::Vram(on_card)) => {
                 crate::host::name(&on_card, || format!("title buffer {:#x}+{len:#x} on the card", key.0));
                 tracing::info!(
                     start = format_args!("{:#x}", key.0),
                     len,
                     "a buffer's host copy is in the card's memory"
                 );
-                let card = Card {
-                    staging: buffer,
-                    before: Mutex::default(),
-                    dirty: Mutex::default(),
-                    sent: Mutex::default(),
-                touched: Default::default(),
-                me: std::sync::OnceLock::new(),
-                    size,
-                };
-                (on_card, Some(card))
+                (on_card, Some(Card::new(staging, size)), (0, crate::residency::Fallback::ViewCopy))
             }
-            None => (buffer, None),
+            Ok(CardSide::Ram(on_card, why)) => {
+                crate::host::name(&on_card, || format!("title buffer {:#x}+{len:#x} in the PC's memory", key.0));
+                (on_card, Some(Card::new(staging, size)), (size, why))
+            }
+            Err(why) => (staging, None, (size, why)),
         };
         // SAFETY: a live buffer.
         let gpu = unsafe { buffer.GetGPUVirtualAddress() };
@@ -5521,6 +5588,10 @@ fn lookup(address: u64, len: u64, any: bool) -> Option<Arc<Shadow>> {
         }
         let mut shadow = Shadow::new(buffer, data, gpu, key.0, len);
         shadow.card = card;
+        shadow.fallback = fallback;
+        if fallback.0 != 0 {
+            crate::residency::fallback_add(fallback.0, fallback.1);
+        }
         let shadow = Arc::new(shadow);
         if shadow.card.is_some() {
             carded(&shadow);
@@ -5693,20 +5764,35 @@ pub(crate) fn by_address(start: u64, len: u64) -> Option<Arc<Shadow>> {
     }
     // At most so much on the card's own memory (4 GiB unless
     // `VICTORY_MEMORY_CARD_MB` says otherwise), and while it has room; past
-    // that the side shaders see is in the PC's memory.
+    // that the side shaders see is in the PC's memory. The cap is taken only
+    // when the copy fits and given back when it goes ([`Shadow::drop`]).
     static MOST: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
-    static USED: AtomicU64 = AtomicU64::new(0);
     let most = *MOST.get_or_init(|| {
         let mb = std::env::var("VICTORY_MEMORY_CARD_MB").ok().and_then(|v| v.trim().parse::<u64>().ok());
         mb.unwrap_or(4096) << 20
     });
     let room = host.video_memory().is_none_or(|[budget, used, ..]| used + len < budget / 100 * 97);
     let (staging, data) = host.shared_buffer(len)?;
-    let on_card = if room && USED.fetch_add(len, Ordering::Relaxed) + len <= most {
-        host.uav_buffer(len)
+    let reserved = room && reserve_cap(&ADDRESS_CARD_USED, len, most);
+    let on_card = if reserved {
+        match host.uav_buffer(len) {
+            Some(buffer) => Some(buffer),
+            None => {
+                ADDRESS_CARD_USED.fetch_sub(len, Ordering::Relaxed);
+                None
+            }
+        }
     } else {
         None
     };
+    let why = if !room {
+        crate::residency::Fallback::Budget
+    } else if !reserved {
+        crate::residency::Fallback::Cap
+    } else {
+        crate::residency::Fallback::AllocationFailed
+    };
+    let on_card_there = on_card.is_some();
     let buffer = match on_card {
         Some(buffer) => buffer,
         None => host.shared_buffer(len)?.0,
@@ -5720,15 +5806,13 @@ pub(crate) fn by_address(start: u64, len: u64) -> Option<Arc<Shadow>> {
     let mut shadow = Shadow::new(buffer, data, gpu, start, len);
     shadow.window = true;
     shadow.changes_only.store(true, Ordering::Relaxed);
-    shadow.card = Some(Card {
-        staging,
-        before: Mutex::default(),
-        dirty: Mutex::default(),
-        sent: Mutex::default(),
-        touched: Default::default(),
-        me: std::sync::OnceLock::new(),
-        size: len,
-    });
+    shadow.card = Some(Card::new(staging, len));
+    if on_card_there {
+        shadow.address_card = len;
+    } else {
+        shadow.fallback = (len, why);
+        crate::residency::fallback_add(len, why);
+    }
     let shadow = Arc::new(shadow);
     carded(&shadow);
     Some(shadow)
@@ -5803,25 +5887,21 @@ fn loose(address: u64, end: u64, unsized_ask: bool, any: bool) -> Option<Arc<Sha
         map.insert((start, len), shadow.clone());
         return Some(shadow);
     }
-    let (buffer, data) = host()?.shared_buffer(len)?;
-    crate::host::name(&buffer, || format!("title memory {start:#x}+{len:#x}"));
+    let (staging, data) = host()?.shared_buffer(len)?;
+    crate::host::name(&staging, || format!("title memory {start:#x}+{len:#x}"));
     // With room for windows on the card (`window_card_most`): shaders get a
-    // buffer there, and the one just made is the CPU's side.
-    let (buffer, card) = match window_card_for(len) {
-        Some(on_card) => {
+    // buffer there, and the one just made is the CPU's side. Refused, the window
+    // stays single-sided in system memory: counted in `crate::residency`.
+    let (buffer, card, fallback) = match window_card_for(len) {
+        Ok(CardSide::Vram(on_card)) => {
             crate::host::name(&on_card, || format!("title memory {start:#x}+{len:#x} on the card"));
-            let card = Card {
-                staging: buffer,
-                before: Mutex::default(),
-                dirty: Mutex::default(),
-                sent: Mutex::default(),
-                touched: Default::default(),
-                me: std::sync::OnceLock::new(),
-                size: len,
-            };
-            (on_card, Some(card))
+            (on_card, Some(Card::new(staging, len)), (0, crate::residency::Fallback::ViewCopy))
         }
-        None => (buffer, None),
+        Ok(CardSide::Ram(on_card, why)) => {
+            crate::host::name(&on_card, || format!("title memory {start:#x}+{len:#x} in the PC's memory"));
+            (on_card, Some(Card::new(staging, len)), (len, why))
+        }
+        Err(why) => (staging, None, (len, why)),
     };
     // SAFETY: a live buffer.
     let gpu = unsafe { buffer.GetGPUVirtualAddress() };
@@ -5833,6 +5913,10 @@ fn loose(address: u64, end: u64, unsized_ask: bool, any: bool) -> Option<Arc<Sha
     let mut shadow = Shadow::new(buffer, data, gpu, start, len);
     shadow.window = true;
     shadow.card = card;
+    shadow.fallback = fallback;
+    if fallback.0 != 0 {
+        crate::residency::fallback_add(fallback.0, fallback.1);
+    }
     let shadow = Arc::new(shadow);
     if shadow.card.is_some() {
         carded(&shadow);
@@ -5897,7 +5981,12 @@ pub(crate) fn exact(address: u64, len: u64) -> Option<Arc<Shadow>> {
     crate::host::name(&buffer, || format!("title view {address:#x}+{len:#x}"));
     // SAFETY: a live buffer.
     let gpu = unsafe { buffer.GetGPUVirtualAddress() };
-    let shadow = Arc::new(Shadow::new(buffer, data, gpu, address, len));
+    let mut shadow = Shadow::new(buffer, data, gpu, address, len);
+    // A view's own bytes never get a card side (see the function's note); it
+    // is the one copy kind that is system memory by design.
+    shadow.fallback = (len, crate::residency::Fallback::ViewCopy);
+    crate::residency::fallback_add(len, crate::residency::Fallback::ViewCopy);
+    let shadow = Arc::new(shadow);
     map.insert((address, len), (shadow.clone(), now));
     EXACT_STATS[1].fetch_add(1, Ordering::Relaxed);
     OWN_MADE.fetch_add(1, Ordering::Relaxed);
@@ -5963,8 +6052,8 @@ mod write_combined_tests {
 #[cfg(test)]
 mod window_tests {
     use super::{
-        WINDOW, cover, default_card_limits_mb, grid, holder, longest_tail, resolve_card_limits,
-        tail_of, window_of,
+        WINDOW, cover, default_card_limits_mb, grid, holder, longest_tail, reserve_cap,
+        resolve_card_limits, tail_of, window_of,
     };
 
     #[test]
@@ -6007,6 +6096,21 @@ mod window_tests {
         assert_eq!(super::default_window_card_mb(Some(8 * GIB)), 737);
         assert_eq!(super::default_window_card_mb(Some(11229 << 20)), 1010);
         assert_eq!(super::default_window_card_mb(Some(24 * GIB)), 1024);
+    }
+
+    /// The by-address lifetime cap takes a copy only when its whole size fits,
+    /// and a refusal leaves the counter as it was.
+    #[test]
+    fn the_by_address_cap_takes_only_what_fits() {
+        use std::sync::atomic::{AtomicU64, Ordering};
+        let used = AtomicU64::new(0);
+        assert!(reserve_cap(&used, 3, 5));
+        assert_eq!(used.load(Ordering::Relaxed), 3);
+        assert!(!reserve_cap(&used, 3, 5), "two bytes left, not three");
+        assert_eq!(used.load(Ordering::Relaxed), 3, "a refusal takes nothing");
+        assert!(reserve_cap(&used, 2, 5));
+        assert_eq!(used.load(Ordering::Relaxed), 5);
+        assert!(!reserve_cap(&used, u64::MAX, 5), "no overflow");
     }
 
     /// An ask that may take any window takes the longest that holds all of

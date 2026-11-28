@@ -3781,6 +3781,28 @@ unsafe fn wait_host_fence(fence: &ID3D12Fence, target: u64, event: HANDLE, conte
     }
 }
 
+/// Waits on `event` for `target` on `fence` after the caller set it, and fails
+/// the run when the wait did not complete or the fence did not reach the target
+/// (a removed device answers `u64::MAX`). The callers keep their own
+/// `SetEventOnCompletion` because they wait on their own copy or fetch queues.
+///
+/// # Safety
+///
+/// `event` is the calling thread's own and alive for the wait; `fence` is live.
+unsafe fn wait_event_for_fence(fence: &ID3D12Fence, target: u64, event: HANDLE, context: &str) {
+    // SAFETY: the caller's fence and event.
+    let status = unsafe { WaitForSingleObject(event, INFINITE) };
+    if status != WAIT_OBJECT_0 {
+        fail(format_args!("{context}: fence wait failed: {status:?}"));
+    }
+    let completed = unsafe { fence.GetCompletedValue() };
+    if !fence_reached(completed, target) {
+        fail(format_args!(
+            "{context}: fence {completed} did not reach {target}"
+        ));
+    }
+}
+
 /// The thread that settles the flights once the card has run them all
 /// ([`late`]): without it a bottom-of-pipe write would reach the title only
 /// at the next call that settles, and a title thread that polls such a
@@ -5273,7 +5295,7 @@ impl Host {
                     fence.SetEventOnCompletion(sent, event)?;
                     #[cfg(feature = "diagnostics")]
                     let _card = crate::timeline::card_wait(None);
-                    WaitForSingleObject(event, INFINITE);
+                    wait_event_for_fence(&fence, sent, event, "what shaders wrote to the card's memory (copy queue)");
                     return Ok(behind);
                 }
                 // In the order of the queue: the sends of title bytes so
@@ -5288,7 +5310,7 @@ impl Host {
                 fence.SetEventOnCompletion(sent, event)?;
                 #[cfg(feature = "diagnostics")]
                 let _card = crate::timeline::card_wait(None);
-                WaitForSingleObject(event, INFINITE);
+                wait_event_for_fence(&fence, sent, event, "what shaders wrote to the card's memory");
                 Ok(after)
             })()
         };
@@ -5579,7 +5601,12 @@ impl Host {
                     self.queue.Signal(&self.fence, *submitted)?;
                     self.fence.SetEventOnCompletion(*submitted, self.event)?;
                     let was_working = working(false);
-                    WaitForSingleObject(self.event, INFINITE);
+                    wait_event_for_fence(
+                        &self.fence,
+                        *submitted,
+                        self.event,
+                        "what shaders wrote to the card's memory",
+                    );
                     stood(waiting);
                     working(was_working);
                     Ok(())
@@ -5858,7 +5885,12 @@ impl Host {
                             working(false);
                             #[cfg(feature = "diagnostics")]
                             let _card = crate::timeline::card_wait(Some(*submitted));
-                            WaitForSingleObject(self.event, INFINITE);
+                            wait_event_for_fence(
+                                &self.fence,
+                                *submitted,
+                                self.event,
+                                "the submissions sent ahead",
+                            );
                             stood(waiting);
                             working(true);
                         }
@@ -9541,7 +9573,7 @@ impl Host {
             )
         };
         match made {
-            Ok(()) => buffer,
+            Ok(()) => buffer.inspect(|buffer| crate::residency::placed(buffer, size)),
             Err(e) => {
                 tracing::warn!(error = %e, size, "no read-back buffer");
                 None
@@ -9595,7 +9627,11 @@ impl Host {
             crate::book::made(b, || "an upload buffer".into());
         }
         match made {
-            Ok(()) => Some((buffer?, data.cast())),
+            Ok(()) => {
+                let buffer = buffer?;
+                crate::residency::placed(&buffer, size);
+                Some((buffer, data.cast()))
+            }
             Err(e) => {
                 crate::residency::allocation_error(&e);
                 tracing::warn!(error = %e, size, "no upload buffer");
@@ -10112,6 +10148,9 @@ impl Meter {
                     per_frame(6) / 1e3
                 );
             }
+            crate::residency::placement_line(
+                crate::host::host_made().and_then(|host| host.video_memory_groups()),
+            );
             let [raw_srv, raw_uav] = crate::descriptor::host::raw_view_counts();
             tracing::info!(
                 "{fps:.1} fps, {ms:.1} ms/frame ({cpu:.1} preparing: copies {copy_ms:.1} ms \
@@ -10900,7 +10939,11 @@ impl Host {
             crate::book::made(b, || "a shared buffer".into());
         }
         match made {
-            Ok(()) => Some((buffer?, data.cast())),
+            Ok(()) => {
+                let buffer = buffer?;
+                crate::residency::placed(&buffer, size);
+                Some((buffer, data.cast()))
+            }
             Err(e) => {
                 tracing::warn!(error = %e, size, "no shared buffer");
                 None
@@ -10983,7 +11026,11 @@ impl Host {
                 })
         };
         match made {
-            Ok(()) => Some((buffer?, data.cast())),
+            Ok(()) => {
+                let buffer = buffer?;
+                crate::residency::placed(&buffer, size);
+                Some((buffer, data.cast()))
+            }
             Err(e) => {
                 tracing::warn!(error = %e, size, "no buffer in card memory the CPU maps");
                 None
@@ -11032,7 +11079,7 @@ impl Host {
         }
         let made = made.and_then(|()| buffer.as_ref().map_or(Ok(()), |b| resident(&self.device, b))).and_then(|()| mapped(&self.device));
         match made {
-            Ok(()) => buffer,
+            Ok(()) => buffer.inspect(|buffer| crate::residency::placed(buffer, size)),
             Err(e) => {
                 tracing::warn!(error = %e, size, "no unordered-access buffer");
                 None
@@ -12149,6 +12196,34 @@ mod batch {   // Batch::texture_due lives here; `mod tests` is already taken at 
         assert_eq!(ram_idle_ms(Some(0)), 2_000);
         // Missing falls back to normal
         assert_eq!(ram_idle_ms(None), 10_000);
+    }
+}
+
+#[cfg(test)]
+mod placement_tests {
+    use crate::residency::HeapClass;
+
+    /// The host buffers land in the heap the API reports for them: the
+    /// system-memory side, the two staging kinds, and device-local memory.
+    #[test]
+    fn host_buffers_land_in_the_heap_the_api_reports() {
+        let Some(host) = crate::host::host() else {
+            return;
+        };
+        let (shared, _) = host.shared_buffer_now(4096).expect("a shared buffer");
+        assert_eq!(crate::residency::class_of(&shared), HeapClass::CpuVisible);
+        let (upload, _) = host.upload_buffer(4096).expect("an upload buffer");
+        assert_eq!(crate::residency::class_of(&upload), HeapClass::Staging);
+        let back = host.read_back_buffer(4096).expect("a read-back buffer");
+        assert_eq!(crate::residency::class_of(&back), HeapClass::Readback);
+        let local = host.uav_buffer(4096).expect("a device-local buffer");
+        assert_eq!(crate::residency::class_of(&local), HeapClass::DeviceLocal);
+        // CPU-mapped VRAM is offered by some adapters only.
+        if host.mapped_card_memory()
+            && let Some((mapped, _)) = host.mapped_card_buffer(4096, false)
+        {
+            assert_eq!(crate::residency::class_of(&mapped), HeapClass::MappedVram);
+        }
     }
 }
 

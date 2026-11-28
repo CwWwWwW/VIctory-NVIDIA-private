@@ -207,29 +207,61 @@ bytes of hashes per 64 KiB piece (`shadow.rs:110-121` against `shadow.rs:4664-46
 ## 7. Minimum safe changes made on this branch
 
 Phase 2 keeps the existing allocation behaviour and adds only what the audit shows can be changed
-safely:
+safely. The copies that still have to live in system memory are now counted and named, the one
+verified accounting defect is fixed, and the device-removal waits are checked. Nothing in the
+placement policy, the transfer machinery or the rendering paths was changed.
 
-1. Placement accounting and a placement report (no behaviour change): every buffer the layer
-   creates is classified by the heap the API reports (`GetHeapProperties`), the system-memory
-   fallbacks of the copy machinery are counted by reason, and one periodic line reports
-   device-local vs fallback bytes against the DXGI budget/usage groups.
-2. The by-address lifetime-cap defect (6.3): the reservation is taken only when it fits, given
-   back when the copy goes, and a copy whose VRAM side was refused is no longer counted as card
-   memory.
-3. The device-removal fence waits (6.6) are re-checked like `wait_host_fence`.
+### 7.1 Placement ledger (no behaviour change)
 
-Deliberately not changed, with reasons: the size thresholds and maxima of two-sided copies
-(6.1/6.2) are a VRAM budget policy and the product path already asks for VRAM on every copy
-(launcher sets `VICTORY_CARD_BUFFERS_MIN_KB=64`); their effect on target hardware is unmeasured
-here, and `VICTORY_CARD_ALL` remains off. The window default below an 8 GiB budget stays 0
-because window VRAM is not reserved in the texture queue's accounting, so changing it without
-hardware would risk texture starvation. The GPU→CPU channels of 6.5 stay in system memory (small,
-one-way, polled once a frame) and are documented as the justified exception. No room test is added
-for render targets, depth and twins (6.7): refusing them changes what the title renders and needs
-hardware measurement; the placement report's tracked-vs-DXGI reconciliation is what will show
-whether the process overshoots its budget. No Evict,
-SetResidencyPriority or reservation API is added: there is no evidence of OS paging to act on,
-and evicting resources a submission may name is a known device-loss hazard.
+`crates/victory-gpu/src/residency.rs` gained a read-only ledger:
+
+- every host buffer the layer creates (`upload_buffer`, `read_back_buffer`,
+  `shared_buffer_now`, `mapped_card_buffer`, `uav_buffer` in `host.rs`) is classified by the
+  heap `ID3D12Resource::GetHeapProperties` reports, not by what the creation site asked for, and
+  counted with its bytes (`HeapClass`: device-local, CPU-visible, upload, readback, CPU-mapped
+  VRAM, other);
+- every copy that has no device-local side is counted while it lives and when it goes, with the
+  reason: budget line, byte cap, allocation failure, host compare unavailable, not eligible
+  (size thresholds / 1 GiB), switch off, or a view's own bytes (`ViewCopy`);
+- one line every five seconds (`VICTORY_MEMORY_REPORT=1` forces it even with no fallbacks) reports
+  the created bytes by API-reported class, the live fallback copies and their reasons, and the
+  DXGI LOCAL and NON_LOCAL budget/usage groups side by side, so the layer's own counters can be
+  compared with what the system accounts. Nothing is claimed about physical residency: heap class
+  and DXGI usage are the API's report, not a per-resource residency query.
+
+This is the measurement base for Phase 3; it is why the code now says which side a copy has.
+
+### 7.2 By-address lifetime cap (verified defect fixed)
+
+`shadow::by_address` used to add the requested bytes to its lifetime cap before testing the cap
+(`shadow.rs:5705` in the audit), so refusals grew the counter, and the counter was never given
+back when a copy went: after enough raw-address memory had streamed, new arenas fell back to
+system memory for the rest of the run although VRAM was free. Now the cap is reserved atomically
+only when the whole size fits and given back by `Shadow::drop`, and the copy's fallback reason is
+counted. This is the one place where a real separation loss is repaired rather than measured.
+
+### 7.3 Device-removal waits (correctness)
+
+`Host::card_back`, `Host::relay_card_back` and the settle path waited with
+`WaitForSingleObject(INFINITE)` and read the fetched bytes without re-checking the fence's
+completed value. They now use a checked wait like `wait_host_fence`: a wait that did not complete,
+or a fence that did not reach its target (a removed device answers `u64::MAX`), fails the run
+instead of merging stale bytes or hanging.
+
+### 7.4 Deliberately not changed
+
+The size thresholds and maxima of two-sided copies (6.1/6.2) are a VRAM budget policy and the
+product path already asks for VRAM on every copy (the launcher sets
+`VICTORY_CARD_BUFFERS_MIN_KB=64`); their effect on target hardware is unmeasured here, and
+`VICTORY_CARD_ALL` remains off. The window default below an 8 GiB budget stays 0 because window
+VRAM is not reserved in the texture queue's accounting, so changing it without hardware would risk
+texture starvation. The GPU→CPU channels of 6.5 stay in system memory (small, one-way, polled once
+a frame) and are documented as the justified exception; the audit did not establish that moving
+them to VRAM plus a readback is safe without hardware. No room test is added for render targets,
+depth and twins (6.7): refusing them changes what the title renders, so the placement line's
+tracked-vs-DXGI numbers are what will show whether the process overshoots its budget. No Evict,
+SetResidencyPriority or reservation API is added: there is no evidence of OS paging to act on, and
+evicting resources a submission may name is a known device-loss hazard (6.9 stays in place).
 
 ## 8. What cannot be established in this environment
 
