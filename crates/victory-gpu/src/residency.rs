@@ -1,6 +1,6 @@
 //! Host-memory admission for speculative texture work and reusable upload storage,
 //! and the placement ledger: which heap class the API reports for the host buffers
-//! the layer creates, and which copies had to stay in system memory.</br>
+//! the layer creates, and which copies had to stay in system memory.
 use std::sync::OnceLock;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use windows_sys::Win32::System::SystemInformation::{GlobalMemoryStatusEx, MEMORYSTATUSEX};
@@ -120,7 +120,8 @@ pub(crate) fn refresh() {
                 frame = crate::frame::current(),
                 physical_free_mib = physical >> 20,
                 available_commit_mib = commit >> 20,
-                buffer_mirror_span_mib = crate::shadow::live_span_bytes() >> 20,
+                vram_copy_mib = crate::shadow::live_span_bytes() >> 20,
+                system_fallback_copy_mib = fallback_live_bytes() >> 20,
                 texture_staging_mib = crate::texture::live_staging_bytes() >> 20,
                 spare_scratch_mib = crate::host::ALIVE[4].load(Ordering::Relaxed) >> 20,
                 game_filled_gpu_texture_mib = crate::resource::KINDS[1].load(Ordering::Relaxed) >> 20,
@@ -311,6 +312,23 @@ pub(crate) fn fallback_add(bytes: u64, why: Fallback) {
     FALLBACK_LIVE[i][1].fetch_add(bytes, Ordering::Relaxed);
     FALLBACK_TOTAL[i][0].fetch_add(1, Ordering::Relaxed);
     FALLBACK_TOTAL[i][1].fetch_add(bytes, Ordering::Relaxed);
+}
+
+/// Bytes of copies alive now whose GPU-visible side is system memory.
+pub(crate) fn fallback_live_bytes() -> u64 {
+    let mut bytes = 0u64;
+    for reason in [
+        Fallback::SwitchOff,
+        Fallback::NotEligible,
+        Fallback::HostUnavailable,
+        Fallback::Budget,
+        Fallback::Cap,
+        Fallback::AllocationFailed,
+        Fallback::ViewCopy,
+    ] {
+        bytes += FALLBACK_LIVE[reason.index()][1].load(Ordering::Relaxed);
+    }
+    bytes
 }
 
 /// Such a copy went.

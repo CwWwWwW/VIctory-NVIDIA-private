@@ -875,6 +875,91 @@ pub(crate) fn host() -> Option<&'static Host> {
     .as_ref()
 }
 
+/// Names the separation-relevant switches this run has set, and warns once for
+/// each combination the code documents as unsupported or as place&shy;ment
+/// weakening. A run's log then says which exceptions are in force, instead of
+/// the switches being invisible unless the reader knows them all.
+fn say_separation_switches() {
+    const NAMED: &[&str] = &[
+        "VICTORY_CARD_BUFFERS",
+        "VICTORY_CARD_BUFFERS_MIN_KB",
+        "VICTORY_CARD_BUFFERS_MIN_MB",
+        "VICTORY_CARD_BUFFERS_MB",
+        "VICTORY_CARD_ALL",
+        "VICTORY_CARD_WINDOWS_MB",
+        "VICTORY_CARD_ROOM_FOR_BUFFERS",
+        "VICTORY_WINDOWS_OWN",
+        "VICTORY_WINDOWS_BAR_MB",
+        "VICTORY_SEND_BAR",
+        "VICTORY_WC_BAR",
+        "VICTORY_WC_NO_BACK",
+        "VICTORY_INPLACE",
+        "VICTORY_INPLACE_MB",
+        "VICTORY_PORT_CONSTANTS",
+        "VICTORY_MEMORY_CARD_MB",
+        "VICTORY_RELAY_COPY",
+        "VICTORY_FETCH_CHECK",
+        "VICTORY_SEND_OWN",
+        "VICTORY_LATE_WAIT",
+        "VICTORY_CARD_AWAKE",
+        "VICTORY_LEVELS_ON_DEMAND",
+        "VICTORY_TEXTURE_POOL",
+        "VICTORY_SLOT_EVICT",
+        "VICTORY_ALLOCATOR_TRIM",
+        "VICTORY_BUDGET_PACK",
+        "VICTORY_VRAM_BUDGET_MB",
+        "VICTORY_KEEP_FREED",
+        "VICTORY_WAIT_RESIDENT",
+    ];
+    let value = |name: &str| std::env::var(name).ok();
+    let on = |name: &str| value(name).is_some_and(|v| v != "0");
+    let set: Vec<String> = NAMED.iter().filter_map(|name| value(name).map(|v| format!("{name}={v}"))).collect();
+    if set.is_empty() {
+        tracing::info!("memory separation: no placement switches set, library defaults in force");
+    } else {
+        tracing::info!("memory separation: placement switches set: {}", set.join(", "));
+    }
+    let inplace = value("VICTORY_INPLACE").unwrap_or_default();
+    if inplace == "1" || inplace == "2" {
+        tracing::warn!(
+            "memory separation: VICTORY_INPLACE={inplace} gives the GPU the title's own system memory (opt-in placement exception)"
+        );
+    }
+    if inplace == "2" && late_stage() > 0 {
+        tracing::warn!(
+            "memory separation: VICTORY_INPLACE=2 with submissions in the air is unsupported: nothing tracks what shaders write to the placed memory (inplace.rs)"
+        );
+    }
+    if on("VICTORY_PORT_CONSTANTS") {
+        tracing::warn!(
+            "memory separation: VICTORY_PORT_CONSTANTS puts the title's 32-bit graphics heap in place (GPU reads/writes title system memory)"
+        );
+    }
+    if on("VICTORY_SEND_BAR") || on("VICTORY_WINDOWS_BAR_MB") || on("VICTORY_WC_BAR") {
+        tracing::warn!(
+            "memory separation: CPU-mapped VRAM in use (VICTORY_SEND_BAR/VICTORY_WINDOWS_BAR_MB/VICTORY_WC_BAR): the CPU writes GPU memory through the bus"
+        );
+    }
+    if on("VICTORY_CARD_ALL") {
+        tracing::warn!(
+            "memory separation: VICTORY_CARD_ALL gives refused copies a second system-memory side, counted with the card copies; it does not make them device-local"
+        );
+    }
+    if on("VICTORY_WINDOWS_OWN") {
+        tracing::warn!("memory separation: VICTORY_WINDOWS_OWN gives windows a second system-memory side");
+    }
+    if !send::own() {
+        tracing::warn!(
+            "memory separation: VICTORY_SEND_OWN=0 lets a later refresh rewrite the staging buffer an in-flight submission's copy reads (relay and late submissions are on by default)"
+        );
+    }
+    if relay_copy() && !torn::on() {
+        tracing::warn!(
+            "memory separation: VICTORY_RELAY_COPY=1 without VICTORY_FETCH_CHECK=1: a copy-queue fetch may bring torn pieces and their detection is off"
+        );
+    }
+}
+
 fn create() -> anyhow::Result<Host> {
     // SAFETY: plain D3D12 object creation with valid descriptions.
     unsafe {
@@ -1049,6 +1134,7 @@ fn create() -> anyhow::Result<Host> {
             .and_then(|factory| factory.EnumAdapterByLuid::<IDXGIAdapter3>(device.GetAdapterLuid()))
             .ok();
         tracing::info!("host D3D12 device ready");
+        say_separation_switches();
         crate::upload::reserve_early();
         Ok(Host {
             device,
@@ -4841,7 +4927,28 @@ impl Host {
         let mut looks = None;
         // The bytes as they are now, whatever later submissions put there.
         let taking = crate::timeline::span("copies in the card's memory: taken");
-        let own = if send::own() { send::take(self, &dirty) } else { None };
+        let own = if send::own() {
+            let own = send::take(self, &dirty);
+            if own.is_none() && !dirty.is_empty() {
+                static SAID: std::sync::Once = std::sync::Once::new();
+                SAID.call_once(|| {
+                    tracing::warn!(
+                        "memory separation: no per-submission send memory; sends are recorded straight from the CPU staging while submissions are in the air"
+                    );
+                });
+            }
+            own
+        } else {
+            if !dirty.is_empty() {
+                static SAID: std::sync::Once = std::sync::Once::new();
+                SAID.call_once(|| {
+                    tracing::warn!(
+                        "memory separation: VICTORY_SEND_OWN=0 records sends straight from the CPU staging while submissions are in the air"
+                    );
+                });
+            }
+            None
+        };
         taking.end();
         if !dirty.is_empty() {
             let Some(sync) = work.sync.pop().or_else(|| self.make_prelude()) else {
@@ -9940,14 +10047,15 @@ impl Meter {
                     crate::descriptor::host::STALE[4].load(Ordering::Relaxed)
                 );
                 // What the queue's room test (`crate::resource::room`) weighs.
-                if let Some([budget, used, blocks, buffers, targets, line]) =
+                if let Some([budget, used, blocks, buffers, targets, line, windows, arenas]) =
                     crate::resource::room_terms(host().and_then(|h| h.video_memory()))
                 {
                     let weighed = used.saturating_sub(blocks) + buffers + targets;
                     tracing::info!(
                         "the texture queue's room: {used} MB in use - {blocks} MB free in texture blocks + {buffers} MB kept for \
                          card copies of title buffers + {targets} MB kept for render targets = {weighed} MB against a line of \
-                         {line} MB ({:.1} % of a budget of {budget} MB): {}",
+                         {line} MB ({:.1} % of a budget of {budget} MB): {}; outside this line, alive now: windows' device-local \
+                         sides {windows} MB, by-address arenas' device-local sides {arenas} MB (both already inside \"in use\")",
                         line as f64 * 100.0 / budget.max(1) as f64,
                         if weighed < line { "room" } else { "no room, new textures wait" }
                     );
@@ -10135,7 +10243,8 @@ impl Meter {
                 tracing::info!(
                     "host copies in the card's memory: {} copies {} MB, their bytes from before {} MB; per frame: \
                      {:.1} MB sent up in {:.0} ranges, {:.0} pieces compared on the card, {:.0} of them fetched \
-                     ({:.1} MB) with {:.1} more waits for the card ({:.1} ms)",
+                     ({:.1} MB) with {:.1} more waits for the card ({:.1} ms); windows turned down since the start: \
+                     {} ({} MB)",
                     card[7],
                     card[8] >> 20,
                     card[9] >> 20,
@@ -10145,7 +10254,9 @@ impl Meter {
                     per_frame(3),
                     per_frame(4) / 1e6,
                     per_frame(5),
-                    per_frame(6) / 1e3
+                    per_frame(6) / 1e3,
+                    card[10],
+                    card[11] >> 20
                 );
             }
             crate::residency::placement_line(
