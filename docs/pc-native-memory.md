@@ -386,3 +386,39 @@ Decision record on the mandate's six questions, for the class at `VICTORY_MAPPED
    cutscene at 8.7 fps), before the run hit the 28.9 GB commit limit and pipeline creation began
    failing with 0x8007000e. The class is kept behind its switch until an A/B on a card with room,
    and the commit limit is the next target of the migration (D1).
+
+## 13. Experiment: direct backing for the copies that stay in system memory
+
+On 2026-11-30 the direct class was measured on the title with the switches the migration left in the
+tree: VICTORY_INPLACE_VIEW=2 (title buffers and windows over a run of one page-pool section, only
+where the copy would have stayed in system memory), VICTORY_INPLACE_MB=3072, together with the
+file-backed mirrors and the read-only mapped class.
+
+What the placement ledger said at the end of the run:
+
+- directly backed copies: 6 windows, 42 MB alive; 13 made since the start, 88 MB in all;
+- 947 asks turned down as not openable (not private memory committed whole, not one run of one
+  section): the title buffers are not openable under the backing xmem gives them today;
+- the copies whose GPU-visible side is system memory: 712 alive, 3,813 MB - the class barely moved
+  the number it exists to move.
+
+No VirtualFree or VirtualProtect failure appeared in the run's log, so the freeing hook added with
+PR 2538 covered what the title did with these placements. The title reached the world (3,337
+draws/frame, after the auto-start harness's four Enter presses) and ended about 34 s later in a
+burst of pipeline creation failures with 0x8007000e (E_OUTOFMEMORY), with the card's local memory
+at 6,746 of 6,969 MB - the memory wall of this 16 GB / 8 GB machine, not the placement.
+
+Conclusion: the direct class is worth little until the title's backing can be opened, and the
+reason it cannot is the one the probe named: the page pool's sections are SEC_RESERVE, which
+OpenExistingHeapFromFileMapping refuses, and private memory is committed in pieces the part opening
+refuses. The next step of the migration is therefore in xmem's page pool, not in shadow.rs: make the
+sections SEC_COMMIT where the title's pages are committed, and note the cost the probe measured -
+an opened heap pins its range into the working set (a memory cost, not commit) and the runtime's
+free/protect calls have to be coordinated (section 6). Until that lands the class stays behind its
+switch.
+
+- The start screen needs a real Enter key. scripts/auto-start-title.ps1 watches the window title
+  (the title reports draws a frame there), forces the game window to the foreground with
+  AttachThreadInput, presses a real Enter and stops once 200 or more draws a frame have been shown
+  for 30 s. It turned the run of 2026-11-30 from a start screen that had sat for minutes into the
+  world in four presses.
