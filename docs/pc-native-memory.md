@@ -459,3 +459,50 @@ Conclusion: the commit wall is not moved by make the copies' pages a file's; it 
 making the copies (the Direct class, section 13's measured 338 MB of windows) or by caching and
 evicting them under pressure. That is where the migration goes next; a permanently larger pagefile
 would help the test machine but needs elevation (and a restart), so it is not part of the branch.
+
+## 15. Step M3: the page pool's sections committed, so a run of them can be the GPU's own memory
+
+Decision record on the mandate's six questions, for VICTORY_SECTION_COMMIT and VICTORY_INPLACE_SECTION.
+
+1. *Assumption changed*: the page pool's pagefile sections are made with SEC_RESERVE, and the only
+   host heap over a run of one is opened on a view of our own (OpenExistingHeapFromAddress1), which
+   locks every page of the run into the PC's memory.
+2. *Why undesirable*: the Direct class for the copies that stay in system memory (the placement
+   policy's fallback, section 4) could not reach page-pool memory, which is where the title's GPU
+   buffers mostly live; the view path costs a page-locking of the run and maps memory of ours beside
+   the title's.
+3. *New invariant*: with VICTORY_SECTION_COMMIT=1 the pool's pagefile sections are created
+   SEC_COMMIT, so pages are committed when the section is made rather than when a view asks (the
+   title commits those pages when it maps them anyway; only a page it never maps is extra).
+   `Section::reserved` then says no per-view commit is needed. With VICTORY_INPLACE_SECTION=1 a
+   direct placement over a run of a page pool section opens its heap on the section itself
+   (`OpenExistingHeapFromFileMapping`, which the probe measured as locking nothing: 256 MiB in
+   0.2 ms, no working set), places the buffer at the run's section offset, and keeps no view: the
+   heap is the section, and lives on when the title unmaps its views and closes the handle (the
+   probe's section facts). A reserved section is refused by that call, as before, and the old view
+   path takes it; nothing changes with the switches off.
+4. *Dependents*: `xmem::Section::new`'s flags and `reserved`; `inplace`'s `Region` (an optional
+   view and the heap offset that a title address is at), `region_for_with`/`place_view_part_with`
+   (a parameter for the test to ask for the section path), and the new WARP test. The placement
+   policy, the ledger's direct counters and every consumer of a placed copy are unchanged.
+5. *Failure modes*: commit charged up front for a section larger than the pages the title maps;
+   measured on the 16 GB PC: the runs' commit trajectory and pagefile growth were as before (25.5 GB
+   pagefile under load), so no blowup in practice. Ranges that are not one run of one section
+   (Holes, Scattered) are refused exactly as before - measured: 844 such asks in the run - which is
+   the class's real limit, not the section's commitment. A section heap outlives the title's views
+   and the section's handle, so nothing under it can move while a placed buffer holds it.
+6. *Verification*: the new WARP test
+   (inplace::tests::warp_a_committed_section_opens_as_a_heap_with_its_bytes) makes a committed
+   pagefile section, shows it at a title address, places a buffer over a range of it and has the GPU
+   read the bytes the title's view shows; it also asserts no view is kept. cargo test -p victory-gpu
+   --lib: 943 passed / 0 failed / 57 ignored. The title run of 2026-11-30 with both switches logged
+   "a run of the page pool opened as a heap on its section (no view, nothing locked)", rendered the
+   title's credits sequence correctly (screenshot kept) at 3-15 fps, and the ledger showed the direct
+   class holding 168 MB alive; CPU-visible resources made were 2,585 MB against 4,115-5,285 MB in
+   the runs before it. The run was still limited by the machine's commit (325-650 MB free with the
+   pagefile at 25.5 GB), as every run of this title is on this PC.
+
+The switches stay off by default: the mechanism is right and tested, and the yield on this title is
+limited by its fragmented page-pool ranges (Holes), not by the mechanism. Section 13's conclusion
+stands: the commit wall is moved by not making copies where the ranges allow it, and by making the
+test machine's commit larger, which needs elevation and a restart.

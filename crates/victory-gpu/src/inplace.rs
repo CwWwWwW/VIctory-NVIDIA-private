@@ -327,16 +327,35 @@ pub(crate) fn part_opening(device: &ID3D12Device) -> bool {
 /// the PC's memory, so a run larger than this is cut to the placement that asked for it.
 const REGION_MOST: u64 = 512 << 20;
 
-/// A heap opened on our own view of one run of a section, shared by the placements whose title
-/// addresses fall in it: one view and one heap per run, not per copy. The view is held here and by
-/// every placed buffer made over it; the run is forgotten when the title shows other pages there.
+/// A heap over one run of a section, shared by the placements whose title addresses fall in it:
+/// one heap per run, not per copy. It is opened either on the section itself (the section being
+/// committed up front: `OpenExistingHeapFromFileMapping`, no view of ours and nothing locked) or on
+/// our own view of the run (a reserved section, which that call refuses). The run is forgotten when
+/// the title shows other pages there; a placed buffer keeps its heap, and the heap the section.
 struct Region {
     /// The title addresses the run is shown at, 64 KiB aligned.
     start: u64,
     end: u64,
     heap: ID3D12Heap,
-    view: std::sync::Arc<SectionView>,
+    /// Our own view of the run, when the heap was opened on one (a reserved section).
+    view: Option<std::sync::Arc<SectionView>>,
+    /// The heap offset that `start`'s bytes are at: 0 on our own view (the heap starts at the
+    /// run's first title address), the section offset of the run on the section itself.
+    base: u64,
 }
+
+/// `VICTORY_INPLACE_SECTION=1`: a run of page-pool memory whose section is committed is opened as
+/// a heap on the section itself, which locks no pages (the probe: 256 MiB in 0.2 ms and no working
+/// set), instead of on our own view of it, which locks the pages it holds. Needs the page pool's
+/// sections committed (`VICTORY_SECTION_COMMIT=1` in the runtime); a reserved section is refused
+/// here and taken by the view path below as before.
+fn section_heaps() -> bool {
+    static ON: std::sync::LazyLock<bool> =
+        std::sync::LazyLock::new(|| std::env::var_os("VICTORY_INPLACE_SECTION").is_some_and(|v| v == "1"));
+    *ON
+}
+
+static SECTION_HEAPS: AtomicU64 = AtomicU64::new(0);
 
 static REGIONS: std::sync::Mutex<Vec<Region>> = std::sync::Mutex::new(Vec::new());
 
@@ -346,17 +365,29 @@ pub(crate) fn region_count() -> usize {
     REGIONS.lock().unwrap_or_else(|e| e.into_inner()).len()
 }
 
-/// The heap and our view of the section run that holds `[at, end)` (64 KiB aligned), opened if
-/// none does, and the title address the run starts at.
-fn region_for(device: &ID3D12Device, at: u64, end: u64) -> Result<(ID3D12Heap, std::sync::Arc<SectionView>, u64), (crate::residency::NoDirect, String)> {
+/// What [`region_for`] hands back.
+struct RegionHeap {
+    heap: ID3D12Heap,
+    view: Option<std::sync::Arc<SectionView>>,
+    start: u64,
+    base: u64,
+}
+
+/// The heap over the section run that holds `[at, end)` (64 KiB aligned), opened if none does,
+/// the title address the run starts at, and the heap offset of that address.
+fn region_for(device: &ID3D12Device, at: u64, end: u64) -> Result<RegionHeap, (crate::residency::NoDirect, String)> {
+    region_for_with(device, at, end, section_heaps())
+}
+
+fn region_for_with(device: &ID3D12Device, at: u64, end: u64, on_section: bool) -> Result<RegionHeap, (crate::residency::NoDirect, String)> {
     use crate::residency::NoDirect;
     let mut regions = REGIONS.lock().unwrap_or_else(|e| e.into_inner());
     if let Some(r) = regions.iter().find(|r| r.start <= at && end <= r.end) {
-        return Ok((r.heap.clone(), r.view.clone(), r.start));
+        return Ok(RegionHeap { heap: r.heap.clone(), view: r.view.clone(), start: r.start, base: r.base });
     }
     // The whole run of the title's views, if it is one and small enough to keep open; else only
     // the part asked for.
-    // The duplicated handle is alive until the mapping is made: it is the exact section
+    // The duplicated handle is alive until the heap is opened: it is the exact section
     // generation the eligibility check was made against.
     let Some(stretch) = native_stretch(at as usize, (end - at) as usize) else {
         return Err((NoDirect::NotOpenable, format!("not one run of one section: {:?}", cover(at as usize, (end - at) as usize))));
@@ -373,6 +404,21 @@ fn region_for(device: &ID3D12Device, at: u64, end: u64) -> Result<(ID3D12Heap, s
         (at, end - at, offset)
     };
     let area_bytes = area_bytes as usize;
+    // On the section itself, when it is committed: no view of ours, nothing locked. A reserved
+    // section is refused by the host call and the view path below takes it as before.
+    if on_section && let Ok(heap) = open(device, From::Section(run_section)) {
+        let n = SECTION_HEAPS.fetch_add(1, Ordering::Relaxed) + 1;
+        if n <= 8 || n.is_power_of_two() {
+            tracing::info!(
+                first = format_args!("{area_start:#x}"),
+                bytes = area_bytes,
+                "a run of the page pool opened as a heap on its section (no view, nothing locked)"
+            );
+        }
+        regions.push(Region { start: area_start, end: area_start + area_bytes as u64, heap: heap.clone(), view: None, base: section_offset });
+        // The heap holds the section; the duplicated handle goes with `stretch`.
+        return Ok(RegionHeap { heap, view: None, start: area_start, base: section_offset });
+    }
     let Some(view) = SectionView::map(run_section, section_offset, area_bytes) else {
         return Err((NoDirect::HostRefused, "no view of the run".to_owned()));
     };
@@ -383,8 +429,8 @@ fn region_for(device: &ID3D12Device, at: u64, end: u64) -> Result<(ID3D12Heap, s
         Ok(heap) => heap,
         Err(e) => return Err((NoDirect::HostRefused, format!("refused by the host: {e}"))),
     };
-    regions.push(Region { start: area_start, end: area_start + area_bytes as u64, heap: heap.clone(), view: view.clone() });
-    Ok((heap, view, area_start))
+    regions.push(Region { start: area_start, end: area_start + area_bytes as u64, heap: heap.clone(), view: Some(view.clone()), base: 0 });
+    Ok(RegionHeap { heap, view: Some(view), start: area_start, base: 0 })
 }
 
 /// The title shows other pages at `[at, at + len)`: the region heaps there are dropped (what was
@@ -399,18 +445,22 @@ fn forget_regions(at: usize, len: usize) {
 /// `[start, start + len)`, and one buffer placed in it over the aligned range. `Err` is the
 /// reason a copy must be made and what the registry said.
 fn place_view_part(device: &ID3D12Device, start: u64, len: u64) -> Result<Placed, (crate::residency::NoDirect, String)> {
+    place_view_part_with(device, start, len, section_heaps())
+}
+
+fn place_view_part_with(device: &ID3D12Device, start: u64, len: u64, on_section: bool) -> Result<Placed, (crate::residency::NoDirect, String)> {
     use crate::residency::NoDirect;
     let at = start & !(K64 as u64 - 1);
     let end = (start + len.max(1)).next_multiple_of(K64 as u64);
     let bytes = end - at;
-    let (heap, view, region_start) = region_for(device, at, end)?;
-    let buffer = match place(device, &heap, at - region_start, bytes) {
+    let region = region_for_with(device, at, end, on_section)?;
+    let buffer = match place(device, &region.heap, region.base + (at - region.start), bytes) {
         Ok(buffer) => buffer,
         Err(e) => return Err((NoDirect::HostRefused, format!("no buffer placed in the heap: {e}"))),
     };
     // SAFETY: a live buffer.
     let gpu = unsafe { buffer.GetGPUVirtualAddress() } + (start - at);
-    Ok(Placed { buffer, heap, gpu, bias: start - at, keep: Some(view) })
+    Ok(Placed { buffer, heap: region.heap, gpu, bias: start - at, keep: region.view })
 }
 
 /// [`place_fallback`]'s view-memory path, without the switch: our own view
@@ -2002,6 +2052,59 @@ pub(crate) mod tests {
         assert!(probe.section_reads && probe.section_writes, "a committed section in place");
         assert!(probe.section_outlives_views, "the section's heap does not depend on views");
         assert!(probe.reserved_section_refused, "a reserved section is refused");
+    }
+
+
+    /// A run of a committed page-pool section opens as a heap on the section itself (no view of
+    /// ours, nothing locked): the GPU reads the bytes the title's own view shows, at the offset a
+    /// placed buffer uses. This is the placement a file-backed section could not give (section 14):
+    /// the section here is a committed pagefile one, which the host call takes.
+    #[test]
+    fn warp_a_committed_section_opens_as_a_heap_with_its_bytes() {
+        const K: usize = 64 << 10;
+        let _turn = crate::indirect::tests::warp_turn();
+        let Some(device) = warp() else { return; };
+        // SAFETY (the whole test): the section, the placeholder and the views made here.
+        unsafe {
+            use windows_sys::Win32::System::Memory as mem;
+            let process = windows_sys::Win32::System::Threading::GetCurrentProcess();
+            let section = mem::CreateFileMappingW(
+                windows_sys::Win32::Foundation::INVALID_HANDLE_VALUE,
+                std::ptr::null(),
+                mem::PAGE_READWRITE | mem::SEC_COMMIT,
+                0,
+                (2 * K) as u32,
+                std::ptr::null(),
+            );
+            assert!(!section.is_null(), "a committed section: {}", std::io::Error::last_os_error());
+            title_memory_section(section as usize, 2 * K as u64, true);
+            let hole = mem::VirtualAlloc2(process, std::ptr::null(), 2 * K, mem::MEM_RESERVE | mem::MEM_RESERVE_PLACEHOLDER, mem::PAGE_NOACCESS, std::ptr::null_mut(), 0).cast::<u8>();
+            assert!(!hole.is_null());
+            let view = mem::MapViewOfFile3(section, process, hole.cast(), 0, 2 * K, mem::MEM_REPLACE_PLACEHOLDER, mem::PAGE_READWRITE, std::ptr::null_mut(), 0);
+            assert!(!view.Value.is_null(), "a view of it: {}", std::io::Error::last_os_error());
+            title_memory_view(view.Value as usize, 2 * K, section as usize, 0);
+            let bytes: Vec<u8> = (0..0x100u32).map(|i| (i as u8).wrapping_mul(37)).collect();
+            std::ptr::copy_nonoverlapping(bytes.as_ptr(), hole.add(0x40), bytes.len());
+            match place_view_part_with(&device, hole as u64 + 0x40, 0x100, true) {
+                Ok(placed) => {
+                    assert!(placed.keep.is_none(), "the heap is the section, not a view of it");
+                    assert_eq!(placed.bias, 0x40);
+                    let mut rig = Rig::new(&device).expect("a rig");
+                    let got = rig.fetch(&placed.buffer, placed.bias, bytes.len()).expect("the GPU reads the section's pages");
+                    assert_eq!(got, bytes, "the GPU reads what the title's view shows");
+                }
+                Err((why, message)) => {
+                    // A host without the call: nothing to verify, as the other warps do.
+                    eprintln!("a committed section not opened as a heap here ({why:?}): {message}");
+                }
+            }
+            forget_regions(hole as usize, 2 * K);
+            assert_ne!(mem::UnmapViewOfFile2(process, view, mem::MEM_PRESERVE_PLACEHOLDER), 0);
+            title_memory_section_gone(section as usize);
+            views_gone(hole as usize, 2 * K);
+            mem::VirtualFree(hole.cast(), 0, mem::MEM_RELEASE);
+            windows_sys::Win32::Foundation::CloseHandle(section);
+        }
     }
 
     /// Stage 1's own call on the software adapter: a title buffer that

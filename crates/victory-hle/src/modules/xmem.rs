@@ -696,6 +696,18 @@ fn trace_sections() -> bool {
     *ON
 }
 
+/// `VICTORY_SECTION_COMMIT=1`: the page pool's pagefile sections are made committed up front
+/// (`SEC_COMMIT`) instead of reserved until a view of them commits pages. A committed section is
+/// what `OpenExistingHeapFromFileMapping` takes - it refuses a reserved one (0x80070057; the probe,
+/// docs/pc-native-memory.md section 10) - which is what the direct placement of page-pool memory
+/// needs to hand the GPU the title's own pages with no host copy. It charges the commit of the
+/// pages the title asks for anyway when it maps them; a page never used is the extra commit.
+fn commit_sections() -> bool {
+    static ON: LazyLock<bool> =
+        LazyLock::new(|| std::env::var_os("VICTORY_SECTION_COMMIT").is_some_and(|v| v == "1"));
+    *ON
+}
+
 struct Section {
     handle: HANDLE,
     pages: usize,
@@ -743,7 +755,7 @@ impl Section {
         // A real file mapping takes neither SEC_COMMIT nor SEC_RESERVE.
         let flags = if backing.is_some() {
             0
-        } else if on_wine() {
+        } else if on_wine() || commit_sections() {
             SEC_COMMIT
         } else {
             SEC_RESERVE
