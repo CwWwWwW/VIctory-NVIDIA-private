@@ -743,12 +743,13 @@ pub(crate) fn placement_line(memory: Option<[[u64; 4]; 2]>) {
     // by class. Empty until shadow.rs calls decide(), which the next step of the PC-native memory
     // work does (docs/pc-native-memory.md).
     let placement = crate::placement::line();
+    let mirrors = crate::shadow::mirror_line();
     tracing::info!(
         "memory placement: host buffers the copy and transfer machinery made since the start, as the API reports them: \
          device-local {dl_n} ({dl_mb} MB), CPU-visible {cv_n} ({cv_mb} MB), staging {up_n} ({up_mb} MB), \
          readback {rb_n} ({rb_mb} MB), CPU-mapped VRAM {mv_n} ({mv_mb} MB), other {ot_n} ({ot_mb} MB); copies whose \
          GPU-visible side is system memory, alive {live_count} ({live_mb} MB){detail}, {total_count} ({total_mb} MB) \
-         made since the start{direct_detail}; DXGI local {local_used}/{local_budget} MB, shared {shared_used}/{shared_budget} MB; {placement}"
+         made since the start{direct_detail}; DXGI local {local_used}/{local_budget} MB, shared {shared_used}/{shared_budget} MB; {placement}; {mirrors}"
     );
 }
 

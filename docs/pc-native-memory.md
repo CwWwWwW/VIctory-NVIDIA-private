@@ -199,7 +199,7 @@ When D1-D4 are in place, these are deleted rather than left behind a switch:
 Card::staging and the two-sided send (host/send.rs keeps only the staging-ring
 path), VICTORY_CARD_CPU_HEAP, VICTORY_CARD_ALL, the legacy in-place levels
 (VICTORY_INPLACE=1/2), VICTORY_WC_BAR, VICTORY_WINDOWS_BAR_MB,
-VICTORY_WINDOWS_OWN and the second-side experiments, the stale comments the
+VICTORY_WINDOWS_OWN, the file-backed mirror step (section 11), and the second-side experiments, the stale comments the
 audit lists (unified-memory-audit.md section 9), and the tests that pin the old
 placement rules. Switches stay only where two hardware paths genuinely need
 them (Mapped vs Device availability, and the fallback to System).
@@ -302,3 +302,45 @@ runtime refuses. What it does not settle: whether the title frees or protects
 memory the layer has opened (section 6), and whether a UAV clear on an opened
 heap is safe (the probe removed a device doing one, and its control removed one
 too, so the probe's own UAV setup is the first suspicion).
+
+## 11. Step M1: the CPU mirror leaves the system's commit (transitional)
+
+Decision record for the change of this branch's second commit, on the mandate's six questions. It is
+a step of the migration, not its destination: when D1 lands the mirror is gone and this goes with it.
+
+1. *Assumption changed*: a two-sided copy keeps its full-size CPU mirror in D3D12 system memory (a
+   CUSTOM/WRITE_BACK buffer, or process pages with VICTORY_CARD_CPU_HEAP), charged to the PC's commit.
+2. *Why undesirable*: on this 16 GB laptop the title's own commit is some 15 GB and the host copies
+   (mirrors, system-side copies, staging) reach 5-14 GB as the world streams in; the driver's shader
+   compiles then wait on commit and the game died in the opening cutscene with a Rust allocator OOM
+   (8 MB) once the check was bypassed. A mirror is written and read every frame, but it is the PC's
+   *commit* that the compiles need, and a file's pages are the system's cache, not commit.
+3. *New invariant*: with VICTORY_MIRROR_FILE_MB>0, a two-sided copy's mirror is a 64 KiB-aligned range
+   of one sparse file in the process's temporary folder (VICTORY_MIRROR_FILE_DIR overrides), mapped
+   with FILE_MAP_READ|FILE_MAP_WRITE and returned to the arena when the copy goes. The copy's contents,
+   ordering, sends, compare and copy-back are untouched: the mirror is the same bytes, elsewhere. The
+   file is opened with FILE_FLAG_DELETE_ON_CLOSE, so it goes with the process, a crash included. The
+   arena's capacity is the budget; a copy the arena cannot hold makes the stock D3D12 mirror instead,
+   counted in the ledger.
+4. *Dependents*: CardCpu (a File variant and its Drop), CardCpu::allocate (the file first, then the
+   private pages, then the stock buffer), shadow::buffer_sides (so title-buffer mirrors are made the
+   same way as late windows' - the first version of this change covered only the late windows because
+   buffer_sides built its mirror inline), residency::placement_line (the mirror line), and this
+   document. The mirror's consumers (refresh, sends, compare, merge, landing) are unchanged and the
+   tests that pin them stay.
+5. *Failure modes*: no file (a read-only temp folder, no space, a refused view) - the stock mirror, one
+   warning, counted; arena full - the stock mirror per copy, counted; a full volume while the mirror
+   is written - the write to a mapped file can surface as an in-page error (the file lives on the
+   system temp volume, and the capacity is asked for by the operator); the arena's pages are cache, so
+   a flooded cache costs file I/O, not correctness. The pages a mirror lives on are paged by the
+   system like any other file, and the copy code's ordering did not change.
+6. *Verification*: cargo test -p victory-gpu --lib (942 passed / 0 failed / 57 ignored with the GNU
+   toolchain); the title run of 2026-11-30 on the RTX 5050: the switch line and the placement line show
+   file-backed mirrors alive 971 MB of 6,144 MB offered, 0 allocations refused the file, while the
+   CPU-visible resources made reached 9,499 MB (mirrors before this change are most of that class); the
+   world was reached (frames=896) and the opening cutscene ran. The run still ended under commit and
+   file-cache pressure (DirectStorage reads failing with ERROR_NOT_ENOUGH_MEMORY, then exit), which is
+   the pressure D1 removes by deleting the mirrors rather than moving them.
+
+To be deleted with the rest of the two-sided class: VICTORY_MIRROR_FILE_MB, the arena, the File
+variant, and the mirror line.

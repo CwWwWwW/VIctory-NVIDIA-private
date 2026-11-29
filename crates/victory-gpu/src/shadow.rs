@@ -136,11 +136,160 @@ pub(crate) struct Shadow {
 /// shadow's CPU mirror can use pageable process memory. Single-sided buffers
 /// and the upload checker still need a D3D12 resource.
 enum CardCpu {
-    Shared(ID3D12Resource),
+    Shared(ID3D12Resource, u64),
     Private { address: usize, size: u64 },
+    /// File-backed pages ([mirror_take]): a mirror that is not system commit, so a PC whose
+    /// commit is what the driver compiles wait for keeps the room. The view is one allocation of
+    /// the arena at offset at; size is the rounded allocation.
+    File { view: *mut u8, at: u64, size: u64 },
 }
 
 pub(crate) static PRIVATE_CPU_BYTES: AtomicU64 = AtomicU64::new(0);
+/// Live bytes of the two-sided copies' CPU mirrors, by where they live ([mirror_line]).
+pub(crate) static MIRROR_SHARED_BYTES: AtomicU64 = AtomicU64::new(0);
+pub(crate) static MIRROR_FILE_BYTES: AtomicU64 = AtomicU64::new(0);
+static MIRROR_FILE_REFUSED: AtomicU64 = AtomicU64::new(0);
+static MIRROR_FILE_CAPACITY: AtomicU64 = AtomicU64::new(0);
+
+/// The unit the mirror arena hands out: a file mapping's views must start on the allocation
+/// granularity, 64 KiB on every Windows it runs on.
+const MIRROR_PAGE: u64 = 64 << 10;
+
+/// One sparse file whose ranges are the CPU mirrors of two-sided copies when
+/// VICTORY_MIRROR_FILE_MB asks for it.
+///
+/// Why: a two-sided copy is committed three times (title pages, CPU mirror, card side). The
+/// mirror is written and read every frame, but the PC's commit is what the driver's shader
+/// compiles need, and on a 16 GB PC the compiles were held back with the mirrors at some 3-6 GB
+/// (docs/unified-memory-audit.md 3.2, and the run of 2026-11-30 that ran out of commit in the
+/// opening cutscene). File-backed pages are the system's cache, not commit, so the mirror costs
+/// the commit nothing while it is resident. The file is opened with FILE_FLAG_DELETE_ON_CLOSE
+/// and removed when the process's last handle to it closes, a crash included.
+struct MirrorArena {
+    mapping: windows_sys::Win32::Foundation::HANDLE,
+    /// Kept open: the mapping lives as long as the file behind it.
+    _file: std::fs::File,
+    size: u64,
+    /// First byte never handed out.
+    next: u64,
+    /// Ranges given back, by start and length.
+    free: Vec<(u64, u64)>,
+}
+
+static MIRROR_ARENA: std::sync::OnceLock<Option<Mutex<MirrorArena>>> = std::sync::OnceLock::new();
+
+// SAFETY: the arena is a file mapping and its handles: plain numbers the system owns. Every use is
+// under the Mutex it is stored in, and a file mapping's pages may be read and written by any
+// thread; the mirrors they hold are handed to one copy each.
+unsafe impl Send for MirrorArena {}
+
+/// The arena, made on first use from VICTORY_MIRROR_FILE_MB (0 or unset: none; the stock
+/// D3D12 system-memory mirror as before). VICTORY_MIRROR_FILE_DIR names the folder, the
+/// process's temp folder by default.
+fn mirror_arena() -> Option<&'static Mutex<MirrorArena>> {
+    MIRROR_ARENA
+        .get_or_init(|| {
+            let mb = std::env::var("VICTORY_MIRROR_FILE_MB").ok().and_then(|v| v.trim().parse::<u64>().ok()).unwrap_or(0);
+            if mb == 0 {
+                return None;
+            }
+            let size = mb.saturating_mul(1 << 20).next_multiple_of(MIRROR_PAGE);
+            match mirror_arena_make(size) {
+                Some(arena) => {
+                    MIRROR_FILE_CAPACITY.store(size, Ordering::Relaxed);
+                    tracing::info!(
+                        mb = size >> 20,
+                        "a two-sided copy's CPU mirror is file-backed (VICTORY_MIRROR_FILE_MB): its pages are the file cache, not commit"
+                    );
+                    Some(Mutex::new(arena))
+                }
+                None => {
+                    tracing::warn!(
+                        mb,
+                        "VICTORY_MIRROR_FILE_MB asked for file-backed mirrors and the file could not be made: the stock mirrors stay"
+                    );
+                    None
+                }
+            }
+        })
+        .as_ref()
+}
+
+fn mirror_arena_make(size: u64) -> Option<MirrorArena> {
+    use std::os::windows::fs::OpenOptionsExt;
+    use std::os::windows::io::AsRawHandle;
+    use windows_sys::Win32::Foundation::HANDLE;
+    use windows_sys::Win32::Storage::FileSystem::{FILE_FLAG_DELETE_ON_CLOSE, FILE_SHARE_READ, FILE_SHARE_WRITE};
+    use windows_sys::Win32::System::Memory::{CreateFileMappingW, PAGE_READWRITE};
+    let dir = std::env::var_os("VICTORY_MIRROR_FILE_DIR").map_or_else(std::env::temp_dir, std::path::PathBuf::from);
+    let path = dir.join(format!("victory-mirrors-{}.bin", std::process::id()));
+    let file = std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(true)
+        .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE)
+        .custom_flags(FILE_FLAG_DELETE_ON_CLOSE)
+        .open(&path)
+        .ok()?;
+    file.set_len(size).ok()?;
+    // SAFETY: a writable file of at least size bytes, kept open by the arena; the section is unnamed.
+    let mapping: HANDLE = unsafe {
+        CreateFileMappingW(file.as_raw_handle().cast(), std::ptr::null(), PAGE_READWRITE, (size >> 32) as u32, size as u32, std::ptr::null())
+    };
+    if mapping.is_null() {
+        return None;
+    }
+    Some(MirrorArena { mapping, _file: file, size, next: 0, free: Vec::new() })
+}
+
+/// One mirror from the arena: its offset in the file and the view of it. None: not asked for, or
+/// the arena is full or the view was refused (MIRROR_FILE_REFUSED); the caller then makes the
+/// stock D3D12 mirror.
+fn mirror_take(size: u64) -> Option<(u64, *mut u8)> {
+    use windows_sys::Win32::System::Memory::{FILE_MAP_READ, FILE_MAP_WRITE, MapViewOfFile};
+    let arena = mirror_arena()?;
+    let mut arena = arena.lock().unwrap_or_else(|e| e.into_inner());
+    let size = size.max(1).next_multiple_of(MIRROR_PAGE);
+    let at = if let Some(i) = arena.free.iter().position(|&(_, len)| len >= size) {
+        let (start, len) = arena.free[i];
+        if len == size {
+            arena.free.swap_remove(i);
+        } else {
+            arena.free[i] = (start + size, len - size);
+        }
+        start
+    } else if arena.next.saturating_add(size) <= arena.size {
+        let at = arena.next;
+        arena.next += size;
+        at
+    } else {
+        MIRROR_FILE_REFUSED.fetch_add(1, Ordering::Relaxed);
+        return None;
+    };
+    // SAFETY: inside the arena's file, at a 64 KiB-aligned offset, for size bytes.
+    let view = unsafe { MapViewOfFile(arena.mapping, FILE_MAP_READ | FILE_MAP_WRITE, (at >> 32) as u32, at as u32, size as usize) };
+    if view.Value.is_null() {
+        MIRROR_FILE_REFUSED.fetch_add(1, Ordering::Relaxed);
+        arena.free.push((at, size));
+        return None;
+    }
+    MIRROR_FILE_BYTES.fetch_add(size, Ordering::Relaxed);
+    Some((at, view.Value.cast()))
+}
+
+/// A mirror back to the arena.
+fn mirror_give(view: *mut u8, at: u64, size: u64) {
+    use windows_sys::Win32::System::Memory::{MEMORY_MAPPED_VIEW_ADDRESS, UnmapViewOfFile};
+    let size = size.max(1).next_multiple_of(MIRROR_PAGE);
+    // SAFETY: the view of an arena allocation, given back once.
+    unsafe { UnmapViewOfFile(MEMORY_MAPPED_VIEW_ADDRESS { Value: view.cast() }) };
+    MIRROR_FILE_BYTES.fetch_sub(size, Ordering::Relaxed);
+    if let Some(arena) = mirror_arena() {
+        let mut arena = arena.lock().unwrap_or_else(|e| e.into_inner());
+        arena.free.push((at, size));
+    }
+}
 
 impl CardCpu {
     fn private_enabled() -> bool {
@@ -149,6 +298,9 @@ impl CardCpu {
 
     fn allocate(size: u64) -> Option<(Self, *mut u8)> {
         use windows_sys::Win32::System::Memory::{MEM_COMMIT, MEM_RESERVE, PAGE_READWRITE, VirtualAlloc};
+        if let Some((at, view)) = mirror_take(size) {
+            return Some((Self::File { view, at, size }, view));
+        }
         if Self::private_enabled() {
             // SAFETY: fresh, zero-filled process pages owned until this mirror drops.
             let data = unsafe { VirtualAlloc(std::ptr::null(), usize::try_from(size).ok()?, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE) };
@@ -158,47 +310,69 @@ impl CardCpu {
             }
         }
         let (buffer, data) = host()?.shared_buffer(size)?;
-        Some((Self::Shared(buffer), data))
+        MIRROR_SHARED_BYTES.fetch_add(size, Ordering::Relaxed);
+        Some((Self::Shared(buffer, size), data))
     }
 
     fn shared(&self) -> Option<&ID3D12Resource> {
-        match self { Self::Shared(buffer) => Some(buffer), Self::Private { .. } => None }
+        match self {
+            Self::Shared(buffer, _) => Some(buffer),
+            Self::Private { .. } | Self::File { .. } => None,
+        }
     }
 }
 
 impl Drop for CardCpu {
     fn drop(&mut self) {
-        if let Self::Private { address, size } = self {
-            use windows_sys::Win32::System::Memory::{MEM_RELEASE, VirtualFree};
-            // SAFETY: the base of this mirror's VirtualAlloc reservation, released once.
-            unsafe { VirtualFree(*address as *mut _, 0, MEM_RELEASE) };
-            PRIVATE_CPU_BYTES.fetch_sub(*size, Ordering::Relaxed);
+        match self {
+            Self::Private { address, size } => {
+                use windows_sys::Win32::System::Memory::{MEM_RELEASE, VirtualFree};
+                // SAFETY: the base of this mirror's VirtualAlloc reservation, released once.
+                unsafe { VirtualFree(*address as *mut _, 0, MEM_RELEASE) };
+                PRIVATE_CPU_BYTES.fetch_sub(*size, Ordering::Relaxed);
+            }
+            Self::Shared(_, size) => {
+                MIRROR_SHARED_BYTES.fetch_sub(*size, Ordering::Relaxed);
+            }
+            Self::File { view, at, size } => mirror_give(*view, *at, *size),
         }
     }
 }
 
-/// Allocate the GPU side first only for the private-mirror experiment. The
-/// stock path keeps its allocation order and neither path allocates an unused mirror.
+/// The CPU mirrors of the two-sided copies that live now, by where they live.
+pub(crate) fn mirror_line() -> String {
+    format!(
+        "CPU mirrors of two-sided copies, alive: shared {} MB, private {} MB, file-backed {} MB of {} MB offered ({} allocations refused the file)",
+        MIRROR_SHARED_BYTES.load(Ordering::Relaxed) >> 20,
+        PRIVATE_CPU_BYTES.load(Ordering::Relaxed) >> 20,
+        MIRROR_FILE_BYTES.load(Ordering::Relaxed) >> 20,
+        MIRROR_FILE_CAPACITY.load(Ordering::Relaxed) >> 20,
+        MIRROR_FILE_REFUSED.load(Ordering::Relaxed),
+    )
+}
+
+/// The two sides of a title buffer's host copy: the GPU side when the card has room
+/// (make_card), and the CPU side. The CPU side is a mirror only when there is a GPU side to
+/// mirror; it is made through [`CardCpu::allocate`] like every other mirror, so the file-backed
+/// mirrors (VICTORY_MIRROR_FILE_MB) cover the buffer copies too, not just their late windows.
 fn buffer_sides(size: u64, make_card: fn(u64) -> Option<ID3D12Resource>, counted: &AtomicU64)
     -> Option<(ID3D12Resource, *mut u8, Option<CardCpu>)>
 {
     let host = host()?;
-    if CardCpu::private_enabled() {
-        if let Some(gpu) = make_card(size) {
-            if let Some((cpu, data)) = CardCpu::allocate(size) {
-                return Some((gpu, data, Some(cpu)));
+    if let Some(gpu) = make_card(size) {
+        match CardCpu::allocate(size) {
+            Some((cpu, data)) => return Some((gpu, data, Some(cpu))),
+            None => {
+                // The card's side is made and the mirror is not: the card side goes back to
+                // the count that reserved it, and the copy is the one-sided system copy.
+                counted.fetch_sub(size, Ordering::Relaxed);
+                let (buffer, data) = host.shared_buffer(size)?;
+                return Some((buffer, data, None));
             }
-            counted.fetch_sub(size, Ordering::Relaxed);
-            return None;
         }
-        let (buffer, data) = host.shared_buffer(size)?;
-        return Some((buffer, data, None));
     }
     let (buffer, data) = host.shared_buffer(size)?;
-    Some(match make_card(size) {
-        Some(gpu) => (gpu, data, Some(CardCpu::Shared(buffer))),
-        None => (buffer, data, None),
-    })
+    Some((buffer, data, None))
 }
 
 /// What a copy in the card's memory ([`cards`]) has beside the buffer
@@ -1019,7 +1193,7 @@ fn card_late_windows() {
         let mut shadow = Shadow::new(on_card, old.data, gpu, start, len);
         shadow.window = true;
         shadow.card = Some(Card {
-            staging: CardCpu::Shared(old.buffer.clone()),
+            staging: CardCpu::Shared(old.buffer.clone(), old.len),
             before: std::sync::OnceLock::new(),
             before_lock: Mutex::new(()),
             dirty: Mutex::default(),
@@ -7222,7 +7396,7 @@ impl Shadow {
         let mut shadow = Shadow::new(none(), data, 0, start, len);
         if card {
             shadow.card = Some(Card {
-                staging: CardCpu::Shared(none()),
+                staging: CardCpu::Shared(none(), len),
                 before: std::sync::OnceLock::new(),
                 before_lock: Mutex::new(()),
                 dirty: Mutex::default(),
@@ -7426,7 +7600,7 @@ mod land_tests {
         unsafe { std::ptr::write_bytes(data, 0, len) };
         let mut shadow = Shadow::new(buffer.clone(), data, 0, title as u64, len as u64);
         shadow.card = Some(Card {
-            staging: super::CardCpu::Shared(buffer),
+            staging: super::CardCpu::Shared(buffer, len as u64),
             before: std::sync::OnceLock::new(),
             before_lock: Mutex::new(()),
             dirty: Mutex::default(),
