@@ -506,3 +506,42 @@ The switches stay off by default: the mechanism is right and tested, and the yie
 limited by its fragmented page-pool ranges (Holes), not by the mechanism. Section 13's conclusion
 stands: the commit wall is moved by not making copies where the ranges allow it, and by making the
 test machine's commit larger, which needs elevation and a restart.
+
+## 16. Negative result: a commit reserve cannot be kept where commit is already gone
+
+Decision record for the commit slack tried on 2026-11-30 and withdrawn in the same round.
+
+1. *Assumption changed*: the run's fatal allocation is the card driver's compiler inside a pipeline
+   creation; the floors (`crate::memguard`) refuse a compile that would start without room, but a
+   compile that started with room can still overshoot while it runs, and nothing can be refused half
+   way. The idea was a slice of commit the layer holds and gives back at that moment, so the
+   allocation that cannot be caught finds memory instead of ending the process.
+2. *Why attractive*: on this 16 GB PC the free commit during the title's runs sits between 250 MB
+   and 1.4 GB and the pagefile grows under the pressure (measured: commit limit 28.9 -> 41 GB,
+   pagefile 13 -> 25.5 GB), so the failing allocation had no reserve to fall back on: memguard can
+   only keep new work out, not save work already in flight.
+3. *Invariant tried*: `VICTORY_COMMIT_RESERVE_MB` committed (never touched, so commit is charged and
+   no page of RAM is) at the first `residency::refresh`; a thread of its own samples the free commit
+   every 50 ms and frees the reservation when it falls under `VICTORY_COMMIT_RELEASE_MB` while a
+   driver compile is running (`compilemem::compiling`), or under a hard 64 MB whatever runs, and
+   takes it again once commit is comfortable. Admission did not count it as free (a first version
+   that did let compiles start on it and spent it in the title's startup).
+4. *Dependents*: a new `commit` module, a `compilemem::compiling()` query, `residency::refresh`'s
+   call and the ledger line. Its unit tests passed: a committed reservation is taken and given back,
+   and the release decision is gated on the threshold and a running compile.
+5. *Failure modes found*: on this PC the free commit is already 1-2.5 GB at startup while the
+   title's own first compiles run, so reserving 2 GB dropped the free commit under the release
+   threshold at once and the first tick of the watchdog (50 ms) gave it back - measured in the log:
+   armed 19:41:45.654, given back 19:41:45.705. Both title runs with the reserve ended earlier than
+   the same configuration without it (startup death with 4 MB free to commit; run-slack2/3 logs and
+   the 5-second samples kept). A reserve cannot be sized on a machine whose free commit is under
+   the reserve while compiles run: it is either released before the danger, or it is itself what
+   makes commit that low, and an allocation failing inside the driver does not wait for a 50 ms
+   watchdog in any case.
+6. *Verification and outcome*: `cargo test -p victory-gpu --lib` passed with the module (including
+   its two tests) and the title runs recorded the immediate release and the early deaths. The module
+   was withdrawn in the same round - no mixed state - and the tree is back to section 15's state.
+
+Conclusion: on this PC the lever is not reserving commit but using less of it (the Direct class,
+sections 13 and 15, and the copies' classes in sections 11 and 12) or a permanently larger pagefile,
+which needs elevation and a restart and is not part of the branch.
