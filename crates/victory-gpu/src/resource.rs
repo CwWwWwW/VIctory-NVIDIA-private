@@ -4403,7 +4403,10 @@ fn hand_out_resource(
     #[cfg(windows)]
     if desc.dimension == BUFFER {
         let at = std::ptr::from_ref::<Resource>(&resource) as usize;
-        crate::shadow::register(at, resource.data() as u64, desc.width);
+        // ALLOW_UNORDERED_ACCESS (the console's flag bit 2 in the description's flags): the only
+        // way a shader can write a buffer, and what the placement policy reads to give a read-only
+        // buffer the mapped class (crate::shadow::mapped_readonly_for).
+        crate::shadow::register_with_flags(at, resource.data() as u64, desc.width, desc.flags & 4 != 0);
     }
     object::hand_out(RESOURCE, resource, iid, &RESOURCE_IIDS, out)
 }

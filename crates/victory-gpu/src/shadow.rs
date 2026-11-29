@@ -108,6 +108,9 @@ pub(crate) struct Shadow {
     wc: AtomicU8,
     /// A window in card memory the CPU maps ([`window_mapped_for`]).
     mapped: bool,
+    /// Bytes this copy holds in the read-only mapped class ([mapped_readonly_for]), 0 otherwise:
+    /// what the class's budget is counted with and given back when the copy goes.
+    mapped_own: u64,
     /// With `crate::inplace`: not a copy at all. `buffer` is placed in a
     /// heap opened on the title memory itself, so shaders read and write
     /// the title's own bytes and nothing is copied either way. The heap,
@@ -348,6 +351,67 @@ pub(crate) fn mirror_line() -> String {
         MIRROR_FILE_BYTES.load(Ordering::Relaxed) >> 20,
         MIRROR_FILE_CAPACITY.load(Ordering::Relaxed) >> 20,
         MIRROR_FILE_REFUSED.load(Ordering::Relaxed),
+    )
+}
+
+
+/// The read-only title buffers' class: one buffer in card memory the CPU maps, no mirror, no
+/// send, and (shaders cannot write it) no copy-back (`VICTORY_MAPPED_READONLY=1`; budget
+/// `VICTORY_MAPPED_READONLY_MB`, 4096 MB by default).
+///
+/// Why: a buffer shaders only read is copied title -> mirror -> card today, two host buffers and a
+/// GPU copy after the CPU's. In card memory the CPU maps the refresh is one CPU copy into the
+/// mapping and the card side is the buffer itself. The class is for resources the title made
+/// without ALLOW_UNORDERED_ACCESS, which D3D12 keeps shaders from writing; the layer's own copies
+/// into one still go through the stock snapshot path (counted in the ledger when they happen).
+static MAPPED_READONLY_BYTES: AtomicU64 = AtomicU64::new(0);
+static MAPPED_READONLY_REFUSED: AtomicU64 = AtomicU64::new(0);
+static MAPPED_READONLY_WRITTEN: AtomicU64 = AtomicU64::new(0);
+
+fn mapped_readonly_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_MAPPED_READONLY").is_some_and(|v| v == "1"))
+}
+
+fn mapped_readonly_most() -> u64 {
+    static MOST: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+    *MOST.get_or_init(|| {
+        std::env::var("VICTORY_MAPPED_READONLY_MB").ok().and_then(|v| v.trim().parse::<u64>().ok()).unwrap_or(4096) << 20
+    })
+}
+
+fn mapped_readonly_for(size: u64) -> Option<(ID3D12Resource, *mut u8)> {
+    let most = mapped_readonly_most();
+    if most == 0 {
+        return None;
+    }
+    let host = host()?;
+    if let Some([budget, used, ..]) = host.video_memory()
+        && used + size > budget / 10 * 8
+    {
+        return None;
+    }
+    if MAPPED_READONLY_BYTES.fetch_add(size, Ordering::Relaxed) + size > most {
+        MAPPED_READONLY_BYTES.fetch_sub(size, Ordering::Relaxed);
+        MAPPED_READONLY_REFUSED.fetch_add(1, Ordering::Relaxed);
+        return None;
+    }
+    let made = host.mapped_card_buffer(size, true);
+    if made.is_none() {
+        MAPPED_READONLY_BYTES.fetch_sub(size, Ordering::Relaxed);
+        MAPPED_READONLY_REFUSED.fetch_add(1, Ordering::Relaxed);
+    }
+    made
+}
+
+/// The ledger's line for the read-only mapped class.
+pub(crate) fn mapped_readonly_line() -> String {
+    format!(
+        "read-only buffers mapped in card memory: {} MB of {} MB offered ({} refused the card), {} MB the layer itself declared written",
+        MAPPED_READONLY_BYTES.load(Ordering::Relaxed) >> 20,
+        mapped_readonly_most() >> 20,
+        MAPPED_READONLY_REFUSED.load(Ordering::Relaxed),
+        MAPPED_READONLY_WRITTEN.load(Ordering::Relaxed) >> 20,
     )
 }
 
@@ -4751,6 +4815,9 @@ impl Drop for Shadow {
             // A write-combined buffer's (`wc_bar`), counted with card sides.
             CARD_BYTES[0].fetch_sub(self.width(), Ordering::Relaxed);
         }
+        if self.mapped_own != 0 {
+            MAPPED_READONLY_BYTES.fetch_sub(self.mapped_own, Ordering::Relaxed);
+        }
         if let Some(card) = &mut self.card {
             if card.arena == Arena::OnCard {
                 ARENA_CARD_BYTES.fetch_sub(card.size, Ordering::Relaxed);
@@ -5540,6 +5607,7 @@ impl Shadow {
             changes_only: Default::default(),
             wc: AtomicU8::new(0),
             mapped: false,
+            mapped_own: 0,
             place: None,
             place_keep: None,
             fallback: (0, crate::residency::Fallback::ViewCopy),
@@ -5603,6 +5671,12 @@ impl Shadow {
         }
         self.written.store(true, Ordering::Relaxed);
         let len = len.min(self.left(address));
+        // A read-only buffer the layer itself writes (a copy into it): D3D12 keeps shaders from
+        // writing it, so the class has no GPU-side copy-back; the stock snapshot path still keeps
+        // the title's bytes right, at what it costs, and the ledger counts what went through it.
+        if self.mapped && self.card.is_none() && !self.window {
+            MAPPED_READONLY_WRITTEN.fetch_add(len as u64, Ordering::Relaxed);
+        }
         list.defer_gpu_write(self, address as usize, len as usize);
     }
 
@@ -7776,6 +7850,10 @@ mod land_tests {
 struct Entry {
     end: u64,
     shadow: Option<Arc<Shadow>>,
+    /// Whether shaders may write the buffer (the title made it with ALLOW_UNORDERED_ACCESS). A
+    /// buffer without it can only be read by shaders: the placement policy may keep its GPU copy
+    /// in card memory the CPU maps and let the CPU's writes go there directly.
+    writable: bool,
 }
 
 /// Title buffers by (start address, resource), with their copy once made.
@@ -7855,11 +7933,18 @@ fn buffers_read() -> std::sync::RwLockReadGuard<'static, BTreeMap<(u64, usize), 
 
 /// A title buffer exists at `start` (`len` bytes).
 pub(crate) fn register(resource: usize, start: u64, len: u64) {
+    register_with_flags(resource, start, len, true);
+}
+
+/// A title buffer exists at `start` (`len` bytes), and shaders may or may not write it
+/// (`ALLOW_UNORDERED_ACCESS`: the title's resource flags).
+pub(crate) fn register_with_flags(resource: usize, start: u64, len: u64, writable: bool) {
     buffers().insert(
         (start, resource),
         Entry {
             end: start + len,
             shadow: None,
+            writable,
         },
     );
 }
@@ -8094,6 +8179,7 @@ fn lookup(address: u64, len: u64, any: bool) -> Option<Arc<Shadow>> {
         return loose(address, end, len <= 1, any);
     };
     let entry = map.get_mut(&key)?;
+    let writable = entry.writable;
     if entry.shadow.is_none() {
         let len = entry.end - key.0;
         // Rounded up so that views ending in the buffer's last 256 bytes fit.
@@ -8138,6 +8224,19 @@ fn lookup(address: u64, len: u64, any: bool) -> Option<Arc<Shadow>> {
             let mut shadow = Shadow::new(buffer, data, gpu, key.0, len);
             shadow.mapped = true;
             *shadow.wc.get_mut() = 2;
+            entry.shadow = Some(Arc::new(shadow));
+            return entry.shadow.clone();
+        }
+        // Read-only title buffers (no ALLOW_UNORDERED_ACCESS: D3D12 keeps shaders from writing
+        // them) in card memory the CPU maps (VICTORY_MAPPED_READONLY): one side, refreshed by one
+        // CPU copy, nothing sent, and no copy-back to make: the GPU never writes it.
+        if !writable && mapped_readonly_on() && let Some((buffer, data)) = mapped_readonly_for(size) {
+            crate::host::name(&buffer, || format!("title buffer {:#x}+{len:#x} read-only, mapped on the card", key.0));
+            // SAFETY: a live buffer.
+            let gpu = unsafe { buffer.GetGPUVirtualAddress() };
+            let mut shadow = Shadow::new(buffer, data, gpu, key.0, len);
+            shadow.mapped = true;
+            shadow.mapped_own = size;
             entry.shadow = Some(Arc::new(shadow));
             return entry.shadow.clone();
         }

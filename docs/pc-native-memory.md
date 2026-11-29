@@ -344,3 +344,45 @@ a step of the migration, not its destination: when D1 lands the mirror is gone a
 
 To be deleted with the rest of the two-sided class: VICTORY_MIRROR_FILE_MB, the arena, the File
 variant, and the mirror line.
+
+## 12. Step M2: read-only title buffers go to card memory the CPU maps
+
+Decision record on the mandate's six questions, for the class at `VICTORY_MAPPED_READONLY`.
+
+1. *Assumption changed*: every title buffer's GPU copy is either two-sided (a CPU-visible mirror
+   plus a device-local side) or a one-sided system-memory copy; no class looks at whether shaders
+   can write the buffer at all.
+2. *Why undesirable*: a buffer the title made without ALLOW_UNORDERED_ACCESS cannot be written by
+   any shader - D3D12 has no other write path for a resource - so its copy needs no GPU-side
+   compare, no fetch and no copy-back. Yet it pays for the two-sided class: a full CPU mirror in
+   system memory (commit, the thing this 16 GB PC runs out of) and a GPU upload copy after every
+   CPU refresh. The title's read-only buffers (vertex, index, constant and stream data) are the
+   bulk of the copies the ledger counts.
+3. *New invariant*: a buffer resource registered without ALLOW_UNORDERED_ACCESS (console
+   description flags bit 2, `resource.rs` at registration) is eligible for the read-only mapped
+   class: one GPU_UPLOAD buffer (card memory the CPU maps), no mirror, nothing sent, no copy-back.
+   A refresh is one CPU copy from title pages into the mapping. The class is bounded by its own
+   budget (VICTORY_MAPPED_READONLY_MB, 4096 MB), requires GPUUploadHeapSupported, and leaves the
+   card's budget a 20% margin so it cannot crowd out textures and targets. A layer-issued write to
+   such a copy (a CopyBufferRegion into it; shaders cannot) still takes the stock snapshot path -
+   correct, and slow - and the ledger counts those bytes (MAPPED_READONLY_WRITTEN) so the
+   assumption is measured on every run, not assumed.
+4. *Dependents*: `shadow::Entry.writable` (from `resource.rs`'s description flags), the buffer
+   copy creation in `shadow::lookup`, a Shadow flag and its accounting (`mapped_own`, given back
+   on drop), the placement ledger (`mapped_readonly_line`), and this document. The consumers of a
+   copy (refresh, sends, compare, merge, landing) are unchanged.
+5. *Failure modes*: the card's budget has no room - the stock path, one counter; a resource the
+   flag says is read-only but the layer copies into - the snapshot path keeps contents right and
+   the counter shows it, so the class can be withdrawn for that copy in a later revision; the
+   switch is off - nothing changes (the class is opt-in until measured on more cards). The
+   card's memory is still the card's: a copy here costs VRAM, which this 8 GB card has little of
+   at the title's Series S settings.
+6. *Verification*: cargo test -p victory-gpu --lib, 942 passed / 0 failed / 57 ignored with the GNU
+   toolchain. The title run of 2026-11-30 on the RTX 5050: the ledger line showed the class
+   admitting 188 MB of the 4,096 MB offered (the card's 80% line was already full, so most
+   read-only buffers fell back to the stock path), and 0 MB declared written by the layer - the
+   read-only invariant held on every copy the class took. The title ran at 17.7 fps in the world,
+   the best seen on this machine (earlier runs: 3 to 9 fps while compiling, and the opening
+   cutscene at 8.7 fps), before the run hit the 28.9 GB commit limit and pipeline creation began
+   failing with 0x8007000e. The class is kept behind its switch until an A/B on a card with room,
+   and the commit limit is the next target of the migration (D1).
