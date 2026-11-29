@@ -1,0 +1,304 @@
+# PC-native memory placement: the architecture this layer moves to
+
+Status: design, 2026-11-30 (round 2). This file replaces the per-buffer copy
+machinery described in unified-memory-audit.md, memory-separation.md and
+copy-bridges.md as the design of record; those documents stay as the record of
+the measurements and the interim work. Nothing here is a claim about a run of
+the title.
+
+## 1. What is changed, and why
+
+The console has one memory: a GPU address is a CPU address and both processors
+read and write the same bytes. This tree reproduces that by keeping title memory
+in Windows pages and giving the host GPU copies of it. A copy has been
+two-sided (a CPU-visible mirror and a device-local side, with refresh, sends, a
+hash compare and copy-back), or single-sided in system memory when a copy was
+refused a device-local side by a size threshold. Three measurements say the
+arrangement is not the one this hardware wants.
+
+1. A GPU read of system memory is 34.5x slower than one of card memory, and a
+   GPU store 51x slower. Measured on this machine (RTX 5050 Laptop, 8 GB, driver
+   32.0.16.2114, host::bus, 256 MiB buffer, median of 7): shaders read 9.9 GB/s
+   from the PC's memory against 340.0 GB/s from the card's, and store 2.1 GB/s
+   against 108.0 GB/s. Anything the GPU reads or writes belongs on the card if
+   it can.
+2. Card memory the CPU maps (a resizable BAR, D3D12_HEAP_TYPE_GPU_UPLOAD) is,
+   to shaders, card memory: they read 339.4 GB/s and store 107.2 GB/s. The CPU
+   writes it at 10.7 GB/s, against 25.6 GB/s into the PC's memory. This is the
+   console's shape on a PC that has a BAR: the CPU's writes land in card memory
+   directly, with no system-memory mirror and no upload copy between them and
+   the shaders.
+3. The CPU reads card memory it maps at 0.04 GB/s. What the title reads back
+   must be brought down by a copy on the card, as the readback path does today;
+   it can never be read through the mapping.
+
+The current design was built for cards where the BAR was absent or unused, and
+it pays for the fallback everywhere: a carded buffer is committed three times
+(title pages, mirror, card; unified-memory-audit.md section 3.2 quotes 592 MB
+of card copies against 5.7 GB of system memory on an RTX 4070 SUPER), a dirty
+page goes up in two copies (CPU into the mirror, then a GPU copy into the card),
+and a refused copy is refused for the session. Its coherence machinery is
+correspondingly duplicated: write watching, guarded views, a CPU snapshot per
+submission, a GPU hash compare, a relay, landing threads.
+
+The new architecture keeps exactly one host buffer per copy, in the cheapest
+memory class that serves the access pattern, and makes the class explicit,
+measured and revisable. Title pages remain the CPU's authority; the one host
+buffer is the GPU's. Everything the two exchange is the same coherence work as
+before (what the CPU changed goes up, what shaders wrote comes back), but there
+is no second host buffer and no copy between host buffers.
+
+## 2. What must stay true (observable semantics)
+
+- XMem* and the kernel memory APIs keep their present contract: addresses,
+  alignment, commit and reserve behaviour, write-combining, GPU-read-only
+  intervals, VirtualQuery answers, and the 40-bit reach of translated shaders.
+- D3D12.X resources keep their identity and contents: a title buffer, window,
+  texture, render target and by-address structure read the same bytes after the
+  change. This is what the tests in shadow.rs, memory.rs, inplace.rs and xmem.rs
+  pin, and they stay.
+- Ordering: what shaders wrote is visible to title CPU reads only after the
+  copy-back the layer already performs; what the title wrote is visible to
+  shaders only after the refresh the layer already performs. The placement work
+  changes where the bytes are copied, not when they become visible.
+- Failure modes stay at least as safe: a failed allocation, a lost device, a
+  full card and a pagefile refusal must degrade as today, and a placement
+  decision must never be able to lose bytes.
+
+## 3. The placement classes
+
+placement::Placement names where a copy's GPU-visible bytes live. Exactly one
+exists per copy.
+
+| Class | One host buffer in | GPU read | GPU write | CPU write reaches it | CPU read of it |
+| --- | --- | --- | --- | --- | --- |
+| Direct | none: a heap opened over the title's bytes | 9.9 GB/s | 2.1 GB/s | direct (title pages) | direct |
+| Mapped | GPU_UPLOAD (card memory the CPU maps) | 339 GB/s | 107 GB/s | CPU copy 10.7 GB/s | no: copy down |
+| Device | DEFAULT (card memory) | 340 GB/s | 108 GB/s | staging copy | no: copy down |
+| System | CUSTOM/WRITE_BACK/L0 (PC memory) | 9.9 GB/s | 2.1 GB/s | CPU copy 25.6 GB/s | direct |
+
+Direct is the old in-place path (inplace.rs) and is now a first-class class
+instead of an experiment: the only class with no copy at all, right where the
+GPU's access is rare enough that the bus does not matter. It requires openable
+backing: private memory committed whole, or one contiguous run of one SEC_COMMIT
+section.
+
+Mapped is the class these measurements call for: the CPU's writes land in card
+memory through the mapping, so a refresh is one memcpy from title pages into the
+mapping and there is no upload copy after it. Its copy-back is a GPU pass (hash
+compare, fetch) and a merge into title pages, as card_back does today for a
+device-local side. It requires GPUUploadHeapSupported and room in the card's
+local budget; it competes with textures, targets and Device copies for that
+budget, and the ledger decides.
+
+Device is for what Mapped cannot be: textures and render targets (layout,
+format and depth rules), buffers produced on the card frame after frame, and
+large copies that need a device heap. It keeps the GPU-side hash compare and
+declared-write copy-back of today; what it loses is the persistent CPU mirror:
+its CPU side is title memory itself, and dirty pages go into a transient
+staging ring at submission time.
+
+System remains for the cases the hardware cannot serve: a full card budget, a
+host without a BAR, memory that cannot be opened (Direct unavailable) and is too
+large to promote. One CPU-visible buffer, written directly, shaders reaching it
+over the bus, as a refused copy does today. It is the fallback, not the default.
+
+## 4. Decisions, on the mandate's six questions
+
+### D1. A copy has one host buffer, not two
+
+1. Assumption changed: a carded copy keeps a full-size CPU-visible mirror
+   beside its device-local side. Dirty pages go title -> mirror -> card, and
+   shader writes go card -> fetched buffer -> mirror -> title.
+2. Why undesirable: the mirror is a full second allocation and a full extra
+   copy in both directions; on this machine a carded copy is committed three
+   times. The GPU never reads the mirror. A Mapped copy gives the same GPU
+   performance without the mirror and the CPU can write it directly.
+3. New invariant: for every copy exactly one host buffer exists; title pages
+   are the CPU's copy and the host buffer is the GPU's. A Device copy's
+   CPU-to-GPU direction is transient staging; a Mapped copy's is the mapping
+   itself; Direct has no host buffer; System's host buffer is written directly.
+4. Dependents: shadow::Shadow (drop Card::staging and the two-sided send),
+   host::card_before and card_back (operate on the single buffer; compare and
+   fetch stay), host::send (staging for Device only), land, ahead, residency
+   (one allocation per copy), the copy tests, the two copy-bridge documents.
+5. Failure modes: an undeclared shader write is lost for Mapped exactly as for
+   Device today (the GPU-side compare is the net); a Device copy needs its
+   staging ring large enough and ordered (the ring is per submission and the
+   relay already orders submissions); a Mapped copy whose BAR disappears fails
+   through the same device-loss path as today.
+6. Verification: unit tests that a copy has one host buffer and that the merge
+   writes title pages once; the WARP tests of send, compare, fetch and merge;
+   the bus bench; a synthetic Host::submit harness; the game's run, frame line
+   and memory line.
+
+### D2. Placement is decided from the access pattern and the ledger, not a size threshold
+
+1. Assumption changed: card_for and window_card_for admit a device-local side
+   by buffer size (card_limits), and a refusal is permanent (shadow.rs:291).
+2. Why undesirable: size does not predict what the GPU does with the bytes. On
+   an 8 GB card the first refusals decide the session's placement even after the
+   card frees memory.
+3. New invariant: placement::decide(profile, host, ledger) chooses the class
+   from the writes and reads observed for the copy (write-combined attribute,
+   declared shader writes, counted GPU reads and CPU dirty pages), the memory
+   type attributes of the title allocation, and the bytes each class has free.
+   A decision is revisited when the ledger changes materially; a demotion keeps
+   the copy's contents.
+4. Dependents: shadow (admission, per-copy counters), residency (ledger by
+   class), windows and arenas (the same decision), host (buffer factories per
+   class), and the tests that pin thresholds.
+5. Failure modes: a wrong decision is a performance bug, not a correctness bug,
+   because every class implements the same coherence contract. Decision flap is
+   bounded by a minimum residency time and a hysteresis on the ledger. A
+   promotion that cannot complete leaves the copy in its old class.
+6. Verification: the decision function is pure and unit-tested over profiles;
+   the ledger line reports bytes and decisions by class; the game A/B compares
+   frame time and the memory line.
+
+### D3. Memory the GPU does not touch leaves the copy machinery
+
+1. Assumption changed: every title buffer and window gets a host copy when a
+   draw binds it, whether or not the GPU ever reads those bytes.
+2. Why undesirable: copies cost memory and bookkeeping for bytes that never
+   reach a shader.
+3. New invariant: a Direct placement is made for memory whose profile shows no
+   GPU reads in the observation window, when its backing is openable; otherwise
+   it stays unbacked until the first real GPU use decides.
+4. Dependents: shadow::lookup and made_window, descriptors that read the
+   title's bytes themselves, the watch's write notes for the range.
+5. Failure modes: a stale profile that promotes nothing for a range the GPU
+   later reads costs one decision latency, not correctness. Memory reached only
+   through raw 40-bit addresses still uses the by-address machinery.
+6. Verification: counters of copies made and never asked for (asked == 0), the
+   placement line, a WARP test that a draw naming a range brings it up.
+
+### D4. Console memory attributes are consumed, not ignored
+
+1. Assumption changed: write-combined memory is detected after the fact and
+   special-cased (VICTORY_WC_*); the allocation's MemoryType and bandwidth class
+   are otherwise ignored.
+2. Why undesirable: the console's memory types are the title's own statement of
+   intent. The layer can use them as the policy's first input instead of
+   guessing from size and later observation.
+3. New invariant: XMemAlloc's attributes select a hint for the placement policy
+   (write-combined -> Mapped preferred; GPU-optimal -> card memory preferred;
+   standard -> system unless the GPU's use says otherwise; 32-bit heap -> its own
+   path, unchanged). Hints are inputs to D2's decision, not promises.
+4. Dependents: xmem (title_memory_allocated carries the attributes), shadow
+   (profile), residency (ledger categories), the by-address arena.
+5. Failure modes: an attribute the layer mis-reads changes placement, not
+   contents. The ABI is decoded from independently derived constants; no GDK or
+   NDA text goes in the tree (public-gdk.md, docs/asset-policy.md).
+6. Verification: the attributes xmem already decodes are logged; a run's
+   placement line correlates hint with class; tests pin the decode.
+
+### D5. Obsolete mechanisms go with the migration
+
+When D1-D4 are in place, these are deleted rather than left behind a switch:
+Card::staging and the two-sided send (host/send.rs keeps only the staging-ring
+path), VICTORY_CARD_CPU_HEAP, VICTORY_CARD_ALL, the legacy in-place levels
+(VICTORY_INPLACE=1/2), VICTORY_WC_BAR, VICTORY_WINDOWS_BAR_MB,
+VICTORY_WINDOWS_OWN and the second-side experiments, the stale comments the
+audit lists (unified-memory-audit.md section 9), and the tests that pin the old
+placement rules. Switches stay only where two hardware paths genuinely need
+them (Mapped vs Device availability, and the fallback to System).
+
+## 5. The ledger
+
+residency grows from counters into the accounting that decides: bytes live and
+peak by placement class and category (textures, targets, copies, windows,
+arenas, staging, fixed), the card's DXGI budget and use, and the bytes each
+class may still take. placement::decide is the only consumer; placement_line
+prints it and the tests pin its arithmetic. Every number the decision uses is in
+one line of the log, so a run's placement can be read back and one decision
+changed without touching the copy code.
+
+## 6. The runtime side of Direct
+
+Direct is only sound if the title's memory calls are coordinated with the
+layer's opened heaps: while a heap is open on title pages, VirtualFree,
+VirtualProtect and decommit fail with error 87, and a remap splits the run. The
+migration therefore makes xmem notify the GPU side before these calls
+(title_memory_freeing and title_memory_unmapping exist today and reach inplace),
+and the GPU side closes the placed resources and heaps and waits for the flights
+that hold them before the title's call proceeds. Until that is done, Direct
+stays behind its switch and only the mirror path serves the class.
+
+The probe added a sharper constraint: even a single barrier out of COMMON on a
+buffer placed in an opened heap pins the host pages permanently - VirtualFree
+then fails with error 87 for the rest of the process, even after the heap and
+the device are gone - while copy-only use does not pin them. A Direct copy must
+therefore either never leave COMMON (copy-only and read-only use) or the layer
+must accept the pin for the title allocation's whole life. That measurement is
+the strongest reason Direct stays behind its switch until the title's memory
+lifetimes are known.
+
+## 7. Verification
+
+- cargo check --workspace --all-targets and cargo test -p victory-gpu --lib
+  (915 passed / 0 failed / 57 ignored on this PC at 829188e plus PR 2538 with
+  the GNU toolchain), and CI's cargo test --workspace gate.
+- host::bus on the RTX 5050 (section 1 figures) and the placement line from a
+  synthetic host run.
+- WARP tests for the new class's send/compare/merge; the ignored on-card tests
+  for the BAR path.
+- The title run the user is preparing: frame time, the placement line, the
+  memory line, VICTORY_MEMORY_REPORT, and an A/B against the PR-2538 build.
+
+## 8. What only the title can settle
+
+- Which of the layer's readers touch Mapped copies on the CPU.
+- Whether the title's own reads of GPU-optimal memory are frequent enough to
+  make Mapped's 0.04 GB/s read path a problem (they should be served from title
+  pages, not from the mapping).
+- The BAR's usable size against textures and targets on an 8 GB card.
+- How often the title frees or protects memory the layer has opened for a
+  Direct copy (section 6), and how long a free may wait for the flights.
+
+## 9. Sources
+
+docs/unified-memory-audit.md, docs/memory-separation.md, docs/copy-bridges.md,
+docs/windows-memory.md, PR-2538 commits c9887c4, 53094eb and 56dd8d8, host::bus
+and the memory probe on the RTX 5050 (2026-11-30), and the read-only audits of
+this tree at 829188e.
+
+## 10. Hardware the design was checked on (RTX 5050 Laptop, 2026-11-30)
+
+The probe (memprobe/REPORT.md, kept out of this tree) ran on the target
+machine: Windows 11, NVIDIA GeForce RTX 5050 Laptop GPU, 8 GB, driver
+32.0.16.2114, a D3D12 device at feature level 12_2 with interfaces to
+ID3D12Device14.
+
+| fact | answer |
+| --- | --- |
+| D3D12_HEAP_TYPE_GPU_UPLOAD | supported (D3D12_OPTIONS16 GPUUploadHeapSupported) |
+| enhanced barriers (OPTIONS12) | supported |
+| existing heaps feature | supported; FromAddress, FromAddress1 and FromFileMapping all opened |
+| GPU virtual address bits | 40 per resource, 44 per process |
+| DXGI local budget | 6.97 GiB at rest |
+| opened heap: GPU reads CPU bytes | yes |
+| opened heap: GPU writes reach CPU bytes | yes (GPU copy into it, then the CPU's pointer saw the bytes) |
+| while a heap stands | decommit and protect inside it refused; outside it unchanged |
+| SEC_RESERVE section | refused by FromFileMapping (0x80070057); SEC_COMMIT accepted |
+| opening cost | 11-16 ms per 64 MiB, 75-110 ms per 512 MiB; the working set grows by the opened size |
+| GPU copy read from WRITE_BACK system memory | 26.5 GB/s |
+| GPU copy read from GPU_UPLOAD | 238.1 GB/s |
+| GPU copy VRAM to VRAM | 255.4 GB/s |
+| GPU copy VRAM to READBACK | 27.1 GB/s |
+| CPU writes into GPU_UPLOAD | 20.8 GB/s (against 96.4 GB/s into system memory) |
+| CPU reads out of a READBACK mapping | 40.0 GB/s |
+| MEM_WRITE_WATCH and GetWriteWatch | works at 4 KiB granularity, on 2 GiB too |
+| a barrier out of COMMON on a resource in an opened heap | pins the host pages for the rest of the process; copy-only use does not |
+| ClearUnorderedAccessViewUint with a raw (UNKNOWN format) UAV | invalid call, removes the device; a typed R32_UINT UAV after a COMMON to UNORDERED_ACCESS barrier works |
+
+What this settles for the design: Mapped is possible on this machine and is
+what the class table says; Direct is possible over SEC_COMMIT sections, so the
+page-pool sections should be made SEC_COMMIT where the title's pages are
+committed (a change to xmem), with the pages an open heap holds charged to the
+working set; a write the GPU makes into an opened heap reaches the CPU's bytes
+of it; and SEC_RESERVE, the pool's shape on Windows today, is exactly what the
+runtime refuses. What it does not settle: whether the title frees or protects
+memory the layer has opened (section 6), and whether a UAV clear on an opened
+heap is safe (the probe removed a device doing one, and its control removed one
+too, so the probe's own UAV setup is the first suspicion).
