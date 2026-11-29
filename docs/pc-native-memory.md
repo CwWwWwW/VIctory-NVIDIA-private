@@ -422,3 +422,40 @@ switch.
   AttachThreadInput, presses a real Enter and stops once 200 or more draws a frame have been shown
   for 30 s. It turned the run of 2026-11-30 from a start screen that had sat for minutes into the
   world in four presses.
+
+## 14. Negative result: the GPU cannot read a file's pages on this driver
+
+Decision record for the file-backed System class, tried on 2026-11-30 and withdrawn.
+
+1. *Assumption changed*: a host copy whose GPU-visible side is system memory keeps a D3D12
+   system-memory buffer, whose pages are commit. The probe (section 10) showed
+   OpenExistingHeapFromFileMapping opens a section as a D3D12 heap, so the copy's pages could be a
+   file's - the CPU writing them through our own view and the GPU reading the same pages - and
+   then the copy would cost no commit at all, which is the wall this machine runs into.
+2. *Why desirable*: the copies that stay in system memory are 2.7-3.8 GB alive on the runs of this
+   branch; the mirrors already live in file pages (section 11). Moving the system side there too
+   would have been the largest commit saving of the migration so far.
+3. *New invariant tried*: one sparse file opened delete-on-close, its section (default-commit), one
+   heap opened on that section, 64 KiB ranges with a buffer placed in the heap, and the CPU's
+   pointer into a view of the same section; a copy's bytes are the same pages for both sides.
+   `crates/victory-gpu/src/filemem.rs`, wired into buffer_sides' one-sided path behind
+   VICTORY_SYSTEM_FILE_MB, with the placement ledger printing the class's bytes.
+4. *Dependents*: the one-sided copy path in shadow.rs, the Shadow's range give-back, the ledger
+   line, the arena's own tests (range allocator against a mock and a WARP GPU read/write of the
+   file's pages - all three passed).
+5. *Failure mode found*: on the RTX 5050's driver `OpenExistingHeapFromFileMapping` REFUSES a
+   **file-backed** section with E_INVALIDARG (0x80070057). The probe's successes were
+   pagefile-backed sections (default-commit and SEC_COMMIT), whose pages are commit by definition;
+   only the software adapter (WARP) opened the file-backed section, which is why the unit test
+   passed and the title run refused. The title's log said it exactly:
+   "no heap opens on the file-backed arena's section capacity=4294967296 error=参数错误。 (0x80070057)".
+   There is therefore no commit-free GPU-readable host memory on this driver: every opened-heap
+   route the driver takes is commit-backed. The class could not save any commit, so it was removed
+   in the same change (no mixed state: the one-sided path is the stock D3D12 buffer again).
+6. *Verification*: the module's three tests passed; the run's refusal is kept in the log; after the
+   removal cargo check and cargo test -p victory-gpu --lib are back to the branch's passing state.
+
+Conclusion: the commit wall is not moved by make the copies' pages a file's; it is moved by not
+making the copies (the Direct class, section 13's measured 338 MB of windows) or by caching and
+evicting them under pressure. That is where the migration goes next; a permanently larger pagefile
+would help the test machine but needs elevation (and a restart), so it is not part of the branch.
