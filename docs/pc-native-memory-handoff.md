@@ -418,9 +418,26 @@ has its fallback (design section 22), and the decisions replay in unit tests wit
   frame against 51-161 MB. The sparse holder is functionally verified; the memory gain is not yet
   shown at one stage (the dense arm's mirror figure was taken at loading only), so the switch stays
   opt-in and the frame line now prints the pre-state figures every time. Suite 961/0/59.
-- Next, in order: (1) put the dense mirror bytes into the frame line and repeat the pair at one stage
-  (world +20 s and +55 s), then decide the default; (2) composed placement for holed windows (a
-  shadow's coverage becomes parts, one buffer per openable stretch, the draw/binding sites using the
-  part that holds the address, remaining ranges kept as copies) and its same-stage A/B; (3) the
-  repeated A/B of the net-memory claim; (4) same-stage comparisons, failure counting and small
-  revertible commits; no default is left on this laptop's numbers alone.
+- Round 43 (2026-12-01): the same-stage A/B of the sparse holder, and its memory hypothesis
+  refuted (design section 45). The frame line now splits the mirror arena's handed-out bytes into
+  dense mirrors and sparse pieces and prints promotions. Four runs (full/sparse/full/sparse, 75 s of
+  world, same build): dense mirrors 342/360 and 373/405 MB at world+20/+55 s in the full arms;
+  sparse arms hold 280/309 and 267 MB of pieces while their dense share is ~80 MB, arena totals
+  360/389 and 348 MB. So the holder replaces about 280-325 MB of dense class mirrors with 267-309 MB
+  of pieces: **roughly neutral, not the audit's 442->206 MB** - the pieces per promoted copy at the
+  world are about the mirrors they replace (~170 KB vs ~175 KB a copy), because the title declares
+  most of each copy's lines over its life, and a piece set is never smaller than the lines the
+  lifetime declarations cover while a dense mirror is exactly the copy rounded to a line. Correct
+  (0 misses, world, 0 failures in both sparse arms) but opt-in; VICTORY_PRE_STATE stays full by
+  default. One sparse arm device-removed 0x887A0006 13 s after the world with shared at 6,840/7,183
+  while the whole machine ran at 2-4 fps; the other sparse arm was clean - recorded, not attributed,
+  to be repeated on a quiet machine. Suite 961/0/59. The frame line's dense/pieces split and the
+  promotion figures are the new evidence the next pairs read.
+- Next, in order: (1) composed placement for the copies in the PC's memory (3.5-5.0 GB at the world
+  in these runs): a shadow's coverage becomes parts, one buffer per openable stretch, the draw and
+  binding sites using the part that holds the address, remaining ranges kept as copies; the first
+  step is the coverage model in Shadow and its unit tests, then the same-stage A/B with the copies
+  in the PC's memory line; (2) the repeated A/B of the net-memory claim (round 40's single runs);
+  (3) the sparse pair repeated on a quiet machine for the one device removal; (4) same-stage
+  comparisons, failure counting and small revertible commits; no default is left on this laptop's
+  numbers alone.

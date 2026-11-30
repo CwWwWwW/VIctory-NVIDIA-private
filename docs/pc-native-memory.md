@@ -1851,3 +1851,34 @@ end are 297 MB; the two cannot be compared at one stage. The switch therefore st
 pre-state figures every time, and the next round's first step is to print the dense mirrors there
 too and repeat the pair. The default is a build decision made on measured bytes, not on the number
 of pieces.
+
+**The same-stage A/B, and the memory hypothesis refuted.** The frame line now prints the arena's
+handed-out bytes split into dense mirrors and sparse pieces, and the class's promotions. Four runs
+(full / sparse / full / sparse, 75 s of world each, same build):
+
+| arm | dense mirrors, world+20 s / +55 s | sparse pieces there | arena total (dense + pieces) |
+|---|---|---|---|
+| full 1 | 342 / 360 MB | - | 342 / 360 MB |
+| sparse 1 | ~80 MB (arena total less pieces) | 280 / 309 MB | 360 / 389 MB |
+| full 2 | 373 / 405 MB | - | 373 / 405 MB |
+| sparse 2 | ~81 MB | 267 MB (at world+13, before its run ended) | 348 MB |
+
+So the sparse holder does replace the class's dense mirrors (about 280-325 MB of them at the world)
+with pieces of 267-309 MB: **roughly neutral, not the audit's 442 -> 206 MB**. The reason is now
+measured, not guessed: the pieces per promoted copy at the world are about the dense mirror they
+replace (about 170 KB against about 175 KB a copy), because the title declares most of each copy's
+64 KiB lines over the run, and the piece set can never be smaller than the lines a copy's lifetime
+declarations cover while a dense mirror is exactly the copy rounded to a line. The hypothesis that
+declared pieces would stay small (census: 206 MB over a run) holds for the *in-flight* declaration of
+one submission, not for the union over a copy's life. The sparse holder is implemented, tested and
+correct (0 misses, world reached, 0 failures in both sparse arms with figures); its switch stays
+**opt-in** (`VICTORY_PRE_STATE=sparse`), the default is `full`, and no default changes on this
+evidence. One sparse arm (the second) device-removed (0x887A0006) about 13 s after the world with the
+shared budget at 6,840 of 7,183 MB while the whole machine played at 2-4 fps, and the other sparse arm
+ran the full 75 s clean: that failure is not attributed (the machine was under load and the dense arms
+were clean), and it is on the review's list for a repeated pair on a quiet machine, not a reason to
+keep or drop the holder.
+
+The rest of the project's next step is unchanged by this: the copies in the PC's memory (3.5-5.0 GB
+at the world in these runs) are the population to attack, and composed placement for the holed
+windows is the design that can.

@@ -700,6 +700,17 @@ fn note_pre_state_miss(shadow: &Shadow, at: usize, n: usize, which: &str) {
     }
 }
 
+/// The class's figures for one line: promotions, bytes promoted, copies still with no CPU side,
+/// their bytes.
+pub(crate) fn promotion_stats() -> [u64; 4] {
+    [
+        PROMOTIONS.load(Ordering::Relaxed),
+        PROMOTED_BYTES.load(Ordering::Relaxed),
+        NO_MIRROR_COPIES.load(Ordering::Relaxed),
+        NO_MIRROR_BYTES.load(Ordering::Relaxed),
+    ]
+}
+
 /// The sparse holder's figures: pieces alive, their bytes, copies holding one, misses.
 pub(crate) fn pre_state_stats() -> [u64; 4] {
     [

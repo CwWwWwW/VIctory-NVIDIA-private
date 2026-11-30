@@ -14559,8 +14559,14 @@ impl Meter {
                 // figure: what the direct class removes must show as copies not made.
                 let direct = crate::residency::direct_live();
                 let pre = crate::shadow::pre_state_stats();
+                let promoted = crate::shadow::promotion_stats();
+                use std::sync::atomic::Ordering as AtomicOrdering;
+                let arena = crate::shadow::MIRROR_FILE_BYTES.load(AtomicOrdering::Relaxed);
+                // The sparse pieces are views of the same arena file the dense mirrors are; the
+                // dense share is what remains of its bytes after them.
+                let dense_mirrors = arena.saturating_sub(pre[1]);
                 tracing::info!(
-                    "copies in the PC's memory (system-memory GPU sides, refresh machinery) alive: {} MB, direct placements alive: {} MB ({} windows {} MB, {} title buffers {} MB), their region heaps charge {} MB, pre-state holders (VICTORY_PRE_STATE): {} pieces {} MB in {} copies, {} misses",
+                    "copies in the PC's memory (system-memory GPU sides, refresh machinery) alive: {} MB, direct placements alive: {} MB ({} windows {} MB, {} title buffers {} MB), their region heaps charge {} MB, mirror arena handed out: {} MB (dense mirrors {} MB, sparse pieces {} MB), shared mirrors {} MB, private mirrors {} MB, pre-state holders (VICTORY_PRE_STATE): {} pieces in {} copies, {} misses; promoted {} copies ({} MB) of the class, {} copies ({} MB) still with no CPU side",
                     crate::residency::fallback_live_bytes() >> 20,
                     crate::residency::direct_live_bytes() >> 20,
                     direct[0].0,
@@ -14568,10 +14574,18 @@ impl Meter {
                     direct[1].0,
                     direct[1].1 >> 20,
                     crate::inplace::heap_charge() >> 20,
-                    pre[0],
+                    arena >> 20,
+                    dense_mirrors >> 20,
                     pre[1] >> 20,
+                    crate::shadow::MIRROR_SHARED_BYTES.load(AtomicOrdering::Relaxed) >> 20,
+                    crate::shadow::PRIVATE_CPU_BYTES.load(AtomicOrdering::Relaxed) >> 20,
+                    pre[0],
                     pre[2],
-                    pre[3]
+                    pre[3],
+                    promoted[0],
+                    promoted[1] >> 20,
+                    promoted[2],
+                    promoted[3] >> 20
                 );
                 let no_mirror = crate::shadow::no_mirror_stats();
                 if no_mirror[0] > 0 || no_mirror[2] > 0 {
