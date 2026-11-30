@@ -9475,17 +9475,22 @@ fn lookup(address: u64, len: u64, any: bool) -> Option<Arc<Shadow>> {
 /// [`window`] cuts the windows of asks that give a length on a finer grid.
 const WINDOW: u64 = 4 << 20;
 
-/// The grid the windows of asks with a length are cut on, in bytes: 4 MiB
-/// unless `VICTORY_WINDOW_KB` names a smaller power of two (64 at least).
+/// The grid the windows of asks with a length are cut on, in bytes: 256 KiB
+/// unless `VICTORY_WINDOW_KB` names another power of two (64 KiB at least).
 /// A window is the PC's memory, all of it, however little of it is read:
 /// 803 windows held 3.3 GB in run 60's gameplay, and all that was ever
 /// asked for in them lay within 1.6 GB. On a grid of 1 MiB or 256 KiB a
 /// window ends nearer to what is read. An ask without a length keeps the
 /// 4 MiB grid whatever is set: a root view reads from its address to its
 /// window's end ([`reach`] past the cell), and mesh streams bound that way reach megabytes.
-/// shortcut: the default stays 4 MiB until a run with the memory line's
-/// window counts has shown what the finer grids give; the same memory
-/// asked for with different ranges then lies in more than one window.
+/// The 256 KiB default was measured (2026-12-01, the 5050 laptop, world+20 s
+/// and +55 s of the same launcher configuration): windows of 943 copies /
+/// 5,768 MB and 841 / 5,098 MB on the 4 MiB grid, against 6,179 / 2,650 MB
+/// and 4,431 / 2,838 MB on the 256 KiB grid with no failure and no frame
+/// figure moved beyond the machine's own noise; 64 KiB gave 2,031-2,510 MB
+/// with `VICTORY_WINDOW_TAILS=1` or without, and 1 MiB 3,298 MB. Smaller
+/// grids mean more windows (943 against 4,431 at +55 s), which is the
+/// trade the line's window count watches.
 fn window() -> u64 {
     static GRID: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
     *GRID.get_or_init(|| {
@@ -9499,7 +9504,7 @@ fn window() -> u64 {
 fn grid(kb: Option<u64>) -> u64 {
     match kb {
         Some(kb) if kb.is_power_of_two() && (64..=4096).contains(&kb) => kb << 10,
-        _ => WINDOW,
+        _ => 256 << 10,
     }
 }
 
@@ -9670,6 +9675,26 @@ static TAKEN_OVER_N: AtomicU64 = AtomicU64::new(0);
 /// Windows grown since the start, the slots the pass over the heap moved to
 /// the longer window, and the slots of draws' tables the draws moved.
 pub(crate) static GROWN: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
+
+/// The windows outside any buffer alive, as (count, their bytes, the bytes between the lowest and
+/// highest address ever asked for in each): the copies are for the last figure, the first two say
+/// what the coverage costs. Read by the memory line.
+pub(crate) fn window_stats() -> [u64; 3] {
+    let map = LOOSE.read().unwrap_or_else(|e| e.into_inner());
+    let mut count = 0u64;
+    let mut bytes = 0u64;
+    let mut asked = 0u64;
+    for shadow in map.values() {
+        count += 1;
+        bytes += shadow.len;
+        let low = shadow.asked[0].load(Ordering::Relaxed);
+        let high = shadow.asked[1].load(Ordering::Relaxed);
+        if high > low {
+            asked += high - low;
+        }
+    }
+    [count, bytes, asked]
+}
 
 /// Whether `buffer` is a window's that a longer window took the place of.
 pub(crate) fn taken_over(buffer: &ID3D12Resource) -> bool {

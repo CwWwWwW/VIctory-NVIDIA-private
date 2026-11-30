@@ -1882,3 +1882,52 @@ keep or drop the holder.
 The rest of the project's next step is unchanged by this: the copies in the PC's memory (3.5-5.0 GB
 at the world in these runs) are the population to attack, and composed placement for the holed
 windows is the design that can.
+
+## 46. The window grid: 256 KiB measured, the default flipped
+
+**What was changed.** Title memory outside any buffer object gets host copies of aligned windows
+([`crate::shadow`]'s `WINDOW`). The window of an ask *with a length* was cut on a 4 MiB grid since
+the beginning, with the finer grids (`VICTORY_WINDOW_KB`) and the cell tails (`VICTORY_WINDOW_TAILS`)
+behind opt-in switches and a note: "the default stays 4 MiB until a run with the memory line's
+window counts has shown what the finer grids give". This round measured it and flipped the default
+to **256 KiB**; asks without a length (root views) keep the 4 MiB cell plus `reach`, and the tails
+stay opt-in.
+
+**Why.** A window is the PC's memory, all of it, however little of it is read: 943 windows held
+5,768 MB at world+20 s while all that was ever asked for in them lay within 2,005 MB (287 % of the
+asks). The copies in the PC's memory (4,750 MB there) are the largest population the project holds
+for the title, and most of it was grid padding.
+
+**The measurements** (5050 laptop, RTX 5050 Laptop 16 GB, same launcher configuration, 60 s of world
+each, windows/bytes at world+20 s and world+55 s, copies in the PC's memory beside them):
+
+| grid | windows / MB +20 s | windows / MB +55 s | copies in the PC's memory +20 s / +55 s | failures |
+|---|---|---|---|---|
+| 4 MiB (old default) | 943 / 5,768 MB | 841 / 5,098 MB | 4,750 / 4,062 MB | 0 |
+| 1 MiB | 2,437 / 3,583 MB | 1,962 / 3,298 MB | 3,223 / 2,973 MB | 0 |
+| 256 KiB | 6,179 / 2,650 MB | 4,431 / 2,838 MB | 2,518 / 2,693 MB | 0 |
+| 256 KiB + tails | 5,912 / 2,445 MB | 4,502 / 2,661 MB | 2,547 / 2,519 MB | 0 |
+| 64 KiB | 13,178 / 3,497 MB | 8,875 / 2,510 MB | 3,406 / 2,409 MB | 0 |
+| 64 KiB + tails | 13,484 / 3,373 MB | 8,763 / 2,031 MB | 3,624 / 1,970 MB | 0 |
+| **256 KiB, default, no switch** | **6,011 / 2,565 MB** | **4,387 / 2,846 MB** | **2,350 / 2,612 MB** | **0** |
+
+The default grid now holds about **half** the window bytes of the old one at the same stage (the
+copies in the PC's memory fall by 2.0-2.4 GB), which is a larger saving than every other change of
+the last rounds put together, and no arm showed a failure. The 64 KiB grid reaches the least memory
+(2,031 MB with tails at +55 s) but quadruples the window count again (8,763 against 4,387): the
+frame figures on this machine (2-3 fps under the desktop's load in all arms) cannot resolve the
+bookkeeping cost, so it stays opt-in pending a quiet-machine measurement; the tails also change
+window identity (a longer tail is a new host buffer), which is a correctness area to review by
+itself.
+
+**Dependents and consequences.** Nothing above the window sizing changed: the lookup, `fine()`,
+`holder`, the pass over the heap and the slots already supported finer grids (they were behind the
+switches), and `VICTORY_WINDOW_KB` still sets the grid (64 KiB to 4 MiB). What changes for the
+system: 4-6 times as many host buffers for the same title memory (each a D3D12 resource with its
+refresh/send/merge paths and its slots), and the same title memory may now lie in more than one
+window (the old note's warning); the memory line now prints the window count, their bytes and the
+bytes ever asked for in them, so the trade is visible every run. Failure modes to watch: more copies
+of one range (the copies in the PC's memory line), the sweep's cost, and any binding that relied on
+one window holding a whole 4 MiB cell range - the 256 KiB grid can split such a range only across
+asks, which name their own windows; no failure appeared in any arm. The tails and the 64 KiB grid
+stay switches with their measured numbers recorded here.

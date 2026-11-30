@@ -433,11 +433,23 @@ has its fallback (design section 22), and the decisions replay in unit tests wit
   while the whole machine ran at 2-4 fps; the other sparse arm was clean - recorded, not attributed,
   to be repeated on a quiet machine. Suite 961/0/59. The frame line's dense/pieces split and the
   promotion figures are the new evidence the next pairs read.
-- Next, in order: (1) composed placement for the copies in the PC's memory (3.5-5.0 GB at the world
-  in these runs): a shadow's coverage becomes parts, one buffer per openable stretch, the draw and
-  binding sites using the part that holds the address, remaining ranges kept as copies; the first
-  step is the coverage model in Shadow and its unit tests, then the same-stage A/B with the copies
-  in the PC's memory line; (2) the repeated A/B of the net-memory claim (round 40's single runs);
-  (3) the sparse pair repeated on a quiet machine for the one device removal; (4) same-stage
+- Round 44 (2026-12-01): the window grid measured and its default flipped from 4 MiB to **256 KiB**
+  (design section 46). The frame line now prints windows outside buffers: their count, their bytes
+  and the bytes ever asked for in them. The old default held 943 windows / 5,768 MB at world+20 s
+  and 841 / 5,098 MB at +55 s for 2,005 / 1,839 MB ever asked; on the 256 KiB grid (no switch) the
+  same stage held 6,011 / 2,565 MB and 4,387 / 2,846 MB, and the copies in the PC's memory fell from
+  4,750/4,062 MB to 2,350/2,612 MB - about 2.0-2.4 GB less, with world reached and 0 failures in
+  every arm. 1 MiB (3,298 MB at +55 s), 256 KiB + tails (2,661 MB), 64 KiB (2,510 MB) and 64 KiB +
+  tails (2,031 MB) were measured too; 64 KiB quadruples the window count again and the tails change
+  window identity, so both stay opt-in pending a quiet machine. Suite 961/0/59; the default run with
+  no switch verified. The old note that asked for this measurement is answered in section 46.
+- Next, in order: (1) the quiet-machine measurement of the 64 KiB grid and the tails (window count
+  against frame figures; the tails' identity rules need their own review), then decide whether the
+  default goes finer; (2) the repeated A/B of the net-memory claim (round 40's single runs) now with
+  the 256 KiB default; (3) composed placement for the copies that remain (2.3-2.6 GB in the PC's
+  memory at the world with the new grid): a shadow's coverage becomes parts, one buffer per
+  openable stretch, the draw and binding sites using the part that holds the address, remaining
+  ranges kept as copies - its first step is the coverage model in Shadow and its unit tests;
+  (4) the sparse pair repeated on a quiet machine for the one device removal; (5) same-stage
   comparisons, failure counting and small revertible commits; no default is left on this laptop's
   numbers alone.
