@@ -14600,13 +14600,16 @@ impl Meter {
                 // each other, so the next memory decision has a figure for each instead of a total.
                 let (resident, committed) = panel::process_memory();
                 tracing::info!(
-                    "host ledger now: title copies in the PC's memory {} MB (windows {} MB), mirrors {} MB (arena {} + shared {} + private {}), texture staging alive {} MB, card-side copies {} MB, direct placements {} MB; the process: {} MB resident, {} MB committed",
+                    "host ledger now: title copies in the PC's memory {} MB (windows {} MB), mirrors {} MB (arena {} + shared {} + private {}), host textures alive {} ({} MB, of them {} MB filled from title memory), texture staging alive {} MB, card-side copies {} MB, direct placements {} MB; the process: {} MB resident, {} MB committed",
                     crate::residency::fallback_live_bytes() >> 20,
                     windows[1] >> 20,
                     (arena + crate::shadow::MIRROR_SHARED_BYTES.load(AtomicOrdering::Relaxed) + crate::shadow::PRIVATE_CPU_BYTES.load(AtomicOrdering::Relaxed)) >> 20,
                     arena >> 20,
                     crate::shadow::MIRROR_SHARED_BYTES.load(AtomicOrdering::Relaxed) >> 20,
                     crate::shadow::PRIVATE_CPU_BYTES.load(AtomicOrdering::Relaxed) >> 20,
+                    crate::resource::HOST_TEXTURES[0].load(AtomicOrdering::Relaxed),
+                    crate::resource::HOST_TEXTURES[1].load(AtomicOrdering::Relaxed) >> 20,
+                    crate::resource::KINDS[1].load(AtomicOrdering::Relaxed) >> 20,
                     crate::texture::live_staging_bytes() >> 20,
                     card[8] >> 20,
                     crate::residency::direct_live_bytes() >> 20,

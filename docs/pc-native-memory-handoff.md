@@ -529,9 +529,22 @@ has its fallback (design section 22), and the decisions replay in unit tests wit
   resources. Next instrumentation: a live ledger for the title-facing host resources (class and
   bytes set when Hosted::made fills, subtracted in Resource::drop, printed by the memory line beside
   the cumulative figures), then attack the largest class. Suite 962/0/59 (docs-only round).
-- Next, in order: (1) the live host-resource ledger for title-facing resources (class+bytes at
-  hand_out_resource's hosted(), subtracted in Drop, printed by the placement line), then attribute
-  the ~9 GB and attack the largest class; (2) the quiet-machine confirmation of the 64 KiB default
+- Round 51 (2026-12-02): the host-address private memory's shape found (design section 53). The
+  host ledger now prints the live host textures (resource::HOST_TEXTURES) and the bytes filled from
+  title memory (KINDS[1]). Base at the world: 29,554 host textures alive / 3,425 MB, 2,816 MB filled,
+  host private 11,917 MB, process private/resident 15,295/8,903 MB. Two eviction arms did not reduce
+  anything but raised both: VICTORY_TEXTURE_SOFT_MB=1024 gave 37,550 / 4,086 MB and host private
+  12,893 MB; VICTORY_TEXTURE_KEEP=0 gave 39,389 / 4,189 MB and 12,840 MB - a cache told to evict
+  refills what it evicted faster than it retires it. The arms still give the correlation: +8,000 live
+  host textures came with +1 GB of host private, about 130 KB of host-address private per live host
+  texture on top of its bytes - the "tens of thousands of small regions" of section 52 at roughly
+  130 KB each. The next lever is an explicit host-texture residency budget tied to the host's
+  commit: keep at most so many live host textures of the kind that copies title memory (re-makeable),
+  released by count and bytes when pagefile headroom is low, targets/UAV left alone; the ledger line
+  plus the census at one stage is the measurement. Suite 962/0/59.
+- Next, in order: (1) the host-texture residency budget tied to host commit (count+bytes for the
+  filled kind, targets left), measured by the ledger line's count and the census, with the frame's
+  texture work as the cost; (2) the quiet-machine confirmation of the 64 KiB default
   and of the reuse policy (frame figures against 6.4-6.9 thousand windows); (3) the sparse pair
   repeated for the one device removal, and the net-memory A/B repeated if the class is ever made to
   place more again; (4) same-stage comparisons, failure counting and small revertible commits; no

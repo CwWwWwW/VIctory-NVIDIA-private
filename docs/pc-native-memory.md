@@ -2189,3 +2189,35 @@ and bytes when it makes it (`Hosted::made`) and subtracts them in its `Drop`; th
 prints live host bytes by heap class beside the cumulative "made since the start" figures. That is
 the next round's instrumentation, and the largest class it reports is the next target. The
 differential arms above are the check that the ledger explains the movement the switches cause.
+
+## 53. Where the host-address private memory is: roughly 130 KB for every live host texture
+
+Section 52 blamed about 9 GB of host-address private memory on something other than the copies. This
+round's ledger now prints the live host textures (`resource::HOST_TEXTURES`, kept since the lazy
+host copies landed) and the bytes of them filled from title memory (`KINDS[1]`), and two arms were
+run against the texture cache policy (60 s of world each, world+10..75 s):
+
+| arm | host textures alive | their bytes | filled from title memory | host private | process private / resident | median fps |
+|---|---|---|---|---|---|---|
+| base | 29,554 | 3,425 MB | 2,816 MB | 11,917 MB | 15,295 / 8,903 MB | 2.3 |
+| `VICTORY_TEXTURE_SOFT_MB=1024` | 37,550 | 4,086 MB | 3,403 MB | 12,893 MB | 16,273 / 10,743 MB | 2.1 |
+| `VICTORY_TEXTURE_KEEP=0` | 39,389 | 4,189 MB | 3,532 MB | 12,840 MB | 16,225 / 9,865 MB | 2.2 |
+
+The two eviction settings did not reduce anything - they **raised** the live host texture count by
+8-10 thousand and host private by about 1 GB: a cache that is told to evict refills what it evicted
+faster than it retires it, and more copies are in flight at once. But the arms give the missing
+correlation: **+8,000 live host textures came with +1 GB of host private**, i.e. about **130 KB of
+host-address private memory per live host texture**, on top of the bytes a host copy itself takes
+when it is in the PC's memory (the filled ones are 2.8-3.5 GB and are part of that). Thirty thousand
+resources is the shape section 52 described: tens of thousands of small private regions, not one
+big buffer. The same is true of the shadow copies (about 5-11 thousand live, 2.1 GB): each host
+resource costs its driver-side private memory beside its bytes.
+
+**What this means.** The next lever is not a cache setting that evicts harder - that churns - but an
+explicit **host-texture residency budget tied to the host's commit**: keep at most so many live host
+textures (and so many bytes) of the kind that is a *copy of title memory* (`fills` true: it can be
+re-made from the title, which is what the soft budget is for), release them by count as well as
+bytes when the process's pagefile headroom is low, and leave alone the target/UAV textures (whose
+contents exist only on the host). Then the per-resource private cost falls with the count. The
+measurement to test it is this ledger line plus the process census, at one stage, with the count as
+the primary figure and the frame's texture work as the cost.
