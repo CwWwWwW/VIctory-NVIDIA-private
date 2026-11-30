@@ -194,11 +194,14 @@ fn a_piece_lands_what_the_card_wrote_in_its_parts() {
         // SAFETY: vectors of `len` bytes.
         let put = unsafe { piece(title.at + from, now.as_ptr(), held.as_mut_ptr(), &parts, true, &mut notes, std::ptr::null()) };
         notes.flush();
+        // Take-mode (`crate::land::take_mode`): a part's bytes are the card's, whole; the compare
+        // keeps the title's where the card did not write (docs/pc-native-memory.md section 21).
+        let taking = crate::land::take_mode();
         let mut expect_held = base.clone();
         let mut expect = there.clone();
         for &(a, b) in &parts {
             for i in a..b {
-                if now[i] != base[i] {
+                if taking || now[i] != base[i] {
                     expect[i] = now[i];
                     expect_held[i] = now[i];
                 }
@@ -228,7 +231,9 @@ fn a_piece_waits_for_a_change_of_mapping() {
         let mut held = [0u8; 100];
         // SAFETY: arrays of 100 bytes.
         let put = unsafe { piece(at, now.as_ptr(), held.as_mut_ptr(), &[(0, 100)], take, &mut Notes::default(), std::ptr::null()) };
-        assert_eq!((put, held), (0, [if take { 9 } else { 0 }; 100]));
+        // Take-mode always takes the card's bytes into the copy's CPU side, whatever the old
+        // parameter said (docs section 21).
+        assert_eq!((put, held), (0, [if take || crate::land::take_mode() { 9 } else { 0 }; 100]));
     }
     let (began, wait) = std::sync::mpsc::channel();
     let change = std::thread::spawn(move || {
