@@ -1659,13 +1659,15 @@ the memory figure that moves is the mirror line, not the commit line. Evidence k
 
 ## 44. The Direct class: the region heaps charged by what they serve, and on by default
 
-Level 3 - the fallback policy: a copy the host policy refused a device-local side (one that would
-stay in the PC's memory) is placed over the title's own memory instead of copied, where the memory
-can be opened. Levels 1/2 are the older policy that places every copy the memory opens; 0 turns the
-class off. **The default stays 0 this round** because the interleaved review found one remaining
-implementation defect (below): a private-route region heap's charge is not yet in the shared-budget
-ledger the texture queue plans with. The flip to 3 is the next step once the ledger fix and its
-interleaved A/B are in - attributed to the implementation, which is the rule.
+**On by default since this round**: level 3, the fallback policy - a copy the host policy refused a
+device-local side (one that would stay in the PC's memory) is placed over the title's own memory
+instead of copied, where the memory can be opened. Levels 1/2 are the older policy that places every
+copy the memory opens; 0 turns the class off. A test process keeps 0, because the unit tests that
+exercise the class call its functions with the path they mean and the rest must not have copies
+placed under them by a default (the same rule as the test-run mirror arena). The default was held
+at 0 for one round by the review below - first because of the heap-charge defect, then because the
+private route's charge was not in the ledger - and flipped after the ledger fix's interleaved A/B
+came back clean; the holding was an implementation verdict, not a hardware one.
 
 **The defect the review found.** A region heap opened on title memory is charged to the PC's shared
 budget by its whole size, and a buffer placed in it costs nothing more. The view route opened the
@@ -1703,6 +1705,30 @@ the PC's memory was under pressure" in three runs), because the machine plays at
 time. A direct placement replaces a system-memory copy (which also costs memory) with pages the
 title already has, so refusing it on pressure is backwards; the gate was removed in the same round
 and the interleaved A/B measures the net instead.
+
+**The ledger fix, and the A/B that flipped the default.** The first interleaved A/B kept the class
+off: a private-route region heap is ~26 MiB and was charged whole to the shared budget by neither the
+class's admission nor the texture queue's ledger, and the two on arms of that pair went to 7,439 and
+7,261 MB of the 7,183 MB with 45 and 2 failure lines against none in either off arm. The fixes:
+private region heaps are cut to one 8 MiB span, centred on the ask (a 6 MiB window was given a
+26 MiB heap before), they carry the same `HeapCharge` as the section/view heaps, the
+class's admission is `min(2/3 of the free budget, 15 % of the budget)` (`VICTORY_INPLACE_PERCENT`:
+a share of the budget, not of what happens to be free while the title is still loading), and
+`inplace::heap_charge()` is counted in the texture queue's used figure (`resource.rs`, four sites),
+so both consumers of the shared budget plan from one ledger. Interleaved A/B after that, same stage
+and configuration (off / on / off / on, 60 s of world each):
+
+| arm | placed | region heaps' charge | shared, highest | failure lines | last five frame samples |
+|---|---|---|---|---|---|
+| off 1 | 0 | 0 | 5,897 MB | 0 | 14.68 fps, copies 13.0 ms / 45.4 MB |
+| on 1 | 44 windows / 288 MB | 451 MB | 6,532 MB | 0 | 10.84 fps, copies 27.3 ms / 77.3 MB (last three: 14.6-15.6 fps, 10.6-15.6 ms) |
+| off 2 | 0 | 0 | 7,439 MB | 0 | 5.02 fps (this off run was the slow one) |
+| on 2 | 48 windows / 310 MB | 399 MB | 6,513 MB | 0 | 14.60 fps, copies 16.2 ms / 45.5 MB |
+
+The class now stays within the budget with its charge visible on both sides of the ledger, places
+288-310 MB of the system copies and does not correlate with a failure; the noise across arms is the
+machine's own (the second off arm itself reached 7,439 MB of the 7,183). `VICTORY_INPLACE` defaults
+to 3 from this; a run with no switch at all is recorded below.
 
 **Open (next round, implementation first).** The view route opens no heap on this title even with
 the page pool's sections committed (0 section heaps, 0 heap charge): the refusals are all counted as

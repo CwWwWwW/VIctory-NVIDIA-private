@@ -89,11 +89,13 @@ pub(crate) fn probe_level() -> u8 {
 pub(crate) fn level() -> u8 {
     static LEVEL: std::sync::OnceLock<u8> = std::sync::OnceLock::new();
     *LEVEL.get_or_init(|| {
-        // Off until the review's remaining defect is fixed (docs/research/direct-class-review.md):
-        // a private-route region heap's charge (26 MiB each) is not yet in the shared-budget ledger
-        // the texture queue plans with, so placements can push the budget over its line. A test run
-        // is not a host either: the tests that exercise the class call its functions explicitly.
-        std::env::var("VICTORY_INPLACE").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(0)
+        // On by default: level 3, the fallback policy (a copy refused a device-local side is placed
+        // over the title's own memory where it can be opened). Its region heaps are charged to the
+        // shared budget by their whole size and that charge is in the ledger the texture queue plans
+        // with, so it is admitted against the same budget as everything else; the closed review is
+        // docs/research/direct-class-review.md. `VICTORY_INPLACE=0` turns it off. A test run is not
+        // a host: the tests that exercise the class call its functions explicitly.
+        std::env::var("VICTORY_INPLACE").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(if cfg!(test) { 0 } else { 3 })
     })
 }
 
@@ -128,7 +130,9 @@ fn admission_limit() -> u64 {
         // alone decides there (the WARP tests).
         .filter(|[budget, ..]| *budget > 0)
         .map(|[budget, used, ..]| (budget, used));
-    let limit = room_limit(most(), shared);
+    let limit = room_limit(most(), shared).min(
+        shared.map(|(budget, _)| budget / 100 * placement_percent()).unwrap_or(u64::MAX),
+    );
     static SAID: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
     if !SAID.swap(true, Ordering::Relaxed) {
         let (limit, ceiling) = (limit >> 20, most() >> 20);
@@ -156,6 +160,23 @@ pub(crate) fn room_limit(ceiling: u64, shared: Option<(u64, u64)>) -> u64 {
         Some((budget, used)) => ceiling.min(budget.saturating_sub(used) / 3 * 2),
         None => ceiling,
     }
+}
+
+/// The share of the PC's shared budget the class may hold, in percent (`VICTORY_INPLACE_PERCENT`,
+/// 15, 1..=80): a *budget* share, not a share of what happens to be free - the title's own textures
+/// and targets fill most of the budget during loading, after the windows ask, so what is free then is
+/// not room the class may count on. The class's region heaps are charged whole (a heap is charged by
+/// its size, not by the buffer placed in it) and the charge is in the ledger the texture queue plans
+/// with (see `resource.rs`), so both consumers of the budget see the same figure.
+fn placement_percent() -> u64 {
+    static PERCENT: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+    *PERCENT.get_or_init(|| {
+        std::env::var("VICTORY_INPLACE_PERCENT")
+            .ok()
+            .and_then(|v| v.trim().parse::<u64>().ok())
+            .map(|p| p.clamp(1, 80))
+            .unwrap_or(15)
+    })
 }
 
 /// The smallest openable stretch the window route places, in bytes (`VICTORY_INPLACE_STRETCH_KB`,
@@ -305,7 +326,7 @@ unsafe impl Sync for SectionView {}
 /// dozens rather than one per window (section 27's thousands were one heap a stretch). Bounded so
 /// an opened heap never pins a whole large allocation: opening locks every page of its range into
 /// the PC's memory (docs section 10).
-const PRIVATE_REGION_MOST: usize = 16 << 20;
+const PRIVATE_REGION_MOST: usize = 8 << 20;
 
 /// A heap opened over one committed run of private title memory, shared by the placements whose
 /// ranges fall in it: one heap per run, not per placed window.
@@ -315,6 +336,8 @@ struct PrivateRegion {
     heap: ID3D12Heap,
     /// Placements holding this heap open; the last dropping closes it.
     live: usize,
+    /// The heap's charge to the shared budget, held while the heap lives.
+    charge: std::sync::Arc<HeapCharge>,
 }
 
 static PRIVATE_REGIONS: std::sync::Mutex<Vec<PrivateRegion>> = std::sync::Mutex::new(Vec::new());
@@ -331,34 +354,42 @@ pub(crate) fn private_region_count() -> usize {
 /// cached region covers it; and the title address that run starts at. A region is bounded to
 /// [`PRIVATE_REGION_MOST`]; a range that needs more than that is opened as several. The cached
 /// vector only reuses heaps: dropping an entry is safe, the buffers placed in it keep the heap.
-fn private_region_for(device: &ID3D12Device, at: usize, end: usize) -> Result<(ID3D12Heap, usize), Option<windows::core::Error>> {
+fn private_region_for(device: &ID3D12Device, at: usize, end: usize) -> Result<(ID3D12Heap, usize, std::sync::Arc<HeapCharge>), PartRefused> {
     let mut regions = PRIVATE_REGIONS.lock().unwrap_or_else(|e| e.into_inner());
     if let Some(i) = regions.iter().position(|r| r.start <= at && end <= r.end) {
         regions[i].live += 1;
-        return Ok((regions[i].heap.clone(), regions[i].start));
+        return Ok((regions[i].heap.clone(), regions[i].start, regions[i].charge.clone()));
     }
-    // The committed private run around the ask, bounded: the pages are walked from the ask. The
-    // bound is the region's span, and it must hold the ask itself (a window is 6 MiB): a span
-    // narrower than the ask could never place one.
+    // The committed private run around the ask, bounded to one region's span: a heap is charged to
+    // the shared budget by its whole size, so a window of 6 MiB gets a region of at most
+    // `PRIVATE_REGION_MOST` around it (16 MiB before the review measured a 26 MiB heap for a 6 MiB
+    // window), and the span is centred on the ask so the region covers what is beside it in either
+    // direction.
     let ask = end.saturating_sub(at);
     let span = PRIVATE_REGION_MOST.max(ask);
-    let low = at.saturating_sub(span.saturating_sub(ask));
-    let Some((from, to)) = private_stretch(at as u64, end as u64, (low as u64, at.saturating_add(span) as u64)) else {
-        return Err(None);
+    let low = at.saturating_sub(span.saturating_sub(ask) / 2);
+    let high = low.saturating_add(span);
+    let Some((from, to)) = private_stretch(at as u64, end as u64, (low as u64, high as u64)) else {
+        return Err(PartRefused::NotOpenable);
     };
     let (from, to) = (from as usize, to as usize);
     if !private_whole(from, to - from) {
-        return Err(None);
+        return Err(PartRefused::NotOpenable);
+    }
+    let bytes = (to - from) as u64;
+    if !heap_room(bytes) {
+        return Err(PartRefused::Room);
     }
     let heap = match open(device, From::Part(from, to - from)) {
         Ok(heap) => heap,
-        Err(e) => return Err(Some(e)),
+        Err(e) => return Err(PartRefused::Host(e)),
     };
+    let charge = charge_heap(bytes);
     let n = PRIVATE_HEAPS.fetch_add(1, Ordering::Relaxed) + 1;
     if n <= 8 || n.is_power_of_two() {
         tracing::info!(
             start = format_args!("{from:#x}"),
-            bytes = to - from,
+            bytes,
             "a run of private memory opened as one heap for the windows placed in it"
         );
     }
@@ -368,8 +399,8 @@ fn private_region_for(device: &ID3D12Device, at: usize, end: usize) -> Result<(I
     if full {
         regions.clear();
     }
-    regions.push(PrivateRegion { start: from, end: to, heap: heap.clone(), live: 1 });
-    Ok((heap, from))
+    regions.push(PrivateRegion { start: from, end: to, heap: heap.clone(), live: 1, charge: charge.clone() });
+    Ok((heap, from, charge))
 }
 
 /// Title memory `[at, at + len)` is about to show something else: the region heaps there are
@@ -379,30 +410,39 @@ fn forget_private_regions(at: usize, len: usize) {
     let mut regions = PRIVATE_REGIONS.lock().unwrap_or_else(|e| e.into_inner());
     regions.retain(|r| r.end <= at || r.start >= end);
 }
+/// Why [`place_part`] could not place a buffer.
+#[derive(Debug)]
+pub(crate) enum PartRefused {
+    /// The memory is not private memory committed whole: nothing was asked of the host.
+    NotOpenable,
+    /// The shared budget's room (or the class's share of it) does not hold the heap it needs.
+    Room,
+    /// The host refused the heap or the placed buffer.
+    Host(windows::core::Error),
+}
+
 /// Opens the 64 KiB pages that hold title memory `[start, start + len)`
-/// as a heap of their own and places one buffer over all of them. `Err`
-/// with nothing if the memory is not private memory committed whole
-/// (nothing was asked of the host), with the host's error if it refused.
-pub(crate) fn place_part(device: &ID3D12Device, start: u64, len: u64) -> Result<Placed, Option<windows::core::Error>> {
+/// as a heap of their own and places one buffer over all of them.
+pub(crate) fn place_part(device: &ID3D12Device, start: u64, len: u64) -> Result<Placed, PartRefused> {
     let at = start & !(K64 as u64 - 1);
     let bytes = (start + len.max(1)).next_multiple_of(K64 as u64) - at;
     if !private_whole(at as usize, bytes as usize) {
-        return Err(None);
+        return Err(PartRefused::NotOpenable);
     }
     // A heap over the committed run around the ask, shared with the placements that fall in it.
-    let (heap, region_start) = private_region_for(device, at as usize, (at + bytes) as usize)?;
+    let (heap, region_start, charge) = private_region_for(device, at as usize, (at + bytes) as usize)?;
     let track = RegionTrack { start: region_start as u64 };
     let offset = at - region_start as u64;
     let buffer = match place(device, &heap, offset, bytes) {
         Ok(buffer) => buffer,
         Err(e) => {
             drop(track);
-            return Err(Some(e));
+            return Err(PartRefused::Host(e));
         }
     };
     // SAFETY: a live buffer.
     let gpu = unsafe { buffer.GetGPUVirtualAddress() } + (start - at);
-    Ok(Placed { buffer, heap, gpu, bias: start - at, keep: None, track: Some(track), charge: None })
+    Ok(Placed { buffer, heap, gpu, bias: start - at, keep: None, track: Some(track), charge: Some(charge) })
 }
 
 /// Title memory `[start, start + len)` in place, for a window outside
@@ -476,12 +516,17 @@ fn place_private(start: u64, len: u64, window: bool) -> Option<Placed> {
             counted(window, len);
             Some(placed)
         }
-        Err(None) => {
+        Err(PartRefused::NotOpenable) => {
             STATS[4].fetch_add(1, Ordering::Relaxed);
             crate::residency::direct_refused(len, crate::residency::NoDirect::NotOpenable);
             None
         }
-        Err(Some(e)) => {
+        Err(PartRefused::Room) => {
+            STATS[8].fetch_add(1, Ordering::Relaxed);
+            crate::residency::direct_refused(len, crate::residency::NoDirect::Room);
+            None
+        }
+        Err(PartRefused::Host(e)) => {
             crate::residency::direct_refused(len, crate::residency::NoDirect::HostRefused);
             if STATS[5].fetch_add(1, Ordering::Relaxed) < 8 {
                 tracing::warn!(start = format_args!("{start:#x}"), len, error = %e, "title memory not opened in place: a copy instead");
@@ -891,6 +936,12 @@ pub(crate) fn gone(window: bool, bytes: u64) {
     if trace() {
         tracing::info!(window, bytes, live = STATS[at + 1].load(Ordering::Relaxed), "in place: gone");
     }
+}
+
+/// Bytes of region heaps alive now: the class's charge to the PC's shared budget, for the ledger
+/// the texture queue plans with (`resource.rs`).
+pub(crate) fn heap_charge() -> u64 {
+    HEAP_CHARGE.load(Ordering::Relaxed)
 }
 
 /// Whether anything is in place at all (a quick look, for callers that
@@ -2505,7 +2556,7 @@ pub(crate) mod tests {
                 done
             });
             assert!(gone, "the heap keeps the pages");
-            assert!(matches!(place_part(&device, start, len), Err(None)));
+            assert!(matches!(place_part(&device, start, len), Err(PartRefused::NotOpenable)));
             mem::VirtualFree(base.cast(), 0, mem::MEM_RELEASE);
         }
     }

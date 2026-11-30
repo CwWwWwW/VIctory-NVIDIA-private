@@ -42,22 +42,42 @@ the launcher's 30 fps cap; the frame line sampled once a second.
 | off 2 | 0 | 12.16 fps (8) | 21.6 ms / 67.6 MB | 6,888 MB | 0 | 0 |
 | on 2 | 69 / 446 MB | world not reached | - | 7,261 MB | 0 | 2 |
 
-The two on arms place 370-446 MB in 57-69 private-region windows and the shared budget goes to
-7,439 MB - past the 7,183 MB it may use - with 45 and 2 failure lines against none in either off
-arm. The frames are no better. The class is **not cleared for a default** by this review.
+At this point the two on arms place 370-446 MB in 57-69 private-region windows and the shared
+budget goes to 7,439 MB - past the 7,183 MB it may use - with 45 and 2 failure lines against none in
+either off arm: **not cleared for a default**. The review's conclusion was the private route's heap
+charge missing from the ledger (section 4), not the class itself.
+
+### 3.1 After the ledger fix
+
+The private region heaps are now cut to an 8 MiB span centred on the ask (a 6 MiB window had a
+26 MiB heap), carry the same `HeapCharge` as the section/view heaps, the class's admission is
+`min(2/3 of the free budget, 15 % of the budget)` (`VICTORY_INPLACE_PERCENT`), and
+`inplace::heap_charge()` is counted in the texture queue's used figure (`resource.rs`, four sites).
+The same interleaved A/B, same stage and configuration:
+
+| arm | placed | region heaps' charge | shared, highest | failure lines | last five frame samples |
+|---|---|---|---|---|---|
+| off 1 | 0 | 0 | 5,897 MB | 0 | 14.68 fps, copies 13.0 ms / 45.4 MB |
+| on 1 | 44 windows / 288 MB | 451 MB | 6,532 MB | 0 | 10.84 fps, copies 27.3 ms / 77.3 MB (last three 14.6-15.6 fps, 10.6-15.6 ms) |
+| off 2 | 0 | 0 | 7,439 MB | 0 | 5.02 fps (the slow off run of the pair) |
+| on 2 | 48 windows / 310 MB | 399 MB | 6,513 MB | 0 | 14.60 fps, copies 16.2 ms / 45.5 MB |
+
+The class places 288-310 MB of the system copies, its charge is visible on both sides of the ledger
+(the in-place line and the texture queue's used figure), the shared budget stays below the line on
+both on arms, and no failure line appears in any arm; the noise across arms is the machine's own
+(the second off arm alone went to 7,439 MB). **The default is flipped to level 3** from this, and a
+no-switch run is recorded below.
 
 ## 4. Open, implementation first
 
-- **The private route's heap charge is not in the ledger (the one that decides the default).** A
-  private-memory region heap is up to ~26 MiB (the ask plus the region around it), it is charged to
-  the shared budget as a whole, and the class counts only the placed windows' bytes; admission does
-  not count the heap charge, and the texture queue - whose line is the shared budget's ledger
-  (`resource.rs`: used + card room kept + targets room kept against `room_line`) - does not know
-  the heaps exist either, so it does not back off as placements take the budget. In the
-  interleaved A/B above that is what puts the two on arms over the line. The fix: give the private
-  region heaps the same `HeapCharge` the section/view heaps have, count it in `heap_room`, and
-  add `inplace::heap_charge()` to the texture queue's used figure (`resource.rs`) so all the
-  consumers of the shared budget plan from one ledger. Then the interleaved A/B again.
+- **The private route's heap charge was not in the ledger (fixed this round).** A private-memory
+  region heap was up to ~26 MiB (the ask plus the region around it), charged to the shared budget as
+  a whole, and neither the class's admission nor the texture queue - whose line is the shared
+  budget's ledger (`resource.rs`: used + card room kept + targets room kept against `room_line`) -
+  counted it, so the texture queue did not back off as placements took the budget. Fixed:
+  `HeapCharge` for the private heaps, `heap_room` admission, the 8 MiB centred span, the 15 %
+  budget share, and `inplace::heap_charge()` in the texture queue's used figure. The interleaved
+  A/B then came back clean (section 3.1) and the default flipped.
 - **The view route opens nothing on this title.** The refusal reason is one counter ('not private
   memory committed whole or not one section run') for four different causes: the memory is not
   native-import eligible, its pages are not committed, it is scattered across sections, or it has
@@ -82,16 +102,18 @@ arm. The frames are no better. The class is **not cleared for a default** by thi
 - `NativeStretch.registered`: the size of a section is looked up by its registered handle, not the
   duplicate the heap is opened on (found by \`warp_a_committed_section_opens_as_a_heap_with_its_bytes\`).
 - The in-place line reports the region heaps' charge.
-- The class is **off by default** until the private route's charge is in the ledger and the
-  interleaved A/B is repeated clean; the default is a build-change decision, not a hardware one.
+- The class is **on by default** (level 3, `VICTORY_INPLACE=0` turns it off) after the ledger
+  fix's interleaved A/B came back clean and the no-switch run was recorded; the default was a
+  build-change decision made by the review, not a hardware one.
 
 ## 6. Conclusion
 
 - The class's first known hard failure (a device removal at 406 MB placed) was an implementation
   defect - heaps sized to whole section runs while admission counted placed bytes - and is fixed:
   the same configuration ran with no removal, the shared budget at its line at its highest.
-- The second, found by the interleaved A/B, is also implementation: the private route's ~26 MiB
-  region heaps are not counted anywhere, so two on arms went past the shared budget's line and
-  failed while the off arms did not. That is the next fix, and the default follows it.
+- The second, found by the interleaved A/B, was also implementation: the private route's ~26 MiB
+  region heaps were not counted anywhere, so two on arms went past the shared budget's line and
+  failed while the off arms did not. Fixed as section 4 describes; the repeated interleaved A/B is
+  clean (section 3.1) and the default is on.
 - The view and section routes remain unjudged on the title: no heap opens, and the refusal reason
   must be split before they can be reviewed.

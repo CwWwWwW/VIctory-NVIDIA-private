@@ -2075,6 +2075,7 @@ pub(crate) fn room(memory: Option<[u64; 4]>) -> bool {
             let credited = used.saturating_sub(crate::pool::texture_room())
                 + crate::shadow::card_room_kept()
                 + targets_room_kept(memory)
+                + crate::inplace::heap_charge()
                 < line;
             // The card's memory in use as the system counts it, with what
             // lies free in texture blocks (`VICTORY_ROOM_REAL`, on by default;
@@ -2165,7 +2166,7 @@ pub(crate) fn room_for_first_upload(memory: Option<[u64; 4]>, reserve: u64) -> b
     // a new block is asked for (pool.rs `texture_room`).
     let free_blocks = crate::pool::texture_room();
     let counted = memory.map_or(0, |[_, used, ..]| {
-        used.saturating_sub(free_blocks) + crate::shadow::card_room_kept() + targets_room_kept(memory)
+        used.saturating_sub(free_blocks) + crate::shadow::card_room_kept() + targets_room_kept(memory) + crate::inplace::heap_charge()
     });
     let why = first_upload_decision(
         memory,
@@ -2287,7 +2288,7 @@ pub(crate) fn first_upload_headroom(memory: Option<[u64; 4]>, reserve: u64) -> u
     let filled = KINDS[1].load(std::sync::atomic::Ordering::Relaxed) + crate::tiles::given_total();
     let free_blocks = crate::pool::texture_room();
     let counted = memory.map_or(0, |[_, used, ..]| {
-        used.saturating_sub(free_blocks) + crate::shadow::card_room_kept() + targets_room_kept(memory)
+        used.saturating_sub(free_blocks) + crate::shadow::card_room_kept() + targets_room_kept(memory) + crate::inplace::heap_charge()
     });
     first_upload_headroom_from(memory, reserve, first_upload_allowance_mb(), filled, counted, free_blocks)
 }
@@ -2959,7 +2960,8 @@ pub(crate) fn let_go_idle() {
         Some([budget, used, ..]) if keep => {
             let used = used.saturating_sub(crate::pool::texture_room())
                 + crate::shadow::card_room_kept()
-                + targets_room_kept(memory);
+                + targets_room_kept(memory)
+                + crate::inplace::heap_charge();
             let line = room_line(budget).saturating_sub(face_headroom_bytes());
             crate::host::vram_keep_below(budget, used, line)
         }

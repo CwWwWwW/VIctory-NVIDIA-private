@@ -363,9 +363,24 @@ has its fallback (design section 22), and the decisions replay in unit tests wit
   figure, then the interleaved A/B again. The view and section routes still open no heap on the
   title and their refusal reasons must be split (not native-import eligible / not committed / holes /
   scattered) before they are judged.
-- Next, in order: (1) the private region heap's charge in the shared-budget ledger (the review's
-  section 4), then the Direct class default flip and the interleaved A/B repeated clean; (2) the view
-  route: split and count its refusal reasons, then judge or remove it; (3) the sparse pre-state for
-  the copies the no-mirror class promotes (about 442 MB of dense mirrors alive at the world here),
-  phase 4's H2; (4) same-stage comparisons, failure counting and small revertible commits; no
-  default is left on this laptop's numbers alone.
+- Round 39 (2026-12-01): the private region heap's charge is in the shared-budget ledger, and the
+  Direct class is **on by default** (level 3; VICTORY_INPLACE=0 turns it off). Private region heaps
+  are cut to an 8 MiB span centred on the ask (a 6 MiB window had a 26 MiB heap), carry the same
+  HeapCharge as the section/view heaps, admission is min(2/3 of the free budget, 15 % of the budget
+  - VICTORY_INPLACE_PERCENT, a share of the budget rather than of what is free while loading), and
+  inplace::heap_charge() is counted in the texture queue's used figure at four resource.rs sites so
+  both consumers plan from one ledger. Interleaved A/B after that, same stage and configuration
+  (off/on/off/on, 60 s of world): off 0 placed, shared max 5,897, no failures; on 44 windows/288 MB
+  with region heaps charge 451 MB, shared max 6,532, no failures; off shared max 7,439 (the machine's
+  own noise, no failures); on 48 windows/310 MB, charge 399 MB, shared max 6,513, no failures. The
+  no-switch run: world reached, 39 windows/256 MB placed, charge 391 MB, shared max 6,650, 0 failure
+  lines. The earlier on-arm failures (45 and 2 failure lines, shared past the line) are gone with the
+  ledger fixed - the attribution was the implementation, as the owner's rule says. Suite 958/0/59
+  (two load-sensitive flakes failed once each under the machine's own load and pass alone).
+- Next, in order: (1) the view route: split and count its refusal reasons (native-import eligible /
+  committed / holes / scattered), then judge or remove it; the section-heap route likewise; (2) the
+  copies a placement replaces against the copies placed windows still need, counted in one run, to
+  answer whether a placement is net memory (sections 26-31 saw the copy population grow); (3) the
+  sparse pre-state for the copies the no-mirror class promotes (about 442 MB of dense mirrors alive
+  at the world here), phase 4's H2; (4) same-stage comparisons, failure counting and small
+  revertible commits; no default is left on this laptop's numbers alone.
