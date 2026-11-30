@@ -107,3 +107,53 @@ It is priority 3 in the reassessment: after (1) the refresh data movement the di
 coverage can remove, and (2) the recording/send side; it is the partial design that gives the sparse
 pre-state programme a memory win without needing phase 3's completion. Phase 4's S2 then becomes a
 second step behind it: the same 'pieces for declared ranges' storage, shared by the promoted classes.
+
+## 10. Implementation plan after the reserve round (2026-11-30, design only)
+
+The sparse mirror reserve is raised and measured (docs/pc-native-memory.md section 41): at this
+title's 995 MB of mirrors the reserve was headroom, not a limit, so the class's win is the mirror's
+*existence and maintenance*, not the arena's size. The class needs one prerequisite from phase 3 and
+nothing else: a send whose bytes come from title memory (docs/research/sends-from-title-memory.md,
+stages 3.1 and 3.2). It does not need the take-mode, and it does not need phase 4.
+
+Two staged implementations, each one commit and one A/B, no mixed state:
+
+**S2a - lazy dense mirror, no mirror until the first declaration (switch `VICTORY_NO_MIRROR`).**
+A carded copy created while the switch is on gets the card side only: `data` is null, `Card.staging`
+is `None`, and `Shadow.data`/the pre-state pointer become an atomic that only promotion writes.
+Refresh (`take`/`copy`) copies nothing for such a copy; it records the write-watch's page ranges in
+`Card::dirty` as today, so the send set is unchanged. The send path reads title memory for those
+ranges (`host::copy_mapped`/`read_there` into `send::Own`, and a title-reading
+`snapshot_private_ranges` for `VICTORY_SEND_OWN=0`). On the first declared shader write the copy is
+promoted in the prepare: allocate the dense `CardCpu` mirror, fill it from title memory for the
+copy, install it as `data`/pre-state, and let the existing send/merge/landing paths take over. The
+fill is exact because the declared range was just refreshed (draw.rs calls `refresh` before
+`shader_writes`), and every range the merge will read is covered by the fill at prepare time. A
+failed allocation is counted and fails the submission with its reason, as other host-side
+allocation failures do; it never falls back to a take.
+
+**S2b - sparse pre-state for the promoted copies (phase 4's H2 behind the same switch).** The dense
+fill is replaced by 64 KiB pieces allocated lazily for the declared ranges: `PreState` grows a
+pieces arm beside `Dense`, the merge's fetched piece is exactly one 64 KiB piece so
+`bytes_mut(at, n)` still returns one contiguous slice, and `merge_under_writes` resolves each 4 KiB
+page's held pointer through `PreState::ptr(offset)` instead of one base. A fetched piece without a
+pre-state is a counted error that leaves the title's bytes (never a take). The five tests in section
+7 of the phase-4 audit stay unmodified and must pass with both holders.
+
+**The ordering question, stated before either is built.** The mirror is a snapshot at the refresh
+(encode) time; the send reads it at prepare. Reading title memory instead moves the snapshot to
+prepare time, which is only safe when the journal says the range did not change between the two: the
+title did not write it (the write-watch's asking after the refresh) and no in-flight flight writes
+it (the submission write batch, `host::written`, not just the copy's own pending ranges). Where it
+did, the send either settles the flights (as `merge_under_writes`/the late-exact path already do)
+or keeps the bytes it read at refresh time in a per-submission capture. Stage 3.1 was withdrawn for a
+different reason (a static class premise), so its A/B does not answer this; the first S2a A/B must
+count sends that had to settle and the copy phase before and after, and the "picture identical, no
+stale/undo warnings" check is the acceptance.
+
+**What the A/B reports** (same stage, launcher configuration): mirrors alive and handed out (target
+about half), file allocation, promotions and their bytes, copies ms/MB a frame, frames, failure
+lines, and a screenshot of the same save. The switch's rollback is `VICTORY_NO_MIRROR=0` in one
+build change; the copies' contents are untouched by it (the card side is filled by the send either
+way), so nothing has to be migrated back.
+
