@@ -302,6 +302,64 @@ pub(crate) unsafe fn merge(title: *mut u8, now: *const u8, held: *mut u8, len: u
     out
 }
 
+/// [`merge`]'s take-mode (docs/pc-native-memory.md section 21): every byte of `now` replaces the
+/// title's byte and `held`'s, with no reference to compare against - the title's own bytes as they
+/// are now are read first (`held` is that scratch memory: in this mode its old bytes are not
+/// needed), and only the dwords that differ from them are stored, so a thread of the title's writing
+/// beside them is not undone. Where title memory cannot be read, nothing is stored and `there` says
+/// so: `held` takes `now` whole, as [`merge`]'s `take` does, so the card's bytes are not lost.
+///
+/// # Safety
+/// `now` and `held` are `len` bytes of ours, not overlapping, that nothing else writes (but for
+/// `now` the card: it is read once); `title` is as [`copy`]'s source; `held` is writable and
+/// readable for `len`. [`on`] must have been asked.
+pub(crate) unsafe fn take(title: *mut u8, now: *const u8, held: *mut u8, len: usize) -> Merged {
+    let mut out = Merged { there: true, ..Merged::default() };
+    if len == 0 {
+        return out;
+    }
+    // The title's bytes as they are now, into the scratch: a fault leaves through the failing exit.
+    // SAFETY: the caller's stretches.
+    let read = unsafe { copy(held, title.cast_const(), len) };
+    if read {
+        // SAFETY: both stretches are `len` bytes of ours (the scratch at `held`, the card's at `now`).
+        let (was, card) = unsafe { (std::slice::from_raw_parts(held, len), std::slice::from_raw_parts(now, len)) };
+        // SAFETY: the caller's title memory.
+        out.there = unsafe { put_changed(title, was, card) };
+        count_taken(was, card, title.addr(), &mut out);
+    } else {
+        out.there = false;
+    }
+    // The CPU's side takes what the card holds, whole (the scratch's old bytes are done with).
+    // SAFETY: the caller's stretches, not overlapping.
+    unsafe { std::ptr::copy_nonoverlapping(now, held, len) };
+    out
+}
+
+/// The counts [`merge`] keeps for `was` and the card's `now`: the 32-byte blocks of the title's
+/// address where any of it was new, and the dwords of it.
+fn count_taken(was: &[u8], now: &[u8], title: usize, out: &mut Merged) {
+    let len = now.len();
+    let mut at = 0;
+    while at < len {
+        let address = title + at;
+        // A dword only partly in the stretch: its bytes one by one.
+        let dword = (4 - address % 4).min(len - at);
+        if was[at..at + dword] != now[at..at + dword] {
+            out.dwords += 1;
+        }
+        at += dword;
+    }
+    let mut at = 0;
+    while at < len {
+        let address = title + at;
+        let block = (32 - address % 32).min(len - at);
+        if was[at..at + block] != now[at..at + block] {
+            out.new += 1;
+        }
+        at += block;
+    }
+}
 /// Whether the `len` bytes at `a` and `b` differ.
 ///
 /// # Safety
@@ -623,6 +681,70 @@ mod tests {
         }
     }
 
+
+    /// Take mode (docs section 21, phase 1): the card's bytes go into title memory wherever the
+    /// title's own were not them, with no reference compared against - and the CPU side takes the
+    /// card's bytes whole, whatever it held before.
+    #[test]
+    fn a_take_puts_the_cards_bytes_and_needs_no_reference() {
+        assert!(on());
+        let pages = Pages::new(1 << 12);
+        let mut seed = 11u32;
+        let mut random = move || {
+            seed ^= seed << 13;
+            seed ^= seed >> 17;
+            seed ^= seed << 5;
+            seed
+        };
+        for round in 0..2000u32 {
+            let n = (random() as usize % 300) + 1;
+            let at = random() as usize % (512 - n);
+            let title: Vec<u8> = (0..512).map(|_| random() as u8).collect();
+            let mut card = title.clone();
+            for _ in 0..(random() % 10) {
+                let i = random() as usize % 512;
+                card[i] = random() as u8;
+            }
+            // What the CPU side held is deliberately unrelated: a take needs no reference.
+            let mut held: Vec<u8> = (0..512).map(|_| random() as u8).collect();
+            // SAFETY: inside the allocation and the vectors.
+            let done = unsafe {
+                std::ptr::copy_nonoverlapping(title.as_ptr(), pages.0, 512);
+                take(pages.0.add(at), card[at..at + n].as_ptr(), held[at..at + n].as_mut_ptr(), n)
+            };
+            assert!(done.there, "round {round}");
+            // SAFETY: inside the allocation.
+            let there = unsafe { std::slice::from_raw_parts(pages.0, 512) };
+            let expect: Vec<u8> = (0..512).map(|i| if (at..at + n).contains(&i) { card[i] } else { title[i] }).collect();
+            assert_eq!(there, &expect[..], "round {round}");
+            assert_eq!(&held[at..at + n], &card[at..at + n], "the card's bytes are in the CPU's side, round {round}");
+            let changed = title[at..at + n] != card[at..at + n];
+            assert_eq!(done.new > 0, changed, "round {round}: the counts are of what changed");
+            // Taken already: nothing more.
+            // SAFETY: as above.
+            let again = unsafe { take(pages.0.add(at), card[at..at + n].as_ptr(), held[at..at + n].as_mut_ptr(), n) };
+            assert_eq!(again, Merged { new: 0, dwords: 0, there: true }, "round {round}");
+        }
+    }
+
+    /// A take into memory that is not there: nothing is stored, the card's bytes end in the CPU's
+    /// side, and the caller is told.
+    #[test]
+    fn a_take_into_missing_memory_keeps_the_cards_bytes_in_what_it_held() {
+        assert!(on());
+        let pages = Pages::new(1 << 13);
+        let now = vec![9u8; 4096];
+        let mut held = vec![0u8; 4096];
+        // SAFETY: our own allocation, decommitted for the call and committed again under it.
+        let done = unsafe {
+            VirtualFree(pages.0.cast(), 4096, MEM_DECOMMIT);
+            let done = take(pages.0, now.as_ptr(), held.as_mut_ptr(), 4096);
+            VirtualAlloc(pages.0.cast(), 4096, MEM_COMMIT, PAGE_READWRITE);
+            done
+        };
+        assert!(!done.there, "title memory was not there");
+        assert_eq!(held, now, "the card's bytes are in the CPU's side");
+    }
     /// Title memory that is not there: what the card wrote stays to be
     /// looked at again, or is taken, as asked; a page that only cannot be
     /// written counts the same.

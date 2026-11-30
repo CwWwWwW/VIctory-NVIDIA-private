@@ -62,6 +62,15 @@ fn beside_on() -> bool {
     *ON.get_or_init(|| std::env::var_os("VICTORY_LAND_BESIDE").is_none_or(|v| v != "0"))
 }
 
+/// Whether a landed piece takes the card's bytes as they are, with no reference to compare them to
+/// (`VICTORY_LAND_TAKE=1`, off until the A/B of docs/pc-native-memory.md section 21's phase 1). The
+/// reference is the CPU side of a copy in the card's memory; phase 2 removes it, and this path is
+/// what has to hold then.
+pub(crate) fn take_mode() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_LAND_TAKE").is_some_and(|v| v == "1"))
+}
+
 /// Whether pieces an earlier fetch holds as they are now are left out
 /// ([`Had`]; `VICTORY_LAND_SKIP=1`, off by default: counted either way).
 pub(crate) fn skip_on() -> bool {
@@ -658,7 +667,14 @@ unsafe fn piece_at(
         }
         // SAFETY: the caller's; title memory, by an address that shows it
         // (`beside`) or the title's own.
-        let merge = |take| unsafe { crate::safecopy::merge(into.wrapping_add(from) as *mut u8, now.add(from), held.add(from), n, take) };
+        let merge = |take| unsafe {
+            if take_mode() {
+                // The card's bytes are what goes in: no reference to compare them to.
+                crate::safecopy::take(into.wrapping_add(from) as *mut u8, now.add(from), held.add(from), n)
+            } else {
+                crate::safecopy::merge(into.wrapping_add(from) as *mut u8, now.add(from), held.add(from), n, take)
+            }
+        };
         let mut done = merge(take && beside.is_some());
         if !done.there && beside.is_none() {
             // Away only while the runtime changes a mapping beside it: the

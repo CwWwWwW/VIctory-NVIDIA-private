@@ -758,10 +758,16 @@ needs nothing the card does not already have.
 
 Phases, each a commit of its own:
 
-1. *Take-mode merge*: `safecopy`/`land::piece` (and the non-relay `card_merge`) gain the take path,
-   behind `VICTORY_LAND_TAKE` for the A/B; the mirror stays for sends and for the old path, so
-   nothing user-visible changes and the ordering rules the audit lists are kept by `skip`. Verified
-   by unit tests on the merge primitive and by a title run with the switch on.
+1. *Take-mode merge* - landed: `safecopy::take` (the stretch's title bytes read first into the
+   CPU side as scratch, only differing dwords stored, the card's bytes taken into the CPU side
+   whole, nothing compared) and `land::piece`'s choice of it under `VICTORY_LAND_TAKE` (off until
+   the A/B). The mirror stays for sends and for the old path, so nothing user-visible changes and
+   the ordering rules the audit lists are kept by `skip` (the parts outside it). Unit tests cover
+   the primitive against random titles and cards (the title ends as the card's bytes, the CPU side
+   takes them whole, the counts are of what changed, a second take is empty) and its failure case
+   (title memory not there: nothing stored, the card's bytes kept in the CPU side, `there` false).
+   The non-relay `card_merge` keeps its compare until phase 2: the relay landings are the default
+   path, and the A/B decides the rest.
 2. *Take-mode by default*: with the A/B clean the compare path is removed - a smaller diff than
    expected, the merge's title/guard machinery stays and only its reference goes.
 3. *Sends from title memory*: refresh/`take` no longer write a mirror; what a submission sends is
