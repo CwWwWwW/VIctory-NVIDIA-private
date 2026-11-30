@@ -347,7 +347,7 @@ pub(super) fn take(host: &Host, dirty: &[(std::sync::Arc<Shadow>, crate::shadow:
     let mut total_moves = 0usize;
     let mut total_pair_words = 0u64;
     for (dirty_idx, (shadow, ranges)) in dirty.iter().enumerate() {
-        let title = shadow.class_no_mirror();
+        let title = shadow.title_sends();
         let mut runs = Vec::new();
         let mut words = 0usize;
         let mut chunk_start = 0usize;
@@ -393,6 +393,24 @@ pub(super) fn take(host: &Host, dirty: &[(std::sync::Arc<Shadow>, crate::shadow:
         to.extend(copy.runs.iter().map(|&(a, to, n)| (from + a, memory.data + to as usize, n)));
     }
     if !title_moves.is_empty() {
+        // Contiguous runs are one read: the dirty ranges arrive page by page, and a `copy_mapped` a
+        // page is overhead enough to show (design section 56: the class's title sends cost 459-597 ms
+        // of preparing a frame against 76-161 ms with mirrors; batching the reads is the first fix).
+        if title_moves.len() > 1 {
+            title_moves.sort_unstable();
+            let mut at = 0usize;
+            for i in 1..title_moves.len() {
+                let (from, to, len) = title_moves[at];
+                let (next_from, next_to, next_len) = title_moves[i];
+                if from + len == next_from && to + len == next_to {
+                    title_moves[at] = (from, to, len + next_len);
+                } else {
+                    at += 1;
+                    title_moves[at] = title_moves[i];
+                }
+            }
+            title_moves.truncate(at + 1);
+        }
         // Title memory's pages are read fault-safe, as the refresh reads them.
         let one = |i: usize| {
             let (from, to, len) = title_moves[i];
@@ -407,7 +425,7 @@ pub(super) fn take(host: &Host, dirty: &[(std::sync::Arc<Shadow>, crate::shadow:
         // title memory into a mirror, so this is where its pre-state is kept equal to what the card
         // receives (the sparse holder's pieces that exist, or the dense fallback's bytes).
         for ((shadow, _), copy) in dirty.iter().zip(&copies) {
-            if !copy.title || !shadow.class_no_mirror() {
+            if !copy.title || !shadow.title_sends() {
                 continue;
             }
             for &(a, to, n) in &copy.runs {

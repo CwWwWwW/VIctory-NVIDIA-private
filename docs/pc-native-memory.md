@@ -2287,3 +2287,41 @@ fewer, placer-shared resources (the pool already places some into shared heaps)?
 that are aliases of one another share one host texture? Can the copy machinery's per-window buffers
 share a heap (placed) instead of one committed resource each? Each is measurable with the class
 split and the census; each reduces the object count, which is the figure the host private tracks.
+
+## 56. A preparation-time regression found and fixed: promoted class copies must send from their mirror
+
+**The finding.** The frame-rate figures of rounds 8-18 had been read against the round-5 runs (about
+14.5 fps) without asking why they were 2-3 fps; this round asked, with the frame line's own breakdown
+(preparing time, and its copies and textures parts) instead of the fps figure. Four runs of the
+default build and four with `VICTORY_NO_MIRROR=0` (the no-mirror class off), same stage (60 s of
+world, world+15..65 s, medians over the frames in it):
+
+| build | median preparing time | median fps |
+|---|---|---|
+| round 5's (`net-off`) | **50.5 ms** | 14.5 |
+| default, four runs | **430-575 ms** | 2.1-2.3 |
+| `VICTORY_NO_MIRROR=0`, four runs | **49-58 ms** | 2.9-14.4 |
+| after the two fixes below | **60-77 ms** | 2.7-5.8 |
+
+So the no-mirror class was costing **8x the preparation time**, and the fps figure (2.9-14.4 fps
+across four identical class-off runs) is too scene/run-dependent to have shown it: the median
+preparing time is the reproducible figure, the fps is not. The exact culprit is the sparse pre-state
+migration of round 7: it made **every** class copy send from title memory after promotion and turned
+off the refresh's copy into the mirror for them (so the changes-only sending and the mirror's
+read path were lost), while the sparse holder only needs that for copies that have *no dense mirror*.
+
+**The fixes.** (1) `Shadow::title_sends()`: a copy's sends read title memory only while it is a class
+copy **without a dense holder** (before its first declared write, or always with the sparse holder);
+a promoted class copy with a dense mirror refreshes it and sends from it as any two-sided copy. The
+refresh, `take`, `take_landed` and the send path all use that predicate. (2) The title reads the
+sends still make (the class's lazy copies) are batched: contiguous dirty runs are merged into one
+`copy_mapped` before the copy (a page-sized `copy_mapped` a run was most of the cost). Together they
+restore the round-5 preparation time. The no-mirror class keeps its memory benefit (no CPU side until
+a declared write) and the sparse holder keeps the behavior it needs (its copies have no dense
+holder, so they send from title memory).
+
+**What this says about the earlier rounds' measurements.** The memory decisions (window grid 64 KiB,
+reuse, direct class, sparse opt-in) were taken on memory figures that are stable across runs; the
+frame figures quoted beside them are not, and the class's preparation regression sat under them for
+ten rounds. The lesson is in the frame line already: read the breakdown's own numbers (preparing,
+copies, textures) with medians over a stage, not fps alone.

@@ -571,10 +571,25 @@ has its fallback (design section 22), and the decisions replay in unit tests wit
   places some into shared heaps), title textures that are aliases sharing one host texture, the copy
   machinery's per-window buffers in placed heaps - each measurable with the class split and the
   census, each reducing the object count the host private tracks. Suite 962/0/59.
-- Next, in order: (1) the object-count project: pick one population (host textures via shared placed
-  heaps first, since they are 36 thousand of the count), implement it behind a switch, and measure the
-  class split's count and the host private together; (2) the quiet-machine confirmation of the 64 KiB
-  default and of the reuse policy (frame figures against 6.4-6.9 thousand windows); (3) the sparse
-  pair repeated for the one device removal, and the net-memory A/B repeated if the class is ever made
-  to place more again; (4) same-stage comparisons, failure counting and small revertible commits; no
-  default is left on this laptop's numbers alone.
+- Round 54 (2026-12-02): a preparation-time regression found and fixed (design section 56). Read
+  with the frame line's breakdown instead of fps: round 5's build prepared 50.5 ms a frame (median,
+  world+15..65 s); the default build of rounds 8-18 prepared **430-575 ms** in four runs;
+  VICTORY_NO_MIRROR=0 (class off) prepared 49-58 ms in four runs - the no-mirror class was costing 8x
+  the preparation time (and the fps figure is too scene/run dependent to show it: four identical
+  class-off runs ranged 2.9-14.4 fps). The culprit was round 7's sparse migration: it made every class
+  copy send from title memory after promotion and stopped the refresh copying into the mirror, while
+  the sparse holder only needs that for copies with no dense holder. Two fixes: Shadow::title_sends()
+  - sends read title memory only for class copies without a dense holder (before the first declared
+  write, or with the sparse holder); a promoted class copy with a dense mirror refreshes it and sends
+  from it as any two-sided copy (refresh, take, take_landed, send all use the predicate); and the
+  title reads that remain are batched (contiguous dirty runs merged into one copy_mapped). After the
+  fixes four runs prepared **60-77 ms** (median), the class keeps its memory benefit and the sparse
+  holder its behavior. Documented lesson: read the breakdown's preparing/copies/textures medians over a
+  stage, not fps alone. Suite 962/0/59.
+- Next, in order: (1) re-run the perf review of the defaults that were decided on fps beside memory
+  (64 KiB grid, reuse, tails, direct class) with the fixed build and median preparing time as the
+  figure; (2) the object-count project: one population (host textures via shared placed heaps first,
+  since they are 36 thousand of the count) behind a switch, measured by the class split's count and
+  the host private together; (3) the sparse pair repeated for the one device removal, and the
+  net-memory A/B repeated if the class is ever made to place more again; (4) same-stage comparisons,
+  failure counting and small revertible commits; no default is left on this laptop's numbers alone.

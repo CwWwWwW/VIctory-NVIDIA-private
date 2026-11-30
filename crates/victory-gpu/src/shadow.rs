@@ -943,6 +943,12 @@ impl PreState {
         self.dense.load(Ordering::Acquire)
     }
 
+    /// Whether the dense holder has a store (a promoted class copy's mirror, or any two-sided
+    /// copy's CPU side).
+    fn has_dense(&self) -> bool {
+        !self.base().is_null()
+    }
+
     /// Whether the copy has no CPU side yet (neither dense nor sparse).
     fn is_none(&self) -> bool {
         self.base().is_null() && self.sparse.get().is_none()
@@ -7829,7 +7835,7 @@ impl Shadow {
     /// 4 KiB that title memory and the CPU's side have alike are left as they
     /// are, and nothing of them is sent ([`land_echo`]).
     fn take_landed(&self, from: usize, to: usize) -> usize {
-        if self.class_no_mirror {
+        if self.title_sends() {
             return self.copy(from, to);
         }
         thread_local! {
@@ -7893,9 +7899,9 @@ impl Shadow {
     /// Copies title memory `[from, to)` (inside the buffer) into the copy;
     /// `known`: the copy held it before ([`send_changed`]).
     fn take(&self, from: usize, to: usize, known: bool) -> usize {
-        if self.class_no_mirror {
-            // A class copy has no CPU side to compare against: its refresh notes the range and its
-            // send reads title memory for it (`copy`'s class branch), as before its promotion.
+        if self.title_sends() {
+            // A copy whose sends read title memory has no CPU side to compare against: its refresh
+            // notes the range and the send reads title memory for it.
             return self.copy(from, to);
         }
         thread_local! {
@@ -7965,10 +7971,9 @@ impl Shadow {
     fn copy(&self, from: usize, to: usize) -> usize {
         let (start, end) = (self.start as usize, (self.start + self.len) as usize);
         let (from, to) = (from.max(start), to.min(end));
-        if self.class_no_mirror {
-            // A copy of the no-mirror class: the refresh only notes what must go up, and the send
-            // reads title memory for it before this submission's lists run - promoted or not (the
-            // holder is the reference, not a mirror the refresh writes).
+        if self.title_sends() {
+            // A copy whose sends read title memory: the refresh only notes what must go up.
+            // (A promoted class copy with a dense mirror refreshes it as any two-sided copy.)
             self.changed(from - start, to - start);
             self.card_changed(from - start, to - start);
             return to - from;
@@ -8230,6 +8235,15 @@ impl Shadow {
     /// Whether this copy was made in the no-mirror class.
     pub(crate) fn class_no_mirror(&self) -> bool {
         self.class_no_mirror
+    }
+
+    /// Whether this copy's sends read title memory: the no-mirror class with no dense holder (before
+    /// its first declared write, or always with the sparse holder). A class copy that has a dense
+    /// mirror - the stock promoted copy - sends from it as any two-sided copy, which keeps the
+    /// changes-only sending and the mirror current; sending from title memory for those was measured
+    /// at 459-597 ms of preparing a frame against 76-161 ms (design section 56).
+    pub(crate) fn title_sends(&self) -> bool {
+        self.class_no_mirror && !self.pre_state.has_dense()
     }
 
     /// The copy's CPU side: null while a copy in the no-mirror class has none
