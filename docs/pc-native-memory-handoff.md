@@ -389,11 +389,25 @@ has its fallback (design section 22), and the decisions replay in unit tests wit
   The copies fall by more than the placement adds (535 against 270 MB), and the default arm's
   highest shared figure (6,290 MB) was under the off arm's (6,511 MB): a placement is net memory on
   this title, single runs, repeated A/B owed. Suite 958/0/59; no default changed this round.
-- Next, in order: (1) composed placement for holed windows: a shadow's coverage becomes parts (one
-  buffer per openable stretch) instead of one buffer, with the draw/binding sites using the part that
-  holds the address and the copy's remaining ranges kept as copies; then the same-stage A/B on the
-  page-pool population (the 3.6-4.1 GB of system copies) with the ledger's heap charge and the net
-  line; (2) the repeated A/B of the net-memory claim above; (3) the sparse pre-state for the copies
-  the no-mirror class promotes (about 442 MB of dense mirrors alive at the world here), phase 4's H2;
-  (4) same-stage comparisons, failure counting and small revertible commits; no default is left on
-  this laptop's numbers alone.
+- Round 41 (2026-12-01): the sparse pre-state holder (phase 4's S2) is in, no behaviour change
+  (design section 45). `PreState` has two holders: the stock dense one, and sparse - only the
+  64 KiB pieces a copy's shaders were ever declared to write, each a view of the mirror arena's
+  file, cut as the compare cuts pieces (so a fetched piece is one contiguous piece). The seam's
+  reads are `Option`: `card_merge`, `card_merge_relay` and `land_card` leave the title's bytes
+  and count a miss (PRE_STATE_MISSES, warned) instead of taking a card byte with no reference (the
+  audit's I7); `placed_copy`'s write says whether the holder took the bytes. The pieces are counted
+  for the A/B line (PRE_PIECES/PRE_PIECE_BYTES/PRE_SPARSE_COPIES), and in a test process a piece is
+  private pages of ours. Two new tests drive the holder (stores only what it is given; the merge
+  through a sparse piece is the same three-way rule). Suite 960/0/59; no default changed.
+  The design sections were also put back in order (43 before 44).
+- Next, in order: (1) the sparse pre-state's migration behind VICTORY_PRE_STATE=sparse: the
+  no-mirror class's promotion installs the holder and ensures the declared pieces from title memory;
+  the class's sends read title and fill the pieces they send; the class's refresh copies nothing;
+  merge_under_writes resolves each page's pointer through the holder and settles where there is no
+  piece; a refused piece falls back to the dense holder for that copy. Then the same-stage A/B: dense
+  mirror bytes against sparse piece bytes in one line, failure counting, the census's 206 MB of
+  pieces over the run against the 442 MB of dense mirrors alive here, then the default; (2) composed
+  placement for holed windows (a shadow's coverage becomes parts, one buffer per openable stretch,
+  the draw/binding sites using the part that holds the address, remaining ranges kept as copies) and
+  its same-stage A/B; (3) the repeated A/B of the net-memory claim; (4) same-stage comparisons,
+  failure counting and small revertible commits; no default is left on this laptop's numbers alone.

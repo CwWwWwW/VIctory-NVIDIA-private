@@ -1657,6 +1657,44 @@ at the machine's wall (20,771 against 20,819 MB); a file-backed mirror saves cac
 the memory figure that moves is the mirror line, not the commit line. Evidence kept:
 `C:/work/victory-test/run-nomirror3.*`, `run-nomirror-control.*`, and their summaries.
 
+## 43. Defaults for PC hardware, and the Direct class as the next project
+
+This round also records a standing direction from the fork's owner, in his words: any feature's
+failure should be attributed to an implementation defect rather than to a hardware limit, as far as
+possible. A feature must not be left off because the test laptop cannot show its gain; where
+hardware genuinely differs the default is a function of the host's own figures, not of this
+machine's measurements; where a feature is correct and universal it is on by default; and when a
+feature misbehaves, the first hypothesis is the implementation. A hardware limit is a conclusion
+to be proven with evidence, not an explanation to reach for first. The read-only mapped class (`VICTORY_MAPPED_READONLY`) is on
+by default from this round for the same reason: a buffer shaders only read is one host buffer in
+card memory the CPU maps, with no mirror, no send and never anything to copy back, and a host whose
+card cannot take it is refused by the class and falls through to the stock copy.
+
+Several classes were already host-scaled rather than off: card copies take their size from the
+card's budget (18% of it between 512 and 2048 MB, `card_limits`); windows on the card go to the
+card from an 8 GiB local budget (1 GiB then, 2.5 GiB above 12 GiB, 5 GiB from 20 GiB,
+`default_window_card_mb`); the direct class's admission is the runtime share of the shared budget
+(section 37). A stronger card gets them without a switch.
+
+**Next project: the Direct class, made correct and then on by default.** The measurements of
+sections 24-38 left three defects to fix, and none of them is the machine's excuse:
+
+1. A placed heap is charged to the shared (non-local) budget, and one heap per ask exhausted it at
+   loading (7,435 MB of 7,183, section 28). One heap per committed private run through a region
+   cache fixed that stage (10 heaps, 34 windows, 220 MB, world reached, section 30) - the same
+   lifetime discipline must hold for every placement path (windows, arenas, stretches), including
+   the heap being closed when its last placement goes.
+2. The admission is a runtime share of the PC's shared budget (section 37), but the class was
+   measured to add to that budget rather than replace the system-memory copy it removes. The
+   accounting has to compare the placement's charge with the charge of the copy it replaces, and a
+   placement must not be made when the PC's own copies and targets already sit on the line.
+3. At a 1 GiB ceiling one run device-removed (0x887A0006) and the next exhausted the shared budget
+   (section 33); the command could not be named because this host lacks the D3D12 debug layer
+   (section 38-39). Attribution of that one removal stays blocked by the component; the class's
+   failure modes around it - released pages after a let-go, the region heap's refcounted close, the
+   admission's fallback - are fixable and testable without the layer, and are what the next round
+   takes first.
+
 ## 44. The Direct class: the region heaps charged by what they serve, and on by default
 
 **On by default since this round**: level 3, the fallback policy - a copy the host policy refused a
@@ -1752,42 +1790,36 @@ MB of copies with 250 MB placed. The copies fall by more than the placement adds
 was under the off arm's (6,511 MB). So the class is not paying memory for what it places; the
 repeated A/B is the remaining check before the figure is quoted as a law.
 
+## 45. The sparse pre-state holder (phase 4's S2): the holder is in; the switch is next
 
-## 43. Defaults for PC hardware, and the Direct class as the next project
+The phase 4 audit (docs/research/pre-state-and-one-buffer.md) left one question after the no-mirror
+class landed: what holds the CPU-side reference for the copies that do declare shader writes. The
+class still promotes those to a dense mirror, filled whole from title memory (section 42), so about
+442 MB of dense mirrors are alive at the world on this title while the census says the pieces the
+merge ever compares are 206 MB over a whole run. This round lands the holder, not the migration:
 
-This round also records a standing direction from the fork's owner, in his words: any feature's
-failure should be attributed to an implementation defect rather than to a hardware limit, as far as
-possible. A feature must not be left off because the test laptop cannot show its gain; where
-hardware genuinely differs the default is a function of the host's own figures, not of this
-machine's measurements; where a feature is correct and universal it is on by default; and when a
-feature misbehaves, the first hypothesis is the implementation. A hardware limit is a conclusion
-to be proven with evidence, not an explanation to reach for first. The read-only mapped class (`VICTORY_MAPPED_READONLY`) is on
-by default from this round for the same reason: a buffer shaders only read is one host buffer in
-card memory the CPU maps, with no mirror, no send and never anything to copy back, and a host whose
-card cannot take it is refused by the class and falls through to the stock copy.
+- `PreState` has two holders. Dense is the stock one - the whole copy, `Card::staging`, what
+  `Shadow::data` maps. Sparse is only the 64 KiB pieces the copy's shaders were ever declared to
+  write: each its own view of the mirror arena's file (so the pages are the file cache, section
+  18), cut at 64 KiB of title memory exactly as the compare cuts pieces, so the merge's fetched
+  piece is one contiguous piece. One holder at a time; a copy with neither has no CPU side yet.
+- The seam's reads are `Option` now: `bytes_mut`/`ptr` return None when the holder has no bytes
+  there, and `card_merge`, `card_merge_relay` and `land_card` leave the title's bytes and count a
+  miss (`PRE_STATE_MISSES`, warned a few times) instead of taking a card byte with no reference:
+  the audit's I7 rule. `placed_copy`'s write says whether the holder took the bytes. The dense
+  holder behaves exactly as before - the suite is 960/0/59 with the two new tests, no default changed.
+- The pieces are counted (`PRE_PIECES`, `PRE_PIECE_BYTES`, `PRE_SPARSE_COPIES`) for the mirror line
+  and the A/B. In a test process, where the mirror arena is not made, a piece is private pages of
+  ours, released with it; that is what `sparse_pre_state_tests` drives - the holder stores only what
+  it is given, and the merge through a sparse piece is the same three-way rule as through a dense one.
 
-Several classes were already host-scaled rather than off: card copies take their size from the
-card's budget (18% of it between 512 and 2048 MB, `card_limits`); windows on the card go to the
-card from an 8 GiB local budget (1 GiB then, 2.5 GiB above 12 GiB, 5 GiB from 20 GiB,
-`default_window_card_mb`); the direct class's admission is the runtime share of the shared budget
-(section 37). A stronger card gets them without a switch.
-
-**Next project: the Direct class, made correct and then on by default.** The measurements of
-sections 24-38 left three defects to fix, and none of them is the machine's excuse:
-
-1. A placed heap is charged to the shared (non-local) budget, and one heap per ask exhausted it at
-   loading (7,435 MB of 7,183, section 28). One heap per committed private run through a region
-   cache fixed that stage (10 heaps, 34 windows, 220 MB, world reached, section 30) - the same
-   lifetime discipline must hold for every placement path (windows, arenas, stretches), including
-   the heap being closed when its last placement goes.
-2. The admission is a runtime share of the PC's shared budget (section 37), but the class was
-   measured to add to that budget rather than replace the system-memory copy it removes. The
-   accounting has to compare the placement's charge with the charge of the copy it replaces, and a
-   placement must not be made when the PC's own copies and targets already sit on the line.
-3. At a 1 GiB ceiling one run device-removed (0x887A0006) and the next exhausted the shared budget
-   (section 33); the command could not be named because this host lacks the D3D12 debug layer
-   (section 38-39). Attribution of that one removal stays blocked by the component; the class's
-   failure modes around it - released pages after a let-go, the region heap's refcounted close, the
-   admission's fallback - are fixable and testable without the layer, and are what the next round
-   takes first.
-
+**Next, the migration (VICTORY_PRE_STATE=sparse, off until measured):** the no-mirror class's
+promotion installs the sparse holder instead of a dense mirror and ensures the pieces the declared
+ranges cover, filled from title memory (the refresh that precedes a declaration has read them); the
+class's sends read title memory and fill the pieces they send, so the pieces are the bytes the card
+receives exactly as the dense mirror was; the class's refresh copies nothing and only notes what goes
+up; `merge_under_writes` resolves each page's pointer through the holder and settles where a page has
+no piece; a piece the arena refuses falls back to the dense holder for that copy. The A/B: dense
+holder bytes and sparse piece bytes in one line, the same stage, the same failure counting; the target
+is the census's 206 MB of pieces over the run against the 442 MB of dense mirrors alive at the world
+here.
