@@ -545,3 +545,43 @@ Decision record for the commit slack tried on 2026-11-30 and withdrawn in the sa
 Conclusion: on this PC the lever is not reserving commit but using less of it (the Direct class,
 sections 13 and 15, and the copies' classes in sections 11 and 12) or a permanently larger pagefile,
 which needs elevation and a restart and is not part of the branch.
+
+## 17. Step M4: command allocators trimmed by default on a small host
+
+Decision record on the mandate's six questions, for the small-host default of `allocator_trim`.
+
+1. *Assumption changed*: host command allocators are taken anew only when the environment asks
+   (`VICTORY_ALLOCATOR_TRIM=1`). The launcher's play run sets it (apps/victory/src/play.rs), so a
+   play run trims every 30 s - but the layer's tools, tests and `victory warm` runs do not, and an
+   allocator that is never taken anew never gives back the memory of the most its list ever
+   recorded into it.
+2. *Why undesirable*: on a 16 GB PC the layer's host lists number in the hundreds and a loading
+   frame recorded into a list is kept for the run; the audit (docs/unified-memory-audit.md, the
+   command-allocator row of its section 6 table) measured about 2.3 GB of such private memory
+   upstream on a larger host, and the same growth appears here in the census's host private part.
+   A run that does not go through the launcher should not be the one that keeps it.
+3. *New invariant*: `allocator_trim()` resolves the age as: `VICTORY_ALLOCATOR_TRIM=0` off; `=1` on
+   (30 s, or `VICTORY_ALLOCATOR_TRIM_S`, clamped to 5..3600); unset: on a host of 20 GB of RAM or
+   less, on at 5 s, and on a larger host off as before. The play launcher's own setting is
+   untouched: a play run still gets `=1` and 30 s unless the operator narrows it with `--set`.
+   The placement ledger now prints how many allocators were taken anew (lists and preludes), so
+   the trim is visible in every memory report.
+4. *Dependents*: `host::allocator_trim` (the decision), its callers (`allocator_refresh`, the idle
+   list trim, the spare-chunk trim) unchanged, `residency::placement_line` for the counter, and a
+   unit test for the decision. `list.rs`'s idle-trim already falls back to the same function.
+5. *Failure modes*: a new allocator is made at a reset (and at a prelude's before it records again),
+   which costs an allocation at those moments; the pool exists for reuse within frames, not
+   seconds, so a 5 s age leaves reuse intact; an unknown host size keeps the old behaviour. Play
+   runs see no change unless the operator narrows the age.
+6. *Verification*: the decision's unit test covers the switch, the age, the clamp, the small/large
+   host line and the unknown host (eight cases); `cargo test -p victory-gpu --lib` passes; the
+   run of 2026-11-30 03:50 logged the resolved age through the new function ("taken anew after
+   their age ... seconds=30 ram_mb=15661", the launcher's 30 s on this 16 GB host) and the ledger's
+   counter is in place for the next runs.
+
+**Open question kept for the next round.** That same run then sat at the title's start screen from
+its first sample on (window title: 9 draws a frame, 31 fps) with 4-10 MB of commit left, a 25.5 GB
+pagefile, the process at 12.8 GB private and the census at 4.7 GB host private - and the same
+switches had loaded and run minutes earlier. Nothing in this change runs differently for a play
+run (the launcher had already set the switch), so the exhaustion is recorded as unexplained rather
+than attributed: the next runs look at the commit limit and the pagefile before the title starts.

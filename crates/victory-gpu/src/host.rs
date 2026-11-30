@@ -2095,19 +2095,75 @@ fn lazy_prelude() -> bool {
 pub(crate) fn allocator_trim() -> Option<u64> {
     static S: OnceLock<Option<u64>> = OnceLock::new();
     *S.get_or_init(|| {
-        std::env::var_os("VICTORY_ALLOCATOR_TRIM").is_some_and(|v| v == "1").then(|| {
-            std::env::var("VICTORY_ALLOCATOR_TRIM_S")
-                .ok()
-                .and_then(|v| v.trim().parse().ok())
-                .unwrap_or(30u64)
-                .clamp(5, 3600)
-        })
+        // A test run is not a host: the default by RAM would make a test process's allocator
+        // recycling depend on the machine it runs on, and the tests about lists and descriptors
+        // are written against the old behaviour. Only an explicit switch is honoured there.
+        if cfg!(test) && std::env::var_os("VICTORY_ALLOCATOR_TRIM").is_none() {
+            return None;
+        }
+        let ram = crate::residency::memory_status().map(|m| m.ullTotalPhys as u64);
+        let chosen = allocator_trim_of(
+            std::env::var_os("VICTORY_ALLOCATOR_TRIM").as_deref(),
+            std::env::var("VICTORY_ALLOCATOR_TRIM_S").ok().as_deref(),
+            ram,
+        );
+        if let Some(secs) = chosen {
+            tracing::info!(
+                seconds = secs,
+                ram_mb = ram.map_or(0, |r| r >> 20),
+                "host command allocators and idle lists are taken anew after their age (VICTORY_ALLOCATOR_TRIM; on by default on a small host)"
+            );
+        }
+        chosen
     })
+}
+
+/// The age after which a host command allocator is taken anew: the switch, else 5 seconds on a host
+/// of 20 GB of RAM or less and never on a larger one. A D3D12 command allocator never gives back
+/// the most its list ever recorded into it, so a loading frame's bytes are held for the run on
+/// every host list that saw one; the layer's lists number in the hundreds, and the buffers are a
+/// few GB on a PC whose commit is what the title's own streams and the driver's compiles need. A
+/// larger host has the memory to keep them and pays nothing for the reuse.
+fn allocator_trim_of(enabled: Option<&std::ffi::OsStr>, seconds: Option<&str>, ram: Option<u64>) -> Option<u64> {
+    let asked = enabled.and_then(|v| v.to_str());
+    match asked {
+        Some("0") => return None,
+        Some("1") => {}
+        _ => {
+            let small = ram.is_some_and(|ram| ram <= 20 << 30);
+            if !small {
+                return None;
+            }
+        }
+    }
+    Some(seconds.and_then(|v| v.trim().parse().ok()).unwrap_or(if asked == Some("1") { 30 } else { 5 }).clamp(5, 3600))
 }
 
 /// Since the start: host list allocators and prelude allocators taken anew
 /// ([`allocator_trim`]).
 pub(crate) static ALLOCATOR_TRIMS: [std::sync::atomic::AtomicU64; 2] = [const { std::sync::atomic::AtomicU64::new(0) }; 2];
+
+
+#[cfg(test)]
+mod allocator_trim_tests {
+    use super::allocator_trim_of;
+    use std::ffi::OsStr;
+
+    #[test]
+    fn the_allocator_age_is_the_switch_else_five_seconds_on_a_small_host() {
+        let small = Some(16 << 30);
+        let large = Some(64 << 30);
+        assert_eq!(allocator_trim_of(None, None, small), Some(5), "a small host trims by default");
+        assert_eq!(allocator_trim_of(None, None, large), None, "a large host keeps its allocators");
+        assert_eq!(allocator_trim_of(Some(OsStr::new("0")), None, small), None, "the switch turns it off");
+        assert_eq!(allocator_trim_of(Some(OsStr::new("1")), None, large), Some(30), "and on with its own age");
+        assert_eq!(allocator_trim_of(Some(OsStr::new("1")), Some("7"), large), Some(7));
+        assert_eq!(allocator_trim_of(Some(OsStr::new("1")), Some("1"), large), Some(5), "never under five seconds");
+        assert_eq!(allocator_trim_of(None, None, None), None, "an unknown host keeps the old behaviour");
+        assert_eq!(allocator_trim_of(None, None, Some(20 << 30)), Some(5), "20 GB is still a small host");
+        assert_eq!(allocator_trim_of(None, None, Some((20 << 30) + 1)), None);
+    }
+}
 
 /// With [`allocator_trim`]: `allocator`, made at `made`, is replaced by a
 /// new one if it is old enough, and the old one is retired. Whether it was
