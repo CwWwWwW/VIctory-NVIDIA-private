@@ -235,3 +235,20 @@ has its fallback (design section 22), and the decisions replay in unit tests wit
   gameplay draws, send-own 1.70 against 2.54 ms, no failures either. The 7.9 ms of section 35 was
   configuration-specific and the default is unchanged (no launcher edit, no code change). Lesson
   recorded: reproduce in the shipping configuration before changing a default.
+
+- Round 27-28: **architecture reassessment** written (docs/research/architecture-reassessment.md) per
+  the evidence-driven mandate: source-audit limitation (the four named source documents are absent
+  from the workspace; GDK/NDA material is excluded from the tree by policy, so the reassessment uses
+  the repo's own derived analyses); the intended end state vs the current implementation; the scope
+  of every earlier experiment (3.1 falsified the static-class premise only, exact-diff falsified the
+  word-run representation only, direct class falsified unbounded placement only, windows-on-card and
+  send-bar negatives kept with their configurations); the central question (sparse pre-state does
+  need sends-from-title for the full design, but the **no-mirror-until-declared** class is the
+  independent partial design that needs no phase-3 completion for the never-declared population);
+  the universal-hardware policy matrix; and the measured bottleneck decomposition.
+- Bottleneck decomposition measured this round with new `VICTORY_FLUSH_STAT=1` (host.rs, timing only):
+  the split's refresh time (17-22 ms) is front path sifting 1.4-1.7 ms + asking 0.0 + **refreshing
+  copies/textures 12-16 ms** plus the flush path's 2.6-3.4 ms copies and 0.15 ms sifting; ~1,300 of
+  ~10,100 refreshes a frame actually copy. The refresh cost is the bridge's data movement, not
+  bookkeeping - so the plan's first priority changed from flush bookkeeping to reducing the data
+  movement (direct/one-buffer coverage, budget-gated) and the recording/send side.

@@ -11752,6 +11752,11 @@ static FLUSHES: [std::sync::atomic::AtomicU64; 4] = [const { std::sync::atomic::
 /// threads' copies; and the ranges asked ahead.
 static FRONT: [std::sync::atomic::AtomicU64; 4] = [const { std::sync::atomic::AtomicU64::new(0) }; 4];
 
+/// Since the last frame-rate line, the flush's parts in nanoseconds: sifting out the copies known to
+/// copy nothing (few flushes, or the sift), the write watch asked ahead, and the copies on the
+/// threads; and the refreshes a flush had (all of them, few and many together).
+static FLUSH_PARTS: [std::sync::atomic::AtomicU64; 4] = [const { std::sync::atomic::AtomicU64::new(0) }; 4];
+
 /// Since the last frame-rate line, nanoseconds of the submitting thread
 /// around its submissions ([`Host::send_late`]): after one is sent, its
 /// flight noted in the line, what settled meanwhile and the landed lists
@@ -11899,6 +11904,29 @@ fn submit_split_line(frames: f64) {
         ms[14],
         ms[15],
     );
+    if std::env::var_os("VICTORY_FLUSH_STAT").is_some_and(|v| v == "1") {
+        let p: Vec<f64> = FLUSH_PARTS.iter().map(|n| n.swap(0, Ordering::Relaxed) as f64 / 1e6 / frames).collect();
+        tracing::info!(
+            "the flushes' parts per frame: below, the many-flush sifting/asking/copying; all flushes {:.2} ms (refresh time in the split), {:.0} flushes of {:.0} refreshes, {:.0} of them skipped as known to copy nothing, {:.0} on several threads; every flush's parts: {:.2} ms sifting, {:.2} ms asking ahead, {:.2} ms copying",
+            ms[6],
+            f[0],
+            f[1],
+            f[2],
+            f[3],
+            p[0],
+            p[1],
+            p[2],
+        );
+        let fr: Vec<f64> = FRONT.iter().map(|n| n.swap(0, Ordering::Relaxed) as f64 / 1e6 / frames).collect();
+        tracing::info!(
+            "the front refreshes' parts per frame (before the steps): {:.2} ms sifting, {:.2} ms asking the write watch ahead over {:.0} ranges, {:.2} ms refreshing copies and textures on the threads; the split's refresh time was {:.2} ms (the flush path's parts are the line above)",
+            fr[0],
+            fr[1],
+            fr[3],
+            fr[2],
+            ms[6],
+        );
+    }
     let [begun, made_again, more] = [0, 1, 2].map(|i| ASKED_FIRST[i].swap(0, Ordering::Relaxed) as f64 / frames);
     if begun > 0.0 {
         tracing::info!(
@@ -12807,6 +12835,9 @@ impl Batch {
         let light = crate::watch::light();
         let batch = crate::shadow::new_batch();
         let kept = crate::watch::is_kept();
+        let all_refreshes = self.refreshes.len() as u64;
+        FLUSH_PARTS[3].fetch_add(all_refreshes, Ordering::Relaxed);
+        let sift_started = std::time::Instant::now();
         if light && (self.refreshes.len() <= FEW || batch) {
             let started = std::time::Instant::now();
             crate::watch::ahead_snapshot_into(&mut self.ahead_snap);
@@ -12829,6 +12860,7 @@ impl Batch {
             self.refreshes = sift_refreshes(std::mem::take(&mut self.refreshes));
             PREPARING[0].fetch_add(started.elapsed().as_micros() as u64, Ordering::Relaxed);
         }
+        FLUSH_PARTS[0].fetch_add(sift_started.elapsed().as_nanos() as u64, Ordering::Relaxed);
         if many {
             AMONG[0].fetch_add(lap.elapsed().as_nanos() as u64, Ordering::Relaxed);
             lap = std::time::Instant::now();
@@ -12850,10 +12882,12 @@ impl Batch {
             crate::watch::ask_ahead(&ranges);
             PREPARING[0].fetch_add(started.elapsed().as_micros() as u64, Ordering::Relaxed);
         }
+        FLUSH_PARTS[1].fetch_add(lap.elapsed().as_nanos() as u64, Ordering::Relaxed);
         if many {
             AMONG[1].fetch_add(lap.elapsed().as_nanos() as u64, Ordering::Relaxed);
             lap = std::time::Instant::now();
         }
+        let copy_started = std::time::Instant::now();
         if wide_refresh() && self.refreshes.len() >= 4 {
             // Each copy on its own, several at a time: a copy's refresh
             // writes that copy and reads title memory, nothing of another's.
@@ -12893,6 +12927,7 @@ impl Batch {
                 Self::update(&shadow, from, to);
             }
         }
+        FLUSH_PARTS[2].fetch_add(copy_started.elapsed().as_nanos() as u64, Ordering::Relaxed);
         if many {
             AMONG[2].fetch_add(lap.elapsed().as_nanos() as u64, Ordering::Relaxed);
         }
