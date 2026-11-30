@@ -4673,6 +4673,57 @@ pub(crate) extern "system" fn create_at_address(
 static PLACED_TEXTURES: std::sync::Mutex<std::collections::BTreeMap<(u64, [u32; 14]), usize>> =
     std::sync::Mutex::new(std::collections::BTreeMap::new());
 
+/// Placed textures whose address the title gave a new description, and whose host copies were
+/// released because of it, since the start: found, released, and the bytes released
+/// (`VICTORY_TEXTURE_SUPERSEDE=0` keeps them; design section 60).
+pub(crate) static PLACED_SUPERSEDED: [std::sync::atomic::AtomicU64; 3] =
+    [const { std::sync::atomic::AtomicU64::new(0) }; 3];
+
+/// Whether a new description at a placed texture's address releases the older descriptions' host
+/// copies there (`VICTORY_TEXTURE_SUPERSEDE=0`: no).
+fn supersede_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_TEXTURE_SUPERSEDE").is_none_or(|v| v != "0"))
+}
+
+/// Releases the host copy of `at`, an older description at a placed address that the title has now
+/// given a new texture, if nothing names it: the copy can be re-made from title memory (which holds
+/// the new texture's bytes) on a use, so what goes is a cache. The resource stays: views and lists
+/// made for it name the address. The guards are the sweep's (only the resource holds the host
+/// texture, no slot/list references it, the host did not write it); a contested lock skips.
+#[cfg(windows)]
+fn release_superseded_copy(at: usize) {
+    use std::sync::atomic::Ordering::Relaxed;
+    PLACED_SUPERSEDED[0].fetch_add(1, Relaxed);
+    // SAFETY: a placed texture's resource is never released (the table holds it for the run).
+    let r = unsafe { &*(at as *const Resource) };
+    if !r.host.placed.load(Relaxed) || crate::texture::host_wrote(at) {
+        return;
+    }
+    let Ok(mut made) = r.host.made.try_lock() else { return };
+    let gone = made.as_ref().is_some_and(|(host, _)| {
+        std::sync::Arc::strong_count(host) == 1 && crate::host::references(&host.texture) == 1
+    });
+    if !gone {
+        return;
+    }
+    // Under the lock, as the sweep does it: a use that makes the copy anew must not find the
+    // staging state of the one let go (it says "uploaded").
+    crate::texture::unstage(at as This);
+    r.host.wanted.store(u32::MAX, Relaxed);
+    r.host.gone.store(true, Relaxed);
+    r.host.used.store(0, Relaxed);
+    let taken = made.take();
+    drop(made);
+    if let Some((host, _)) = taken {
+        KINDS[2].fetch_add(1, Relaxed);
+        KINDS[3].fetch_add(host.bytes, Relaxed);
+        PLACED_SUPERSEDED[1].fetch_add(1, Relaxed);
+        PLACED_SUPERSEDED[2].fetch_add(host.bytes, Relaxed);
+        crate::host::retire(host);
+    }
+}
+
 /// The placed textures asked for with filler words set, as asked
 /// (address and description): for [`PLACED_TWINS`]. Diagnostics builds
 /// only: nothing outside `copystat` (itself diagnostics-only) consumes
@@ -4903,6 +4954,17 @@ pub(crate) fn texture_at(address: u64, desc: &[u32; 14]) -> Option<This> {
     if made != S_OK {
         return None;
     }
+    // A texture at an address the title has streamed other descriptions through: the host copies of
+    // the older descriptions there can never be read again - the title's bytes at that address are
+    // the new texture's - so they are released now instead of being swept as mapped and idle. The
+    // older resources stay (views and lists made for them name the address as before), and a use
+    // makes the copy again from whatever the address holds then. Off: VICTORY_TEXTURE_SUPERSEDE=0.
+    let mut superseded: Vec<usize> = Vec::new();
+    if supersede_on() {
+        for (_, &at) in map.range((address, [0u32; 14])..=(address, [u32::MAX; 14])) {
+            superseded.push(at);
+        }
+    }
     map.insert((address, *desc), out as usize);
     tracing::debug!(
         address = format_args!("{address:#x}"),
@@ -4917,6 +4979,9 @@ pub(crate) fn texture_at(address: u64, desc: &[u32; 14]) -> Option<This> {
     );
     // (The table's lock goes before anything below takes it again.)
     drop(map);
+    for at in superseded {
+        release_superseded_copy(at);
+    }
     // Over a texture the host copied into, of another block format: its
     // levels from that texture, not from title memory.
     if placed_copied()

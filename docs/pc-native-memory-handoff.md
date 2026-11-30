@@ -624,9 +624,26 @@ has its fallback (design section 22), and the decisions replay in unit tests wit
   a_read_by_range_waits_only_for_a_remapping_that_meets_it flaked in two of three full hle runs and
   passed alone/in the third (global range lock under parallel test threads; HEAD shows the same class
   of flake) - recorded, not attributed. victory-gpu suite 962/0/59.
-- Next, in order: (1) the object-count project: one population (host textures via shared placed heaps
-  first, since they are 36 thousand of the count) behind a switch, measured by the class split's
-  count and the host private together; (2) the tails (opt-in) re-reviewed the same way as the other
-  defaults, with two runs per arm; (3) the sparse pair repeated for the one device removal, and the
-  net-memory A/B repeated if the class is ever made to place more again; (4) same-stage comparisons,
-  failure counting and small revertible commits; no default is left on this laptop's numbers alone.
+- Round 58 (2026-12-02): stale host copies at re-described placed addresses released (design
+  section 60). A placed address the title streams a new description through kept the older
+  descriptions' host copies alive (the sweep only takes copies whose title memory is wholly unmapped,
+  and the address is mapped again): they cannot be read any more (the bytes there are the new
+  texture's) so they are cache. Now the new description's placement releases them - only when the
+  resource holds the only reference, nothing references the texture, the host did not write it, under
+  the copy's lock - and a later use re-makes the copy from title memory. VICTORY_TEXTURE_SUPERSEDE=0
+  keeps the old behaviour; default on; counters PLACED_SUPERSEDED (found, released, bytes) print in
+  the host ledger. Measured (60 s of world, two runs each + one after a lock-ordering fix): off
+  34,398 / 36,734 live host textures (3,892 / 4,005 MB), 0 released; on 34,473 / 29,151 (3,877 /
+  3,398 MB) with 5,668 of 7,687 (447 MB) / 2,862 of 4,046 (215 MB) released; after the fix 28,323
+  (3,339 MB) with 2,655 of 3,667 (212 MB); local VRAM 6,607 / 6,957 off against 6,785 / 6,288 /
+  6,379; host private 13,066 / 13,607 off against 13,087 / 12,445 / 12,402 - 6-8 thousand fewer live
+  host textures and about 0.7-1.2 GB less host private at no measured preparing cost (49 ms final
+  against 40-76), all arms world, 0 failures. Suite 962/0/59.
+- Next, in order: (1) the object-count project's next population: run the same stale-description
+  release for the *non-placed* tables if the census still shows a large object count (the 3.6-3.7
+  thousand remaining live host textures are mostly referenced by slots), then shared placed heaps
+  only if the per-object cost is still the figure to move; (2) the tails (opt-in) re-reviewed the
+  same way as the other defaults, with two runs per arm; (3) the sparse pair repeated for the one
+  device removal, and the net-memory A/B repeated if the class is ever made to place more again;
+  (4) same-stage comparisons, failure counting and small revertible commits; no default is left on
+  this laptop's numbers alone.

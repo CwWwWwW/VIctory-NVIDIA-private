@@ -14610,8 +14610,9 @@ impl Meter {
                     .map(|(i, c)| format!("{} {} ({} MB)", names[i], c[0], c[1] >> 20))
                     .collect();
                 let tex_line = tex_line.join(", ");
+                let superseded = crate::resource::PLACED_SUPERSEDED.each_ref().map(|c| c.load(AtomicOrdering::Relaxed));
                 tracing::info!(
-                    "host ledger now: title copies in the PC's memory {} MB (windows {} MB), mirrors {} MB (arena {} + shared {} + private {}), host textures alive {} ({} MB, of them {} MB filled from title memory; by class: {}), texture staging alive {} MB, card-side copies {} MB, direct placements {} MB; the process: {} MB resident, {} MB committed",
+                    "host ledger now: title copies in the PC's memory {} MB (windows {} MB), mirrors {} MB (arena {} + shared {} + private {}), host textures alive {} ({} MB, of them {} MB filled from title memory; by class: {}), placed host copies released when a new texture took their address {} of {} found ({} MB), texture staging alive {} MB, card-side copies {} MB, direct placements {} MB; the process: {} MB resident, {} MB committed",
                     crate::residency::fallback_live_bytes() >> 20,
                     windows[1] >> 20,
                     (arena + crate::shadow::MIRROR_SHARED_BYTES.load(AtomicOrdering::Relaxed) + crate::shadow::PRIVATE_CPU_BYTES.load(AtomicOrdering::Relaxed)) >> 20,
@@ -14622,6 +14623,9 @@ impl Meter {
                     crate::resource::HOST_TEXTURES[1].load(AtomicOrdering::Relaxed) >> 20,
                     crate::resource::KINDS[1].load(AtomicOrdering::Relaxed) >> 20,
                     tex_line,
+                    superseded[1],
+                    superseded[0],
+                    superseded[2] >> 20,
                     crate::texture::live_staging_bytes() >> 20,
                     card[8] >> 20,
                     crate::residency::direct_live_bytes() >> 20,

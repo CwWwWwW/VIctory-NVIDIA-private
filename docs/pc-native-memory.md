@@ -2437,3 +2437,44 @@ passed alone and in the third: it is a timing test of the global range lock unde
 threads, and HEAD without this change showed the same class of flake for the neighbouring test
 earlier in the session; recorded, not attributed. `cargo test -p victory-gpu --lib`: 962 passed /
 0 failed / 59 ignored.
+
+## 60. Stale host copies at re-described placed addresses are released when the new description arrives
+
+**What was changed.** A placed texture (one the title places in its own memory and views without a
+resource object) gets a host copy keyed by its address *and* full description. When the title streams
+a new texture through an address it has used before - which this title does constantly - the older
+descriptions' entries stay in the table, and their host copies stay live: the sweep only takes a
+copied texture when its title memory is wholly unmapped, but the address is mapped again for the new
+texture, so the old copies are never swept. They cannot be read any more either: the title's bytes at
+that address now belong to the new description, and a native console reading the old view would see
+the new bytes. So the copies are pure cache, and they are now released when the new description is
+placed at the address (`VICTORY_TEXTURE_SUPERSEDE=0` keeps the old behaviour; default on).
+
+**New invariant.** A host copy of a placed description is re-made from title memory on its next use,
+whenever that is; releasing one the moment a different description takes its address cannot change
+what any read sees (a later read of the stale view sees the new bytes, as on the console). The
+resource itself stays - views and lists made for it name the address - and a use makes the copy
+again through the ordinary path.
+
+**Dependents and guards.** The release is the sweep's: only when the resource holds the only
+reference to the host texture and no slot or list references the texture, the host did not write it
+(`host_wrote`), and the copy is still there; `try_lock` on the copy so a contested one is skipped.
+The staging state is cleared under the copy's lock, as the sweep does (a use that makes the copy anew
+must not find it "uploaded"), then the copy is retired through `host::retire`. Counters
+`PLACED_SUPERSEDED` (found, released, bytes) print in the host ledger line: "placed host copies
+released when a new texture took their address".
+
+**Measurement** (60 s of world, world+15..65 s; two runs each on/off, one final run after a lock
+ordering fix in the release path):
+
+| arm | live host textures | released (of found) | local VRAM | host private |
+|---|---|---|---|---|
+| supersede off | 34,398 / 36,734 (3,892 / 4,005 MB) | 0 | 6,607 / 6,957 MB | 13,066 / 13,607 MB |
+| supersede on | 34,473 / 29,151 (3,877 / 3,398 MB) | 5,668 of 7,687 (447 MB) / 2,862 of 4,046 (215 MB) | 6,785 / 6,288 MB | 13,087 / 12,445 MB |
+| supersede on, after the fix | 28,323 (3,339 MB) | 2,655 of 3,667 (212 MB) | 6,379 MB | 12,402 MB |
+
+The copies are released as intended - 2.7-5.7 thousand of the 3.7-7.7 thousand found, 212-447 MB -
+and the arms move with it: the final run holds 6-8 thousand fewer live host textures than the off
+arms, about 0.7-1.2 GB less host private and 0.2-0.6 GB less local VRAM. Prepares do not move outside
+the spread (49 ms final against 40-76 for the off arms; all arms world, 0 failures). The release is a
+cache change with no new global state beyond its counters.
