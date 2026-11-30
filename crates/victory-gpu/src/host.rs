@@ -14393,6 +14393,20 @@ impl Meter {
                     );
                 }
             }
+            if crate::shadow::pre_state_census_on() {
+                let census = crate::shadow::pre_state_census_stats();
+                tracing::info!(
+                    "pre-state census (VICTORY_PRE_STATE_CENSUS=1): {} of the {} copies in the card's memory have ever \
+                     declared shader writes; {} pieces, {:.1} MB over the run ({:.1} % of the copies' {} MB): the upper \
+                     bound of a sparse pre-state that keeps the CPU side only for declared pieces",
+                    census[0],
+                    card[7],
+                    census[1],
+                    census[2] as f64 / 1e6,
+                    census[2] as f64 * 100.0 / (card[8].max(1) as f64),
+                    card[8] >> 20
+                );
+            }
             let [raw_srv, raw_uav] = crate::descriptor::host::raw_view_counts();
             tracing::info!(
                 "{fps:.1} fps, {ms:.1} ms/frame ({cpu:.1} preparing: copies {copy_ms:.1} ms \

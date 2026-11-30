@@ -833,8 +833,13 @@ pre-state of a submission's declared ranges is therefore a few tens of MB in fli
 is bounded by the pieces a copy ever declares, not by the copy's size. The run later hit the known
 device removal after pipeline-creation OOM warnings under commit pressure (section 20's risk, after
 the figures above were taken); the landing path is the same three-way merge as before, so nothing in
-the run is new behaviour. Still to measure before the holder is chosen: the pieces a copy ever
-declares (the persistent holder's size), and the cost of a send that reads title memory (phase 3).
+the run is new behaviour. The census of a second run of the same title (`VICTORY_PRE_STATE_CENSUS=1`,
+2026-11-30): 1,862-1,864 of the 3,682 copies in the card's memory have ever declared shader writes;
+4,918-4,924 pieces; 206.0-206.1 MB over the run, 12.1 % of the 1,621 MB of copies. That is the sparse
+holder's worst case (it counts copies already let go, so a live snapshot is below it) against the
+1.6-2.3 GB the dense mirror takes - still an 8-11x removal before the transient holder lands - and the
+transient per-submission holder is the 21.7 MB in flight measured above. Still to measure: the cost of
+a send that reads title memory (phase 3's frame line).
 
 **Decision for the next step (provisional, to be settled by the census above).** The pre-state moves
 to a *sparse persistent* holder first: the CPU side kept only for the 64 KiB pieces a copy declares

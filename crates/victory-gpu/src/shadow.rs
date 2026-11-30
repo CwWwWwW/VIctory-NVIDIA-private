@@ -817,6 +817,84 @@ fn union_stats(ranges: impl Iterator<Item = (usize, usize)>) -> (u64, u64, u64) 
     (count, bytes, union)
 }
 
+/// A census of the pieces a carded copy has ever declared as shader-written
+/// (`VICTORY_PRE_STATE_CENSUS=1`; docs/pc-native-memory.md section 21 phase 2): the upper bound of a
+/// sparse pre-state that keeps the CPU side only for those pieces. Diagnostic only: nothing is kept
+/// with the switch off, and no other path reads it.
+pub(crate) mod pre_state_census {
+    use std::collections::HashMap;
+    use std::sync::atomic::{AtomicU64, Ordering};
+    use std::sync::{Mutex, OnceLock};
+
+    pub(crate) fn on() -> bool {
+        static ON: OnceLock<bool> = OnceLock::new();
+        *ON.get_or_init(|| std::env::var_os("VICTORY_PRE_STATE_CENSUS").is_some_and(|v| v == "1"))
+    }
+
+    /// Copies with any declared piece, pieces, their bytes: over the run.
+    pub(super) static TOTALS: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
+    /// Per copy (its id): one bit a 64 KiB piece, set where the copy first declared it.
+    pub(super) static COPIES: Mutex<Option<HashMap<u64, Vec<u64>>>> = Mutex::new(None);
+}
+
+/// The census's totals: copies ever declaring a piece, their pieces, the pieces' bytes.
+pub(crate) fn pre_state_census_stats() -> [u64; 3] {
+    let [copies, pieces, bytes] = &pre_state_census::TOTALS;
+    [copies.load(Ordering::Relaxed), pieces.load(Ordering::Relaxed), bytes.load(Ordering::Relaxed)]
+}
+
+/// Whether the declared-pieces census runs (`VICTORY_PRE_STATE_CENSUS=1`).
+pub(crate) fn pre_state_census_on() -> bool {
+    pre_state_census::on()
+}
+
+/// Notes `pieces` (index, bytes) in `bits`, which holds `words` words of them: the pieces not
+/// noted before, and their bytes.
+fn note_pieces(bits: &mut Vec<u64>, words: usize, pieces: impl Iterator<Item = (usize, u64)>) -> (u64, u64) {
+    if bits.len() < words {
+        bits.resize(words, 0);
+    }
+    let (mut count, mut bytes) = (0u64, 0u64);
+    for (piece, n) in pieces {
+        if piece >= words * 64 {
+            continue;
+        }
+        let word = &mut bits[piece / 64];
+        let bit = 1u64 << (piece % 64);
+        if *word & bit != 0 {
+            continue;
+        }
+        *word |= bit;
+        count += 1;
+        bytes += n;
+    }
+    (count, bytes)
+}
+
+/// Notes the pieces a carded copy has just declared as shader-written for
+/// [`pre_state_census`].
+fn note_declared_pieces(shadow: &Shadow, address: usize, len: usize) {
+    let (from, to) = shadow.inside(address, len);
+    if from >= to {
+        return;
+    }
+    let first = shadow.pieces(from, to);
+    let words = shadow.pieces(0, shadow.len as usize).end.div_ceil(64);
+    let mut copies = pre_state_census::COPIES.lock().unwrap_or_else(|e| e.into_inner());
+    let copies = copies.get_or_insert_with(std::collections::HashMap::new);
+    let known = copies.contains_key(&shadow.id());
+    let bits = copies.entry(shadow.id()).or_default();
+    let (count, bytes) = note_pieces(bits, words, first.map(|piece| {
+        let (a, b) = shadow.piece(piece);
+        (piece, (b - a) as u64)
+    }));
+    if !known {
+        pre_state_census::TOTALS[0].fetch_add(1, Ordering::Relaxed);
+    }
+    pre_state_census::TOTALS[1].fetch_add(count, Ordering::Relaxed);
+    pre_state_census::TOTALS[2].fetch_add(bytes, Ordering::Relaxed);
+}
+
 pub(crate) fn live_span_bytes() -> u64 {
     CARD_BYTES[0].load(Ordering::Relaxed)
         + WINDOW_CARD_BYTES.load(Ordering::Relaxed)
@@ -5881,6 +5959,9 @@ impl Shadow {
         // the card (`Host::card_before` reads the declared ranges from the
         // lists).
         if self.card.is_some() {
+            if pre_state_census::on() {
+                note_declared_pieces(self, address, len);
+            }
             pending.push(range);
             self.has_pending.store(true, Ordering::Release);
             return;
@@ -10430,7 +10511,7 @@ mod file_backing_tests;
 
 #[cfg(test)]
 mod declared_tests {
-    use super::union_stats;
+    use super::{note_pieces, union_stats};
 
     /// Overlapping declared ranges (the world declares dozens of views of the same heap) count once
     /// in the union and once each in the sum: the two figures the pre-state budget needs.
@@ -10444,6 +10525,21 @@ mod declared_tests {
         assert_eq!(union_stats([(100, 200), (0, 10), (50, 60), (120, 130)].into_iter()), (4, 130, 120));
         // Empty ranges (a declaration was clipped to nothing) are not ranges.
         assert_eq!(union_stats([(300, 300), (400, 350), (5, 6)].into_iter()), (1, 1, 1));
+    }
+
+    /// The census counts a piece once per copy however often it is declared, grows the bitset to
+    /// the copy's pieces, and ignores indices past them.
+    #[test]
+    fn the_census_counts_a_piece_once() {
+        let mut bits = Vec::new();
+        assert_eq!(note_pieces(&mut bits, 4, [(0usize, 64u64), (1, 64), (0, 64)].into_iter()), (2, 128));
+        assert_eq!(bits, [0b11, 0, 0, 0]);
+        assert_eq!(note_pieces(&mut bits, 4, [(2, 64), (3, 64), (1, 64)].into_iter()), (2, 128));
+        assert_eq!(bits, [0b1111, 0, 0, 0]);
+        assert_eq!(note_pieces(&mut bits, 4, [(256, 64), (300, 64)].into_iter()), (0, 0));
+        // A bitset for a longer copy keeps the bits it already has.
+        assert_eq!(note_pieces(&mut bits, 2, [(64, 64)].into_iter()), (1, 64));
+        assert_eq!(bits, [0b1111, 0b1, 0, 0]);
     }
 }
 

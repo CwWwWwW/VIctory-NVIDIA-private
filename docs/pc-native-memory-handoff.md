@@ -52,8 +52,11 @@ mirror is updated today, in the file-backed arena of sections 11/18 with the sto
 the per-copy fallback. It keeps `safecopy::merge`'s three-way contract and its locks, so the
 acceptance tests stay unmodified and the change is A/B-able without risking corruption. The work:
 
-1. S0 census (next): the pieces a copy ever declares (the persistent holder's size) and the sends'
-   bytes - add a cumulative counter beside `declared_stats` and run the title once;
+1. S0 census (done, 2026-11-30): `VICTORY_PRE_STATE_CENSUS=1` (pass it as `--set
+   VICTORY_PRE_STATE_CENSUS=1`; the launcher clears VICTORY_* environment variables) gives 1,862 of
+   3,682 copies ever declaring shader writes, 4,918 pieces, 206 MB over the run (12.1 % of the copies'
+   1,621 MB) - the sparse holder's worst case, and the transient holder is 21.7 MB in flight. The
+   counters are in the tree beside `declared_stats` (shadow::pre_state_census);
 2. S1 `PreState` seam: a `piece()`/`put()`/`take()` API over the dense mirror, no behaviour change,
    the merge reaches its reference through it; suite and A/B baseline;
 3. S2 the sparse holder behind `VICTORY_PRE_STATE`, with the dense fallback per copy; unit and WARP
