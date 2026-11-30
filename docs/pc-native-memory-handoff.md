@@ -652,12 +652,26 @@ has its fallback (design section 22), and the decisions replay in unit tests wit
   switch stays off; what it buys (about 0.8 GB of copies/commit and VRAM) is recorded for a host at
   the commit wall. One OLD_MS run lost its device at the world - recorded as this machine's pressure,
   not the switch's. Suite 962/0/59.
+- Round 60 (2026-12-02): the tails re-measured (two arms) and the state of the migration written down
+  (design section 62 - defaults, opt-ins with their standing, rejected/removed mechanisms, open
+  gaps). Tails: one arm 3,882 / 1,484 MB of windows and 1,113 MB of copies against the same round's
+  defaults (3,452 / 1,403 and 2,409 / 1,104; 1,222 / 765 MB), preparing 57 ms against 39-56 - no
+  measured win for its 40-80 MB, and its second arm lost its device early; stays opt-in. The
+  consolidation lists: defaults (256 KiB grid with reuse, no-mirror class with sends from promoted
+  mirrors, direct class, card-side copies, file mirror arena, placed-copy supersede, capped section
+  window), opt-ins with standing (window size/tails/grow, sparse pre-state, OLD_MS, slot eviction,
+  section window off/cap, supersede off), rejected/removed (union merge, per-copy mirrors for lazy
+  copies, old direct admission), and what remains open: the 17.7 thousand slot-held copies (2.4 GB)
+  with no working slot-eviction design, the driver's ~12 GB set by live object count, device removals
+  under load (OOM/TDR class) with no out-of-memory robustness path designed, and the arms to repeat
+  when quieter. Suite 962/0/59.
 - Next, in order: (1) a slot-eviction design for the 17.7 thousand held copies (the object population
   the census leaves): the existing opt-in slot eviction evicted nothing on this title (its conditions
   - only slots a draw makes again, none shown by a table lately - never held), so either its
   conditions are wrong for the bindless tables this title keeps or the copies are genuinely live; the
-  census's per-class count is the figure to move, measured with two runs per arm; (2) the tails
-  (opt-in) re-reviewed the same way as the other defaults, with two runs per arm; (3) the sparse pair
-  repeated for the one device removal, and the net-memory A/B repeated if the class is ever made to
-  place more again; (4) same-stage comparisons, failure counting and small revertible commits; no
-  default is left on this laptop's numbers alone.
+  census's per-class count is the figure to move, measured with two runs per arm; (2) the
+  out-of-memory robustness path (what may not be submitted when a pipeline/descriptor/allocation could
+  not be made) with a failure-counting run under the same pressure; (3) the sparse pair repeated for
+  the one device removal, and the net-memory A/B repeated if the class is ever made to place more
+  again; (4) same-stage comparisons, failure counting and small revertible commits; no default is
+  left on this laptop's numbers alone.

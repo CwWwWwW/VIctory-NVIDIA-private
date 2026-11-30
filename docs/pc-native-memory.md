@@ -2512,3 +2512,54 @@ recorded as this machine's pressure (the same class as sections 54 and 59), not 
 **What the census leaves.** The 17.7 thousand held copies are the object population a slot-eviction
 design would have to move; the 11-13 thousand freeable ones are a policy decision for a host whose
 commit, not the driver, is the wall. Both are recorded with these figures.
+
+## 62. State of the migration at round 25: defaults, opt-ins, rejected mechanisms, and what remains
+
+Kept for continuation (the goal's durable record): what the memory architecture now is by default,
+what is opt-in with its measured standing, what was rejected and removed, and the open gaps.
+
+**By default (on, behind no switch):**
+
+| decision | why (section) |
+|---|---|
+| windows of title memory on a 256 KiB grid with reuse | 3.5-4.3 thousand windows / 1.1-1.5 GB against 4 MiB's 4.7 GB; prepares in 39-56 ms - the 64 KiB step was reverted (50, 57) |
+| no-mirror class: a copy has no CPU side until its first declared write; promoted copies keep a dense mirror and send from it | lazy copies' memory; the round-7 regression was that promoted ones still sent from title memory - fixed with batched title reads (52, 56) |
+| direct class (title memory placed in heaps where the openable check passes) | 22-47 MB placed at the world, mostly windows, no measured cost once the class sends are right (41, 58) |
+| card-side copies of title memory | keeping title page commit out of the process (+9.9 GB console private without them) (44) |
+| mirror arena file-backed | private mirrors cost about +1.2 GB of host private (44, 50) |
+| placed textures' host copies released when a new description takes their address | 6-8 thousand fewer live host textures, 0.7-1.2 GB less host private (60) |
+| page-pool section window capped at 512 MB | 3.2 GB less mapped host addresses, about a gigabyte of working set, no preparing cost (59) |
+| D3D12 object bookkeeping and the ledger lines | host private is the driver's per-object memory (~130 KB a live resource), so the counts are the figures (53, 55) |
+
+**Opt-in with its measured standing (off; kept for other hosts and for the record):**
+
+| switch | standing |
+|---|---|
+| `VICTORY_WINDOW_KB` | any power of two 64 KiB-4 MiB; the measurements of section 57 |
+| `VICTORY_WINDOW_TAILS` | composes a window with its tail: 40-80 MB, this round's pair showed no win (3,882 / 1,484 MB windows against 3,452 / 1,403 and 2,409 / 1,104) and one arm lost its device early - stays opt-in (51, 62) |
+| `VICTORY_WINDOW_GROW` | replaces a window with a larger one when an ask outgrows it (51) |
+| `VICTORY_PRE_STATE=sparse` | the sparse pre-state holder; neutral on this title (43) |
+| `VICTORY_TEXTURE_OLD_MS` | releases mapped-but-idle copies: 12 thousand copies / 0.7-0.9 GB, but host private and VRAM do not move inside a run (17, 61) |
+| `VICTORY_SLOT_EVICT=1` | the memory stack's slot eviction: evicted nothing on this title, its conditions never held (17) |
+| `VICTORY_SECTION_WINDOW=0` / `VICTORY_SECTION_WINDOW_MB` | window off (slow: 93-162 ms preparing) / another cap (59) |
+| `VICTORY_TEXTURE_SUPERSEDE=0` | the stale-placed-copy release off (60) |
+
+**Rejected and removed from the code (records kept):** the union window merge (47), the per-copy
+mirror for lazy copies (46), the direct class's old unbounded heap admission (41). The sparse
+pre-state's migration (43) is opt-in, not removed.
+
+**What remains open:**
+
+1. **The 17.7 thousand slot-held copies (2.4 GB)**: the census of section 61 says what is held and
+   what is merely unreferenced; there is no slot-eviction design that works for this title's
+   bindless tables yet. The existing opt-in machinery never had a candidate.
+2. **The driver's ~12 GB of host-address private memory**: set by the live object count, not by any
+   cache of ours; freeing objects inside a run does not hand it back (54, 61). A smaller object
+   population (shared placed heaps, shared windows, aliased host textures) is the only lever left,
+   and the census is the figure to move.
+3. **Device removals under load (0x887A0006)**: seen in a minority of runs at the end of the run,
+   with 300-1400 ms frames and hundreds of failed pipeline creations (OOM) on this machine; recorded
+   as the load's, not attributed, but a robustness path for out-of-memory (not submitting what could
+   not be made) has not been designed.
+4. **The tails' second arm** (device removed early) and the sparse pair's one device removal: the
+   same load class, to be repeated when the machine is quieter.
