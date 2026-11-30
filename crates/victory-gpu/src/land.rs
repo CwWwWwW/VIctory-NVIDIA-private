@@ -63,9 +63,12 @@ fn beside_on() -> bool {
 }
 
 /// Whether a landed piece takes the card's bytes as they are, with no reference to compare them to
-/// (`VICTORY_LAND_TAKE=1`, off until the A/B of docs/pc-native-memory.md section 21's phase 1). The
-/// reference is the CPU side of a copy in the card's memory; phase 2 removes it, and this path is
-/// what has to hold then.
+/// (`VICTORY_LAND_TAKE=1`, off until the A/B of docs/pc-native-memory.md section 21's phase 1 and the
+/// test migration are done). The A/B of 2026-11-30: the world's first frame at frames=1059 (compare)
+/// and frames=1160 (take), 13.0-13.3 fps against 11.0-17.3, the same copies (41-54 MB a frame), no
+/// device removal and the picture correct; the take path is a read of the title's bytes and a put of
+/// the dwords that differ, with no CPU side read. The land tests still expect the compare's byte
+/// bookkeeping, which phase 2 updates with the default.
 pub(crate) fn take_mode() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| std::env::var_os("VICTORY_LAND_TAKE").is_some_and(|v| v == "1"))

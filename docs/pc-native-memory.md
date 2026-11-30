@@ -768,8 +768,16 @@ Phases, each a commit of its own:
    (title memory not there: nothing stored, the card's bytes kept in the CPU side, `there` false).
    The non-relay `card_merge` keeps its compare until phase 2: the relay landings are the default
    path, and the A/B decides the rest.
-2. *Take-mode by default*: with the A/B clean the compare path is removed - a smaller diff than
-   expected, the merge's title/guard machinery stays and only its reference goes.
+2. *Take-mode by default* - the A/B of 2026-11-30 (both runs with `VICTORY_WALLS_TRACE=1`, the
+   default configuration otherwise): the world's first frame at frames=1059 with the compare and
+   frames=1160 with take-mode; 13.0-13.3 fps against 11.0-17.3 (the same scene's rate varies that
+   much between runs); the copies the same 41-54 MB a frame (13-24 ms); the lands 115-120 against
+   134-138 blocks a frame; no device removal in either and the picture correct in the take run
+   (ab-mergeB.png). Next: flipping the default fails six land tests that assert the compare's
+   bookkeeping, so the default flip comes with the test migration (the mandate's rule: tests
+   validate the new intended behaviour, and superseded expectations go). What the compare path's
+   removal then saves is a smaller diff than expected: the merge's title/guard machinery stays and
+   only its reference goes.
 3. *Sends from title memory*: refresh/`take` no longer write a mirror; what a submission sends is
    read from title memory at prepare time (the write-watch ranges), with the ordering rules; the
    mirror's byte source disappears from the send path.
