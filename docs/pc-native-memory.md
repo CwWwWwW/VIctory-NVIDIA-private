@@ -1503,3 +1503,18 @@ place and the class runs under it; what is missing is the D3D12 debug layer on t
 (Windows optional capability "Graphics Tools"). Installing it is an additive system change the
 mandate's admin allowance could cover; until then the TDR remains unattributed, and the direct class
 stays opt-in with the runtime admission of section 37.
+
+## 39. The TDR attribution's remaining step needs a system component the machine lacks
+
+Section 38 established that the diagnostics build and the direct class work, and that the D3D12 debug
+layer this host misses ("no D3D12 debug layer (0x887A002D)") is what VICTORY_D3D12_DEBUG=1 and DRED
+need to name a device-loss command. `d3d12SDKLayers.dll` is not in System32 on this machine; the
+layer is the Windows optional capability "Graphics Tools" (`Tools.Graphics.DirectX`), an additive
+component installed with DISM under an administrator.
+
+An elevation attempt was made (`dism /Online /Add-Capability /CapabilityName:Tools.Graphics.DirectX`);
+the UAC consent dialog appeared and was not approved in the time the round allowed, so the attempt
+was cancelled and the machine is untouched (no capability added, no system setting changed). The
+attribution therefore remains **blocked on user approval of that one additive system change** (or on
+another host that has the layer). Nothing in the repository depends on it: the class stays opt-in with
+the runtime admission, and the design work that does not need the layer continues.

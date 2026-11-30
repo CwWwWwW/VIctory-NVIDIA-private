@@ -288,3 +288,13 @@ has its fallback (design section 22), and the decisions replay in unit tests wit
   behind the same component: TDR attribution is blocked by the environment (needs the Windows
   "Graphics Tools" optional capability or another host), not by the code. Class remains opt-in with
   runtime admission.
+
+- Round 32: no-mirror-until-declared design record written
+  (docs/research/no-mirror-until-declared.md: the changed behaviour, the new invariant, the two
+  promotion paths with the last-send-buffer route preferred, dependents, failure modes, tests, and
+  the universal scope - it is the plan's priority-3 memory win that needs no phase-3 completion).
+- TDR attribution: the missing component is the Windows optional capability "Graphics Tools"
+  (`Tools.Graphics.DirectX`) that installs d3d12SDKLayers.dll; a DISM elevation attempt raised the
+  UAC consent dialog, which was not approved within the round, so it was cancelled and the machine is
+  untouched (section 39). Needs user approval of that additive change (or another host) before the
+  attribution run; the class remains opt-in and the rest of the work does not depend on it.
