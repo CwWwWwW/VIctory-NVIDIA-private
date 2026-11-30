@@ -1001,3 +1001,35 @@ So the next step is the follow-up the copy-bridges report names: a copy composed
 parts, one per contiguous same-section stretch of its range, so a scattered or holed window can be
 direct too. The sections and the opening cost are there (the probe: 256 MiB in 0.2 ms, nothing
 locked); the composition is what stands between the class and the 2.5-2.8 GB of system-memory copies.
+
+## 25. The first live direct placements on the title: the private route admits 216-246 MB of windows
+
+The same hardware run as section 24, with the fallback substitution on as well:
+`VICTORY_SOFT_VIEWS=0`, `VICTORY_SECTION_COMMIT=1`, `VICTORY_INPLACE_SECTION=1`,
+`VICTORY_INPLACE=3` (private memory), `VICTORY_INPLACE_VIEW=2`, `VICTORY_INPLACE_MB=1536`,
+`VICTORY_MEMORY_REPORT=1`.
+
+The ledger, a world frame: **directly backed copies: alive 33 windows 216 MB** (33 made since the
+start; later lines of the same run 35/230 and 38/246 MB), and 403 copies / 2,434 MB still with their
+GPU-visible side in system memory. The title reached the world (4,573-5,614 draws a frame), the
+frames were 1.6-6.9 fps in a heavy scene, and the log shows no device removal and no
+VirtualFree/VirtualProtect failure (only the startup warning that names the placement exception). So
+the direct class works end to end on the real title by the private-memory route, which the section
+route did not: the 419-457 asks of section 24 were all refused, and here 33-38 windows are placed.
+
+What still refuses is the shape of the rest: the sampled refusals of this run are `Holes` (5 of 10
+sampled) and `None` (3 of 10) - the 6 MiB windows cover title addresses that are unmapped (holes
+between the title's mappings) or that no view shows at all. A placed buffer is one heap over one
+contiguous committed range, so it cannot represent a window with holes in it; a copy of that window
+supplies zeros for the missing pages, and the window is where the copy machinery's zeros come from.
+Two directions follow, both a window-splitting question rather than a section question:
+
+- shrink a window to its openable runs: a placed part per run and the copy machinery for the rest,
+  which needs a copy to be composed of several parts (the composition section 24 named);
+- give the holes pages of ours (zero-filled and mapped where the title has nothing), so one placed
+  buffer can span the whole window; the mapping has to change when the title maps a page there.
+
+The measurement that decides whether either is worth it is the PCIe cost of GPU access to the placed
+windows against the copies they replaced (copy-bridges section 9's block), which needs a matched A/B
+(one control run of this configuration died before the world at the commit wall, so it is not yet
+taken).

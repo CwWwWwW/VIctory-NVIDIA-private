@@ -135,3 +135,10 @@ has its fallback (design section 22), and the decisions replay in unit tests wit
   copies**: several placed buffers per copy, one per contiguous same-section stretch of its range,
   so the 2.5-2.8 GB of system-memory copies can go direct. That is the largest remaining removal of
   mirror/copy machinery the measurements name.
+
+- Section 25 (docs/pc-native-memory.md): the first live direct placements on the title -
+  VICTORY_INPLACE=3 with the section switches admits 33-38 windows (216-246 MB) directly, run
+  reaches the world, no device removal; the sampled refusals are Holes/None (the 6 MiB windows
+  cover unmapped title addresses). Two candidate directions: split a window at its openable runs
+  (composed parts) or map zero pages for the holes. Next: a matched A/B of the PCIe cost of the
+  placed windows (a control run died before the world at the commit wall), then pick the direction.
