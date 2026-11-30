@@ -774,7 +774,21 @@ Phases, each a commit of its own:
    much between runs); the copies the same 41-54 MB a frame (13-24 ms); the lands 115-120 against
    134-138 blocks a frame; no device removal in either and the picture correct in the take run
    (ab-mergeB.png). Next: flipping the default fails six tests, and their failure messages say what
-   the migration still needs: (`land::tests`) a piece's parts expect the compare's byte bookkeeping
+The tests were read in round 20 and their failure is now understood as the skip invariant, not a
+gap in the ordering rules: (a) `a_piece_lands_what_the_card_wrote_in_its_parts` and
+`pieces_land_as_the_merge_one_by_one_lands_them` give the title random bytes that the card never
+received, then expect the old per-byte merge; under take-mode a part's bytes are the card's, so the
+expectation is simply `now` for the whole part. (b) `a_piece_waits_for_a_change_of_mapping`
+expects the copy's CPU side to stay `0` when the old parameter said not to take; take-mode always
+takes, so both cases are `9`. (c) `landings_beside_the_title_and_its_refreshes_lose_nothing` is the
+real one: its title threads write dwords that the landing then overwrites, and today's merge could
+not do that because those dwords' card bytes equal what the copy already held (nothing was written)
+- take-mode has no reference to know that, and in production it does not need one: the dword a
+title thread writes after the send is in `dirty`/`sent`, so `land_card` passes it out of `parts`
+(the `skip` ranges). The test writes those dwords and still passes whole blocks as parts; the
+migration therefore re-derives it with parts cut around the writers' dwords, which is the invariant
+the default path has. That re-derivation, the two expectations above and the default flip are the
+next commit.
    (rounds where the title's bytes and the card's differ outside `skip` - a state take-mode's
    premise, title == the sent bytes outside `skip`, does not cover); `pieces_land_as_the_merge_one_by_one`
    the same; `host::refresh_tests::landings_title_writes_and_light_refreshes_at_once` and
