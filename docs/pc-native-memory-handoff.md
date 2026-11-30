@@ -458,12 +458,27 @@ has its fallback (design section 22), and the decisions replay in unit tests wit
   only cold windows are merged now (27-38 mergers, 11-23 MB on this title), so the switch stays
   opt-in - the reuse, not the merge, is where the memory was. Suite 965/0/59 with the new tests
   (covering_near, union_extent).
-- Next, in order: (1) the reuse policy's failure modes on a quiet machine: frame figures with the
-  copies down at 1.2 GB, the idle time of big windows reused by small asks, and the window count;
-  (2) the repeated A/B of the net-memory claim (round 40's single runs) now with reuse on;
-  (3) what is left of the window copies (about 1.2 GB): the sizes against what is asked, and whether
-  composed placement has a target left - its first step is still the coverage model in Shadow; (4)
-  the 64 KiB grid and tails measured on a quiet machine (section 46's table), the sparse pair
-  repeated for the one device removal, and the union switch either finished (held windows merged
-  without the double memory) or removed; (5) same-stage comparisons, failure counting and small
+- Round 46 (2026-12-01): the finer grid re-measured with reuse, the direct class's net figure
+  re-measured, and the union switch removed (design section 48). 64 KiB with reuse (interleaved
+  256/64/256/64, 60 s of world each, same build): at world+55 s windows/windows bytes 3,633 / 1,559
+  MB and 3,373 / 1,407 MB on 256 KiB, 6,359 / 1,174 MB and 6,423 / 1,173 MB on 64 KiB; copies in the
+  PC's memory 1,172/1,126 against 1,037/1,019 MB. The finer grid buys 235-380 MB at +55 s and
+  480-610 MB at +20 s but doubles the window count (6,359-6,423 against 3,373-3,633); every arm
+  world, 0 failures, and the frame figures cannot resolve the bookkeeping cost on this machine, so
+  the default stays 256 KiB and VICTORY_WINDOW_KB=64 is the measured quiet-machine next step.
+  The direct class's net figure with reuse: it now places 38-71 MB (270 MB in round 40) and the
+  copies differ by -122 to +78 MB between on and off - the net claim can no longer be measured at
+  this scale (not refuted, shrunk with the copies it replaced); no failures, shared budget under
+  its line. The class stays on by default. VICTORY_WINDOW_UNION and its code (union_extent, UNIONS,
+  the merger counters and tests) are **removed**: the cold-only merge bought 11-23 MB for two
+  failure modes, and the project does not keep a mechanism its own numbers do not justify. Suite
+  962/0/59 (three union tests removed with it; covering_near stays).
+- Next, in order: (1) the 64 KiB grid on a quiet machine (frame figures against 6.4 thousand windows,
+  the idle time of big reused windows), then decide whether the default goes finer; (2) what is left
+  of the copies in the PC's memory (about 1.0-1.2 GB at the world): per-population breakdown at
+  world time (the memory placement line still prints once at loading), and whether composed
+  placement has a target left - its first step is the coverage model in Shadow; (3) the tails' window
+  identity rules reviewed (they are incompatible with reuse as gated: reuse off when tails on); (4)
+  the sparse pair repeated for the one device removal, and the net-memory A/B repeated if the class
+  is ever made to place more again; (5) same-stage comparisons, failure counting and small
   revertible commits; no default is left on this laptop's numbers alone.

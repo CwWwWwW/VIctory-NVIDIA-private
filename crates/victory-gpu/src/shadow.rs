@@ -9681,7 +9681,7 @@ pub(crate) static GROWN: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
 /// The windows outside any buffer alive, as (count, their bytes, the bytes between the lowest and
 /// highest address ever asked for in each): the copies are for the last figure, the first two say
 /// what the coverage costs. Read by the memory line.
-pub(crate) fn window_stats() -> [u64; 5] {
+pub(crate) fn window_stats() -> [u64; 3] {
     let map = LOOSE.read().unwrap_or_else(|e| e.into_inner());
     let mut count = 0u64;
     let mut bytes = 0u64;
@@ -9695,52 +9695,13 @@ pub(crate) fn window_stats() -> [u64; 5] {
             asked += high - low;
         }
     }
-    [count, bytes, asked, UNIONS[0].load(Ordering::Relaxed), UNIONS[1].load(Ordering::Relaxed)]
+    [count, bytes, asked]
 }
 
-/// Whether windows are connected asked regions (`VICTORY_WINDOW_UNION=1`; off until measured): an
-/// ask whose window overlaps windows alive takes them over and one window covers their union, so
-/// the same title memory is not held twice. One copy per connected asked region, where the grid
-/// alone gives one per ask (4,387 windows / 2,846 MB at world+55 s with 256 KiB for 1,011 MB ever
-/// asked: most of the bytes are the same memory in more than one window).
-pub(crate) fn union_windows() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("VICTORY_WINDOW_UNION").is_some_and(|v| v == "1"))
-}
-
-/// Whether windows change identity when they grow ([`grow`]) or merge
-/// ([`union_windows`]): the machinery of a longer window taking the place of
-/// shorter ones, and of the slots and writes that must follow it.
+/// Whether windows change identity when they grow ([`grow`]): the machinery of a longer window
+/// taking the place of a shorter one, and of the slots and writes that must follow it.
 pub(crate) fn long_windows() -> bool {
-    grow() || union_windows()
-}
-
-/// Windows taken over by a merged window, and the bytes of the windows they replaced.
-pub(crate) static UNIONS: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
-
-/// The most a merged window may span; an ask whose union with the windows alive
-/// would pass it keeps its own window (a window that big would hold more title memory than the
-/// ask and its neighbours cover anyway).
-const UNION_MOST: u64 = 16 << 20;
-
-/// The window an ask's own `named` window becomes when merged with every `window` of title memory
-/// that overlaps it: the union of their ranges, or the named window alone past `UNION_MOST`. The
-/// flag says whether any window was merged in.
-fn union_extent(named: (u64, u64), windows: impl Iterator<Item = (u64, u64)>) -> ((u64, u64), bool) {
-    let (mut from, mut to) = (named.0, named.0.saturating_add(named.1));
-    let mut merged = false;
-    for (start, len) in windows {
-        let end = start.saturating_add(len);
-        if start < to && end > from {
-            from = from.min(start);
-            to = to.max(end);
-            merged = true;
-        }
-    }
-    if to.saturating_sub(from) > UNION_MOST {
-        return (named, false);
-    }
-    ((from, to - from), merged)
+    grow()
 }
 
 /// Whether `buffer` is a window's that a longer window took the place of.
@@ -9950,7 +9911,7 @@ fn loose(address: u64, end: u64, unsized_ask: bool, any: bool) -> Option<Arc<Sha
             shadow.unsized_asks.fetch_add(1, Ordering::Relaxed);
         }
     };
-    if (reuse_windows() && !grow() && !tails()) || union_windows() {
+    if reuse_windows() && !grow() && !tails() {
         return window_for_ask(address, end, unsized_ask, &note);
     }
     if grow() {
@@ -10019,8 +9980,8 @@ fn covering_near(map: &BTreeMap<(u64, u64), Arc<Shadow>>, address: u64, end: u64
         .min_by_key(|s| s.len)
 }
 
-/// The window an ask gets with [`reuse_windows`] (and, with `VICTORY_WINDOW_UNION=1`, the merge of
-/// the windows nothing holds into one).
+/// The window an ask gets with [`reuse_windows`]: the smallest live window that holds it, else the
+/// window its grid names.
 fn window_for_ask(address: u64, end: u64, unsized_ask: bool, note: &dyn Fn(&Shadow)) -> Option<Arc<Shadow>> {
     let named = named_window(address, end, unsized_ask, window(), reach());
     {
@@ -10043,51 +10004,12 @@ fn window_for_ask(address: u64, end: u64, unsized_ask: bool, note: &dyn Fn(&Shad
         note(&shadow);
         return Some(shadow);
     }
-    // `VICTORY_WINDOW_UNION=1`: one window per connected asked region, where the windows it
-    // overlaps are cold. A window a list or a slot still shows must stay until it is let go;
-    // merging it while it is held meant the same title memory was held twice until the pass
-    // replaced the slot, and on the loading numbers here that died on the commit wall
-    // (`available commit 0 MiB`), so only cold windows are merged and they are let go now.
-    let mut merged_from: Vec<[u64; 3]> = Vec::new();
-    let area = if union_windows() {
-        let overlapping: Vec<((u64, u64), Arc<Shadow>)> = map
-            .iter()
-            .filter(|&(&(start, len), _)| start < named.0 + named.1 && start + len > named.0)
-            .map(|(&key, shadow)| (key, shadow.clone()))
-            .collect();
-        let mergable = !overlapping.is_empty() && overlapping.iter().all(|(_, old)| crate::host::references(&old.buffer) == 1);
-        let mut area = named;
-        if mergable {
-            let (union, merged) = union_extent(named, overlapping.iter().map(|&(key, _)| key));
-            if merged {
-                for (key, old) in &overlapping {
-                    map.remove(key);
-                    merged_from.push([
-                        old.asked[0].load(Ordering::Relaxed),
-                        old.asked[1].load(Ordering::Relaxed),
-                        old.unsized_asks.load(Ordering::Relaxed),
-                    ]);
-                    UNIONS[0].fetch_add(1, Ordering::Relaxed);
-                    UNIONS[1].fetch_add(old.len, Ordering::Relaxed);
-                    crate::host::retire(old.clone());
-                }
-                area = union;
-            }
-        }
-        area
-    } else {
-        named
-    };
+    let area = named;
     if let Some(shadow) = map.get(&area) {
         note(shadow);
         return Some(shadow.clone());
     }
     let shadow = made_window(area.0, area.1)?;
-    for [low, high, asked_unsized] in merged_from {
-        shadow.asked[0].fetch_min(low, Ordering::Relaxed);
-        shadow.asked[1].fetch_max(high, Ordering::Relaxed);
-        shadow.unsized_asks.fetch_add(asked_unsized, Ordering::Relaxed);
-    }
     note(&shadow);
     map.insert(area, shadow.clone());
     Some(shadow)
@@ -12002,35 +11924,6 @@ mod sparse_pre_state_tests {
         assert_eq!(unsafe { *title.0.add(20) }, title_now[20], "the title's byte stays");
         // SAFETY: the piece's mapping.
         assert_eq!(unsafe { *held.add(10) }, card[10], "the reference takes the card's byte");
-    }
-}
-
-#[cfg(test)]
-mod union_window_tests {
-    use super::{UNION_MOST, union_extent};
-
-    /// A window that overlaps none alive stays its own.
-    #[test]
-    fn a_window_that_overlaps_nothing_is_its_own() {
-        let ((from, to), merged) = union_extent((0x1000, 0x1000), [(0x5000, 0x1000)].into_iter());
-        assert_eq!((from, to), (0x1000, 0x1000));
-        assert!(!merged);
-    }
-
-    /// The overlapping windows merge into their union, gaps between included.
-    #[test]
-    fn overlapping_windows_merge_into_their_union() {
-        let ((from, to), merged) = union_extent((0x1000, 0x1000), [(0x1800, 0x1000), (0x2400, 0x200)].into_iter());
-        assert_eq!((from, to), (0x1000, 0x1800));
-        assert!(merged);
-    }
-
-    /// A union past the bound is refused: the ask keeps its own window.
-    #[test]
-    fn a_union_past_the_bound_keeps_the_asks_own_window() {
-        let ((from, to), merged) = union_extent((0, 0x1000), [(0, UNION_MOST + 0x1000)].into_iter());
-        assert_eq!((from, to), (0, 0x1000));
-        assert!(!merged);
     }
 }
 

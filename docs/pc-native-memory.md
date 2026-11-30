@@ -1963,21 +1963,65 @@ machine's own noise (1.9-2.6 fps in both): it is on by default. Together with se
 copies for the title's memory outside buffers went from 4,750 MB (4 MiB grid, round 44) to about
 1.2 GB at the same stage.
 
-**The union merge, and why it is not on.** `VICTORY_WINDOW_UNION=1` also merges the live windows
-that overlap an ask into one window per connected asked region (`union_extent`, bounded to 16 MiB;
-`UNIONS` counts the mergers and the bytes). Two things were found by running it: (1) the first
-version computed the merged window's length from a start and an end with a subtraction that
-underflowed for high addresses, feeding `shared_buffer` a size near 2^64 (429-447 thousand failed
-allocations a run; the debug build's backtrace named it, and the negative size is now impossible by
-construction); (2) merging a window that a list or a descriptor slot still shows means the same
-title memory is held twice until the pass replaces the slot - at loading that died on the commit wall
-(`available commit 0 MiB`, two arms). The merged windows are now only cold ones (nothing else holds
-the buffer), which is safe but small: 27-38 mergers, 11-23 MB, on the title. It stays a switch; the
-reuse above, not the merge, is where the memory was.
+**The union merge was removed after measuring it.** For one round there was also
+`VICTORY_WINDOW_UNION=1`, which merged the live windows overlapping an ask into one per connected
+asked region (`union_extent`, bounded to 16 MiB). Two things were found by running it: (1) the
+first version computed the merged window's length with a subtraction that underflowed for high
+addresses, feeding `shared_buffer` a size near 2^64 (429-447 thousand failed allocations a run; the
+debug build's backtrace named it, and the length is now impossible by construction); (2) merging a
+window that a list or a descriptor slot still shows held the same title memory twice until the pass
+replaced the slot - at loading that died on the commit wall (`available commit 0 MiB`, two arms).
+Only cold windows could be merged safely, which bought 27-38 mergers / 11-23 MB on this title - the
+reuse below, not the merge, is where the memory was. The switch and its code (`union_extent`,
+`UNIONS`, the union counters) are **removed**: the project does not keep a mechanism its own numbers
+do not justify, and the tests it had went with it (the reuse test stays). The history stays in this
+section because the failure modes are the ones to remember if windows are ever merged again.
 
 **Failure modes to watch.** Reuse can keep a large window alive for small asks (window idle time is
 the only limit); the covering scan is bounded to 64 starts (a covering window further below is not
-found and the ask makes its own, the old behaviour); and the union switch's merges change window
-identity, with the replaced-window hazard above if the cold check ever passes on a held window.
-`VICTORY_WINDOW_REUSE=0` restores the grid-only behaviour; the tests cover `covering_near` (the
-smallest covering window is taken, a range none holds is not served) and `union_extent`.
+found and the ask makes its own, the old behaviour). `VICTORY_WINDOW_REUSE=0` restores the grid-only
+behaviour; the test covers `covering_near` (the smallest covering window is taken, a range none holds
+is not served).
+
+## 48. The finer grid with reuse, and the direct class's net figure re-measured
+
+**Two decisions this round, both made by running the title.**
+
+**The 64 KiB grid: opt-in, not the default.** With the reuse of section 47, the finer grids were
+measured again (same build, launcher configuration, 60 s of world each, interleaved 256 KiB / 64 KiB
+/ 256 KiB / 64 KiB):
+
+| grid (reuse on) | windows / MB at world+20 s | at world+55 s | copies in the PC's memory +20 s / +55 s |
+|---|---|---|---|
+| 256 KiB (default) | 4,918 / 2,140 | 3,633 / 1,559 | 1,824 / 1,172 MB |
+| 64 KiB (VICTORY_WINDOW_KB=64) | 8,826 / 1,529 | 6,359 / 1,174 | 1,468 / 1,037 MB |
+| 256 KiB | 4,836 / 2,033 | 3,373 / 1,407 | 1,759 / 1,126 MB |
+| 64 KiB | 9,822 / 1,649 | 6,423 / 1,173 | 1,544 / 1,019 MB |
+
+The 64 KiB grid holds 235-380 MB less at world+55 s (and 480-610 MB less at +20 s) but creates
+about twice as many windows (6,359-6,423 against 3,373-3,633); every arm reached the world with 0
+failures and the frame figures (0.8-2.6 fps) cannot resolve the bookkeeping cost on this machine.
+The default stays 256 KiB; `VICTORY_WINDOW_KB=64` is the measured next step for a quiet machine,
+not a default taken on a table alone. The 64 KiB grid's +20 s column is now *better* than the
+256 KiB one (with reuse, the finer grid no longer multiplies transient copies), which is the part
+that changed since section 46.
+
+**The direct class's net memory, re-measured with reuse on.** The round-40 claim (a placement is net
+memory: off 4,137-4,145 MB of copies, on 3,602-3,608 MB with 270 MB placed) was repeated against the
+new window policy, interleaved on/off/on/off, same build and stage:
+
+| arm | copies in the PC's memory +20 s / +55 s | placed | region heaps charged |
+|---|---|---|---|
+| direct on | 1,744 / 1,200 MB | 67 / 71 MB | 828 / 861 MB |
+| direct off | 1,796 / 1,122 MB | 0 | 0 |
+| direct on | 1,680 / 950 MB | 38 / 39 MB | 341 / 361 MB |
+| direct off | 1,884 / 1,170 MB | 0 | 0 |
+
+The class now places only **38-71 MB** (against 270 MB in round 40) and the copies differ by
+-122 to +78 MB between arms - inside the run-to-run scatter, so the "net memory" claim can no
+longer be measured at this scale on this title: it is not refuted, it has shrunk with the copies it
+was replacing. No arm failed and the shared budget stayed under its line (the heap charge is in the
+ledger, section 44). The class stays on by default - it is correct, costs nothing measurable, and on
+a host with larger copies it has more to replace; but the next memory work should not count on it
+here. What is left of the copies in the PC's memory at the world (about 1.0-1.2 GB) is mostly the
+windows of section 47 at the 256 KiB grid, which is what the 64 KiB measurement above is about.
