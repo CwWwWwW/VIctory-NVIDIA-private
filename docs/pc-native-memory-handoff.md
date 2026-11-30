@@ -229,3 +229,9 @@ has its fallback (design section 22), and the decisions replay in unit tests wit
   memory wall, so the switch was NOT added to the launcher (reverted the same round). Next: launcher
   A/B for it on a fresh machine; the profile's biggest items remain 24 ms lists' steps (refreshes 14.6)
   and 11.3 ms copies in the card's memory.
+
+- Section 36 (docs/pc-native-memory.md): the send-buffer lead (`VICTORY_SEND_BAR=0`) does **not**
+  reproduce under the launcher's configuration: both arms 14.9-17.4 against 16.1-17.3 fps at the same
+  gameplay draws, send-own 1.70 against 2.54 ms, no failures either. The 7.9 ms of section 35 was
+  configuration-specific and the default is unchanged (no launcher edit, no code change). Lesson
+  recorded: reproduce in the shipping configuration before changing a default.

@@ -1388,3 +1388,31 @@ What that leaves: `VICTORY_SEND_BAR=0` is a measured lead for a machine with a s
 and an idle card - 6 ms of CPU a frame - but it spends host memory where the launcher's configuration
 has none to give, and the launcher-config A/B has to be made on a fresh machine before it could be a
 setting. The frame line and the send-own line are how it is measured.
+
+## 36. The send-buffer lead does not reproduce under the launcher's configuration
+
+Section 35's lead was measured with the layer's default switch set: sending in the card's memory
+(`VICTORY_SEND_BAR`'s default on a small shared budget) cost 7.9 ms a frame filling 20-22 MB, host
+memory 1.6-2.5 ms, and the same gameplay stage moved from 16.3-17.0 to 16.2-20.0 fps. This round ran
+the two arms under the launcher's curated configuration (the actual play path: relay=2, thin lists,
+texture pool and the rest) on a rested machine, same gameplay band:
+
+| | `VICTORY_SEND_BAR=0` (host memory) | default (card memory) |
+|---|---|---|
+| play frames, draws | 4,632-4,850 | 4,592-5,228 |
+| fps / frame | 14.9-17.4 fps, 57.6-66.9 ms | 16.1-17.3 fps, 57.8-73.9 ms |
+| send-own line | 1.70 ms | 2.54 ms |
+| copies phase | 18.1-23.1 ms for 45-53 MB | 18.5-26.7 ms for 43-64 MB |
+| copying back | 14.1-15.8 ms | 14.7-16.9 ms |
+| failures / removals | none | none |
+
+**No frame-time difference**, and the send-own line did not show the 7.9 ms in the default arm either
+(2.54 ms). The 7.9 ms figure was configuration-specific - the default-switch runs also carried the
+then-built windows-on-card default (512 MiB) and not the launcher's settings, and the send-own line
+is a per-5-second average whose sample mix changes with the scenes. The lead is therefore not acted
+on: the launcher keeps its settings, `VICTORY_SEND_BAR` keeps its default, and the only honest
+statement left is that the send buffer's location is worth a couple of ms at most in the play path
+(1.7 against 2.5 in the same frame mix), not the 6 ms of the first sample.
+
+The round's lesson is the same one section 32 learned: a first number from one configuration and one
+scene must be reproduced in the configuration that would actually ship before it changes a default.
