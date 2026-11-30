@@ -298,3 +298,19 @@ has its fallback (design section 22), and the decisions replay in unit tests wit
   UAC consent dialog, which was not approved within the round, so it was cancelled and the machine is
   untouched (section 39). Needs user approval of that additive change (or another host) before the
   attribution run; the class remains opt-in and the rest of the work does not depend on it.
+
+- Rounds 34-35: the file-backed mirror arena is now marked sparse (FSCTL_SET_SPARSE before set_len,
+  commit c2e7f9f): measured at the same launcher stage, file-backed mirrors 994 MB, arena reserve
+  6144 MB, handed out 994 MB, file allocation 294 MB - against 6144 MB allocated without the flag
+  (section 40.1). The mirror line separates alive/handed-out/reserved/allocated; the sparse flag is
+  what makes a larger reserve safe on the disk dimension. Suite: clean tree 956/0/59; on the sparse
+  tree 954/2 where both failures (host::card_steps::places_written_after_sending_are_learned and
+  pipeline::make::tests::a_pipeline_made_ready_is_the_one_the_title_gets) pass alone afterwards - the
+  repo's known load-sensitive flakes, not the change.
+- Next, in order: (1) raise the sparse mirror reserve (6144 to 8192/12288 MB) and A/B it in the same
+  stage (handed-out, allocation, frame time, failure counts; on disc it costs only what is written);
+  (2) no-mirror-until-declared class behind an opt-in switch: differential tests (two sends, then a
+  declaration, then a merge against the dense-mirror oracle), Shadow state, sends reading title
+  memory for the class, promotion from the last send's bytes (card readback fallback); (3) keep the
+  same-stage comparison, failure counting and small revertible commits; do not generalise this
+  laptop's numbers to other hosts and do not change a default on an unmeasured trade.
