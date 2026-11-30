@@ -1931,3 +1931,53 @@ of one range (the copies in the PC's memory line), the sweep's cost, and any bin
 one window holding a whole 4 MiB cell range - the 256 KiB grid can split such a range only across
 asks, which name their own windows; no failure appeared in any arm. The tails and the 64 KiB grid
 stay switches with their measured numbers recorded here.
+
+## 47. Window reuse: an ask is served by any window that holds it - measured, on by default
+
+**What was changed.** With the 256 KiB grid (section 46) an ask made the window its own grid cell and
+range named, and only the exact-name lookup was tried first: the same title memory asked from
+overlapping ranges lay in several windows. `window_for_ask` now also takes the smallest live window
+that holds the whole ask (the 64 window starts nearest the ask are looked at), and `loose` sends
+every window ask through it; `VICTORY_WINDOW_REUSE=0` opts out. Windows are caches of title memory,
+so any window that holds the range serves the ask once it is refreshed for the range - the slot and
+refresh machinery is unchanged.
+
+**Why.** At world+55 s with the 256 KiB grid the windows held 2,770-2,890 MB for 997-1,012 MB ever
+asked in them, and the copies in the PC's memory were 2,690-2,776 MB: most of it the same memory in
+more than one window (the grid alone gives one copy per ask).
+
+**The measurement** (5050 laptop, same launcher configuration, same build, 60 s of world each,
+interleaved on/off/on/off, world+20 s and +55 s):
+
+| arm | windows / MB +20 s | windows / MB +55 s | copies in the PC's memory +20 s / +55 s |
+|---|---|---|---|
+| reuse on (out of the box) | 3,821 / 1,783 | 3,379 / 1,633 | 1,269 / 1,127 MB |
+| reuse off (`VICTORY_WINDOW_REUSE=0`) | 6,272 / 4,012 | 4,273 / 2,770 | 3,912 / 2,690 MB |
+| reuse on | 4,649 / 2,013 | 3,322 / 1,439 | 1,855 / 1,246 MB |
+| reuse off | 6,098 / 3,944 | 4,377 / 2,890 | 4,146 / 2,776 MB |
+
+Every arm reached the world with 0 failures. Reuse holds about **half the window bytes** of the
+grid-only path (1,439-1,633 MB against 2,770-2,890 MB at +55 s) and about **half the copies in the
+PC's memory** (1,127-1,246 MB against 2,690-2,776 MB), with no frame figure moved beyond the
+machine's own noise (1.9-2.6 fps in both): it is on by default. Together with section 46 the layer's
+copies for the title's memory outside buffers went from 4,750 MB (4 MiB grid, round 44) to about
+1.2 GB at the same stage.
+
+**The union merge, and why it is not on.** `VICTORY_WINDOW_UNION=1` also merges the live windows
+that overlap an ask into one window per connected asked region (`union_extent`, bounded to 16 MiB;
+`UNIONS` counts the mergers and the bytes). Two things were found by running it: (1) the first
+version computed the merged window's length from a start and an end with a subtraction that
+underflowed for high addresses, feeding `shared_buffer` a size near 2^64 (429-447 thousand failed
+allocations a run; the debug build's backtrace named it, and the negative size is now impossible by
+construction); (2) merging a window that a list or a descriptor slot still shows means the same
+title memory is held twice until the pass replaces the slot - at loading that died on the commit wall
+(`available commit 0 MiB`, two arms). The merged windows are now only cold ones (nothing else holds
+the buffer), which is safe but small: 27-38 mergers, 11-23 MB, on the title. It stays a switch; the
+reuse above, not the merge, is where the memory was.
+
+**Failure modes to watch.** Reuse can keep a large window alive for small asks (window idle time is
+the only limit); the covering scan is bounded to 64 starts (a covering window further below is not
+found and the ask makes its own, the old behaviour); and the union switch's merges change window
+identity, with the replaced-window hazard above if the cold check ever passes on a held window.
+`VICTORY_WINDOW_REUSE=0` restores the grid-only behaviour; the tests cover `covering_near` (the
+smallest covering window is taken, a range none holds is not served) and `union_extent`.

@@ -6361,7 +6361,7 @@ impl Shadow {
     /// go, and forwarding to one no slot shows would put it in this list
     /// too, so that one in use every frame would keep it for good.
     fn forward(&self, address: u64, len: u64, f: impl Fn(&Arc<Shadow>, u64, u64)) {
-        if !grow() {
+        if !long_windows() {
             return;
         }
         let before: Vec<Arc<Shadow>> = {
@@ -9626,11 +9626,13 @@ fn holder(windows: impl Iterator<Item = (u64, u64)>, address: u64, end: u64) -> 
 /// Whether windows may be smaller than their 4 MiB cell (a finer grid, or
 /// tails): only then is there more than one window to choose from.
 fn fine() -> bool {
-    !grow() && (tails() || window() < WINDOW)
+    !long_windows() && (tails() || window() < WINDOW)
 }
 
 /// Whether a window covers only what was asked for in its 4 MiB cell, and
-/// grows when more is (`VICTORY_WINDOW_GROW=1`; off by default).
+/// grows when more is (`VICTORY_WINDOW_GROW=1`; off by default; with
+/// `VICTORY_WINDOW_UNION=1` windows merge into connected asked regions
+/// instead, on any grid).
 ///
 /// A window is the PC's memory, all of it, whatever is read (run
 /// nv-1127-k, RTX 5080: 727 windows, 3,100 MB, all resident; between the
@@ -9679,7 +9681,7 @@ pub(crate) static GROWN: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
 /// The windows outside any buffer alive, as (count, their bytes, the bytes between the lowest and
 /// highest address ever asked for in each): the copies are for the last figure, the first two say
 /// what the coverage costs. Read by the memory line.
-pub(crate) fn window_stats() -> [u64; 3] {
+pub(crate) fn window_stats() -> [u64; 5] {
     let map = LOOSE.read().unwrap_or_else(|e| e.into_inner());
     let mut count = 0u64;
     let mut bytes = 0u64;
@@ -9693,13 +9695,58 @@ pub(crate) fn window_stats() -> [u64; 3] {
             asked += high - low;
         }
     }
-    [count, bytes, asked]
+    [count, bytes, asked, UNIONS[0].load(Ordering::Relaxed), UNIONS[1].load(Ordering::Relaxed)]
+}
+
+/// Whether windows are connected asked regions (`VICTORY_WINDOW_UNION=1`; off until measured): an
+/// ask whose window overlaps windows alive takes them over and one window covers their union, so
+/// the same title memory is not held twice. One copy per connected asked region, where the grid
+/// alone gives one per ask (4,387 windows / 2,846 MB at world+55 s with 256 KiB for 1,011 MB ever
+/// asked: most of the bytes are the same memory in more than one window).
+pub(crate) fn union_windows() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_WINDOW_UNION").is_some_and(|v| v == "1"))
+}
+
+/// Whether windows change identity when they grow ([`grow`]) or merge
+/// ([`union_windows`]): the machinery of a longer window taking the place of
+/// shorter ones, and of the slots and writes that must follow it.
+pub(crate) fn long_windows() -> bool {
+    grow() || union_windows()
+}
+
+/// Windows taken over by a merged window, and the bytes of the windows they replaced.
+pub(crate) static UNIONS: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+
+/// The most a merged window may span; an ask whose union with the windows alive
+/// would pass it keeps its own window (a window that big would hold more title memory than the
+/// ask and its neighbours cover anyway).
+const UNION_MOST: u64 = 16 << 20;
+
+/// The window an ask's own `named` window becomes when merged with every `window` of title memory
+/// that overlaps it: the union of their ranges, or the named window alone past `UNION_MOST`. The
+/// flag says whether any window was merged in.
+fn union_extent(named: (u64, u64), windows: impl Iterator<Item = (u64, u64)>) -> ((u64, u64), bool) {
+    let (mut from, mut to) = (named.0, named.0.saturating_add(named.1));
+    let mut merged = false;
+    for (start, len) in windows {
+        let end = start.saturating_add(len);
+        if start < to && end > from {
+            from = from.min(start);
+            to = to.max(end);
+            merged = true;
+        }
+    }
+    if to.saturating_sub(from) > UNION_MOST {
+        return (named, false);
+    }
+    ((from, to - from), merged)
 }
 
 /// Whether `buffer` is a window's that a longer window took the place of.
 pub(crate) fn taken_over(buffer: &ID3D12Resource) -> bool {
     use windows::core::Interface;
-    grow()
+    long_windows()
         && TAKEN_OVER_N.load(Ordering::Relaxed) > 0
         && TAKEN_OVER.read().unwrap_or_else(|e| e.into_inner()).contains_key(&(buffer.as_raw() as usize))
 }
@@ -9903,6 +9950,9 @@ fn loose(address: u64, end: u64, unsized_ask: bool, any: bool) -> Option<Arc<Sha
             shadow.unsized_asks.fetch_add(1, Ordering::Relaxed);
         }
     };
+    if (reuse_windows() && !grow() && !tails()) || union_windows() {
+        return window_for_ask(address, end, unsized_ask, &note);
+    }
     if grow() {
         return grown(address, end, unsized_ask, &note);
     }
@@ -9943,6 +9993,103 @@ fn loose(address: u64, end: u64, unsized_ask: bool, any: bool) -> Option<Arc<Sha
     let shadow = made_window(start, len)?;
     note(&shadow);
     map.insert((start, len), shadow.clone());
+    Some(shadow)
+}
+
+/// Whether an ask is served by any window alive that holds its range (`VICTORY_WINDOW_REUSE=0`
+/// turns it off; on by default since the 256 KiB grid measurement, design section 47): the
+/// exact-name lookup only finds the window the ask's own grid cell makes, so the same title memory
+/// asked from overlapping ranges lay in several copies (4,387 windows / 2,846 MB at world+55 s for
+/// 1,011 MB ever asked). A window holds title memory; any window that holds the whole ask serves
+/// it, once refreshed for the range.
+pub(crate) fn reuse_windows() -> bool {
+    static OFF: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    !*OFF.get_or_init(|| std::env::var_os("VICTORY_WINDOW_REUSE").is_some_and(|v| v == "0"))
+}
+
+/// Of `map`, the smallest window that starts at or below `address` and holds `[address, end)`; only
+/// the 64 starts nearest the ask are looked at (a covering window further below is not searched for:
+/// the ask makes its own).
+fn covering_near(map: &BTreeMap<(u64, u64), Arc<Shadow>>, address: u64, end: u64) -> Option<Arc<Shadow>> {
+    map.range(..=(address, u64::MAX))
+        .rev()
+        .take(64)
+        .filter(|&(&(start, len), _)| start + len >= end)
+        .map(|(_, shadow)| shadow.clone())
+        .min_by_key(|s| s.len)
+}
+
+/// The window an ask gets with [`reuse_windows`] (and, with `VICTORY_WINDOW_UNION=1`, the merge of
+/// the windows nothing holds into one).
+fn window_for_ask(address: u64, end: u64, unsized_ask: bool, note: &dyn Fn(&Shadow)) -> Option<Arc<Shadow>> {
+    let named = named_window(address, end, unsized_ask, window(), reach());
+    {
+        let map = LOOSE.read().unwrap_or_else(|e| e.into_inner());
+        if let Some(shadow) = map.get(&named) {
+            note(shadow);
+            return Some(shadow.clone());
+        }
+        if let Some(shadow) = covering_near(&map, address, end) {
+            note(&shadow);
+            return Some(shadow);
+        }
+    }
+    let mut map = LOOSE.write().unwrap_or_else(|e| e.into_inner());
+    if let Some(shadow) = map.get(&named) {
+        note(shadow);
+        return Some(shadow.clone());
+    }
+    if let Some(shadow) = covering_near(&map, address, end) {
+        note(&shadow);
+        return Some(shadow);
+    }
+    // `VICTORY_WINDOW_UNION=1`: one window per connected asked region, where the windows it
+    // overlaps are cold. A window a list or a slot still shows must stay until it is let go;
+    // merging it while it is held meant the same title memory was held twice until the pass
+    // replaced the slot, and on the loading numbers here that died on the commit wall
+    // (`available commit 0 MiB`), so only cold windows are merged and they are let go now.
+    let mut merged_from: Vec<[u64; 3]> = Vec::new();
+    let area = if union_windows() {
+        let overlapping: Vec<((u64, u64), Arc<Shadow>)> = map
+            .iter()
+            .filter(|&(&(start, len), _)| start < named.0 + named.1 && start + len > named.0)
+            .map(|(&key, shadow)| (key, shadow.clone()))
+            .collect();
+        let mergable = !overlapping.is_empty() && overlapping.iter().all(|(_, old)| crate::host::references(&old.buffer) == 1);
+        let mut area = named;
+        if mergable {
+            let (union, merged) = union_extent(named, overlapping.iter().map(|&(key, _)| key));
+            if merged {
+                for (key, old) in &overlapping {
+                    map.remove(key);
+                    merged_from.push([
+                        old.asked[0].load(Ordering::Relaxed),
+                        old.asked[1].load(Ordering::Relaxed),
+                        old.unsized_asks.load(Ordering::Relaxed),
+                    ]);
+                    UNIONS[0].fetch_add(1, Ordering::Relaxed);
+                    UNIONS[1].fetch_add(old.len, Ordering::Relaxed);
+                    crate::host::retire(old.clone());
+                }
+                area = union;
+            }
+        }
+        area
+    } else {
+        named
+    };
+    if let Some(shadow) = map.get(&area) {
+        note(shadow);
+        return Some(shadow.clone());
+    }
+    let shadow = made_window(area.0, area.1)?;
+    for [low, high, asked_unsized] in merged_from {
+        shadow.asked[0].fetch_min(low, Ordering::Relaxed);
+        shadow.asked[1].fetch_max(high, Ordering::Relaxed);
+        shadow.unsized_asks.fetch_add(asked_unsized, Ordering::Relaxed);
+    }
+    note(&shadow);
+    map.insert(area, shadow.clone());
     Some(shadow)
 }
 
@@ -11207,13 +11354,14 @@ mod window_tests {
     /// leaves the grid as it was.
     #[test]
     fn the_grid_is_a_power_of_two_or_the_default() {
-        assert_eq!(grid(None), WINDOW);
+        // The default is the measured 256 KiB grid (design section 46); a setting is taken as itself.
+        assert_eq!(grid(None), 256 << 10);
         assert_eq!(grid(Some(4096)), WINDOW);
         assert_eq!(grid(Some(1024)), 1 << 20);
         assert_eq!(grid(Some(256)), 256 << 10);
         assert_eq!(grid(Some(64)), 64 << 10);
         for bad in [0, 32, 100, 1000, 8192] {
-            assert_eq!(grid(Some(bad)), WINDOW, "{bad}");
+            assert_eq!(grid(Some(bad)), 256 << 10, "{bad}");
         }
     }
 
@@ -11854,5 +12002,55 @@ mod sparse_pre_state_tests {
         assert_eq!(unsafe { *title.0.add(20) }, title_now[20], "the title's byte stays");
         // SAFETY: the piece's mapping.
         assert_eq!(unsafe { *held.add(10) }, card[10], "the reference takes the card's byte");
+    }
+}
+
+#[cfg(test)]
+mod union_window_tests {
+    use super::{UNION_MOST, union_extent};
+
+    /// A window that overlaps none alive stays its own.
+    #[test]
+    fn a_window_that_overlaps_nothing_is_its_own() {
+        let ((from, to), merged) = union_extent((0x1000, 0x1000), [(0x5000, 0x1000)].into_iter());
+        assert_eq!((from, to), (0x1000, 0x1000));
+        assert!(!merged);
+    }
+
+    /// The overlapping windows merge into their union, gaps between included.
+    #[test]
+    fn overlapping_windows_merge_into_their_union() {
+        let ((from, to), merged) = union_extent((0x1000, 0x1000), [(0x1800, 0x1000), (0x2400, 0x200)].into_iter());
+        assert_eq!((from, to), (0x1000, 0x1800));
+        assert!(merged);
+    }
+
+    /// A union past the bound is refused: the ask keeps its own window.
+    #[test]
+    fn a_union_past_the_bound_keeps_the_asks_own_window() {
+        let ((from, to), merged) = union_extent((0, 0x1000), [(0, UNION_MOST + 0x1000)].into_iter());
+        assert_eq!((from, to), (0, 0x1000));
+        assert!(!merged);
+    }
+}
+
+#[cfg(test)]
+mod window_reuse_tests {
+    use super::{Shadow, covering_near};
+    use std::sync::Arc;
+
+    /// The smallest window that holds the ask serves it: the covering scan picks it, not a larger
+    /// window that also covers, and a range no window holds is not served.
+    #[test]
+    fn reuse_finds_the_smallest_covering_window() {
+        let big = Shadow::unbacked_lazy(0, 1 << 20);
+        let small = Shadow::unbacked_lazy(0x1000, 0x1000);
+        let mut map = std::collections::BTreeMap::new();
+        map.insert((0u64, 1u64 << 20), big.clone());
+        map.insert((0x1000u64, 0x1000u64), small.clone());
+        let found = covering_near(&map, 0x1800, 0x2000).expect("the small window covers it");
+        assert!(Arc::ptr_eq(&found, &small), "the smallest covering window, not the big one");
+        assert!(covering_near(&map, 0x1800, 0x2_0000).is_some(), "the big window covers the wider ask");
+        assert!(covering_near(&map, 0x30_0000, 0x30_1000).is_none(), "no window holds it");
     }
 }

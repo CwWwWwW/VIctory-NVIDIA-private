@@ -443,13 +443,27 @@ has its fallback (design section 22), and the decisions replay in unit tests wit
   tails (2,031 MB) were measured too; 64 KiB quadruples the window count again and the tails change
   window identity, so both stay opt-in pending a quiet machine. Suite 961/0/59; the default run with
   no switch verified. The old note that asked for this measurement is answered in section 46.
-- Next, in order: (1) the quiet-machine measurement of the 64 KiB grid and the tails (window count
-  against frame figures; the tails' identity rules need their own review), then decide whether the
-  default goes finer; (2) the repeated A/B of the net-memory claim (round 40's single runs) now with
-  the 256 KiB default; (3) composed placement for the copies that remain (2.3-2.6 GB in the PC's
-  memory at the world with the new grid): a shadow's coverage becomes parts, one buffer per
-  openable stretch, the draw and binding sites using the part that holds the address, remaining
-  ranges kept as copies - its first step is the coverage model in Shadow and its unit tests;
-  (4) the sparse pair repeated on a quiet machine for the one device removal; (5) same-stage
-  comparisons, failure counting and small revertible commits; no default is left on this laptop's
-  numbers alone.
+- Round 45 (2026-12-01): window reuse, measured and on by default (design section 47). With the
+  256 KiB grid an ask still made the window its own grid cell named; `window_for_ask` now also takes
+  the smallest live window that holds the whole ask (the 64 starts nearest it), so the same title
+  memory is not copied once per ask. Interleaved A/B (on/off/on/off, 60 s of world each, same
+  build): at world+55 s reuse 3,322-3,379 windows / 1,439-1,633 MB and 1,127-1,246 MB of copies in
+  the PC's memory, against 4,273-4,377 windows / 2,770-2,890 MB and 2,690-2,776 MB with
+  VICTORY_WINDOW_REUSE=0; every arm world, 0 failures; frame figures within the machine's noise. The
+  copies for the title's memory outside buffers are now about 1.2 GB at the world (4,750 MB on the
+  4 MiB grid in round 44). VICTORY_WINDOW_UNION=1 also merges overlapping windows into connected
+  asked regions: its first version underflowed a length into shared_buffer (2^64 sizes, hundreds of
+  thousands of failed allocations - found from the debug backtrace, fixed by construction) and
+  merging windows still held by a list or slot died on the commit wall (`available commit 0 MiB`);
+  only cold windows are merged now (27-38 mergers, 11-23 MB on this title), so the switch stays
+  opt-in - the reuse, not the merge, is where the memory was. Suite 965/0/59 with the new tests
+  (covering_near, union_extent).
+- Next, in order: (1) the reuse policy's failure modes on a quiet machine: frame figures with the
+  copies down at 1.2 GB, the idle time of big windows reused by small asks, and the window count;
+  (2) the repeated A/B of the net-memory claim (round 40's single runs) now with reuse on;
+  (3) what is left of the window copies (about 1.2 GB): the sizes against what is asked, and whether
+  composed placement has a target left - its first step is still the coverage model in Shadow; (4)
+  the 64 KiB grid and tails measured on a quiet machine (section 46's table), the sparse pair
+  repeated for the one device removal, and the union switch either finished (held windows merged
+  without the double memory) or removed; (5) same-stage comparisons, failure counting and small
+  revertible commits; no default is left on this laptop's numbers alone.

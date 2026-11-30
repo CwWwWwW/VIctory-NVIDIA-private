@@ -1705,7 +1705,7 @@ fn heap_buffer_pass(heap: &crate::descriptor::Heap, host: &crate::descriptor::ho
     // `look` makes them again on the longer one (`crate::shadow::grow`).
     // Meanwhile what shaders write through the one is not in the other
     // before the copy back and a refresh, a frame late.
-    if !all && crate::shadow::grow() && crate::shadow::any_taken_over() {
+    if !all && crate::shadow::long_windows() && crate::shadow::any_taken_over() {
         slots.extend(ranges.slots_where(|copy| copy.is_taken_over()));
         slots.sort_unstable();
         slots.dedup();
@@ -1772,7 +1772,7 @@ fn heap_buffer_pass(heap: &crate::descriptor::Heap, host: &crate::descriptor::ho
         // from the window's start), a title buffer made or let go since the
         // slot was. Made again once, on what is found now; what it showed is
         // retired by `keep`.
-        if crate::shadow::grow() && host.shows(index, &shadow.buffer) == Some(false) {
+        if crate::shadow::long_windows() && host.shows(index, &shadow.buffer) == Some(false) {
             host.make_again(index);
             view = host.mirror(index, heap.handle(index)?, true)?;
             (shadow, address, len) = crate::descriptor::host::buffer_copy(&view)?;
