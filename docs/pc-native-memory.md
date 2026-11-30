@@ -743,19 +743,34 @@ not the implementation; the phases below are the implementation, and each one la
    with the auto-start harness and compares frames, the ledger and the screenshot against the
    commit before it, as sections 9-20 did.
 
+**Refinement found while reading the merge paths (2026-11-30).** The transient pre-state is not
+needed. The bytes the title's CPU wrote before a submission were sent to the card before its lists
+ran, and the layer already records which bytes the CPU wrote *after* that send (`Card::dirty` and
+`Card::sent`: the `skip` ranges `land_card` and `card_merge_relay` pass over). So for a piece the
+card's compare flagged, every fetched byte outside `skip` is what the card must show after the
+submission - a shader's write, or a byte the card already had, which equals the title's - and taking
+them is what today's byte-by-byte compare against the mirror produces. A *take-mode* merge (write
+the fetched bytes over the title's part, and into the CPU side, without comparing) is therefore
+equivalent: no buffer, no second fetch, and one compare-free copy where today the merge reads the
+mirror again. It is also the design that ports: the pre-state buffer would have needed several
+hundred MB of VRAM per submission on a small card, with a fallback for cards that lack it; take-mode
+needs nothing the card does not already have.
+
 Phases, each a commit of its own:
 
-1. *Pre-state on the card*: the declared ranges' bytes are copied into a transient per-submission
-   buffer before the lists run; the merge paths take their reference from it. The mirror stays for
-   sends (so nothing user-visible changes), which makes this phase's failure modes local and
-   testable.
-2. *Sends from title memory*: refresh/`take` no longer write a mirror; what a submission sends is
-   read from title memory at prepare time (the page ranges the write watch keeps), with the
-   ordering rules above; the mirror's byte source disappears from the send path.
-3. *One host buffer*: with sends and the merge reference off the mirror, `Card::staging` and the
-   file arena of sections 11/18 are removed, `Shadow::data` for a carded copy is null (the audit's
-   list of places that must handle it, above), the upcheck skips carded copies or reads them from
-   the card, and the ledger reports the class without the mirror line.
+1. *Take-mode merge*: `safecopy`/`land::piece` (and the non-relay `card_merge`) gain the take path,
+   behind `VICTORY_LAND_TAKE` for the A/B; the mirror stays for sends and for the old path, so
+   nothing user-visible changes and the ordering rules the audit lists are kept by `skip`. Verified
+   by unit tests on the merge primitive and by a title run with the switch on.
+2. *Take-mode by default*: with the A/B clean the compare path is removed - a smaller diff than
+   expected, the merge's title/guard machinery stays and only its reference goes.
+3. *Sends from title memory*: refresh/`take` no longer write a mirror; what a submission sends is
+   read from title memory at prepare time (the write-watch ranges), with the ordering rules; the
+   mirror's byte source disappears from the send path.
+4. *One host buffer*: with sends and the merge off the mirror, `Card::staging` and the file arena of
+   sections 11/18 are removed, `Shadow::data` for a carded copy is null (the audit's list of places
+   that must handle it, above), the upcheck skips carded copies or reads them from the card, and the
+   ledger reports the class without the mirror line.
 
 ## 22. Universality: one host classification, adaptive defaults, and a fallback for every mechanism
 
