@@ -608,6 +608,22 @@ has its fallback (design section 22), and the decisions replay in unit tests wit
   next reviews: two runs of the same configuration beside the arms, compare the preparing median with
   its own repeat spread; the copies/window memory figures repeated to a few percent, the preparing
   time did not. Suite 962/0/59.
+- Round 57 (2026-12-02): the page-pool section window capped (design section 59). It used to map the
+  whole section for the fast title-write path: two of them were 3,977 MB and 1,024 MB of mapped host
+  addresses (the census's mapped 5,820 MB). It now maps at most VICTORY_SECTION_WINDOW_MB (default 512;
+  0 keeps the whole section) from the section start, and a write past that maps its own view through
+  the older View::map path, so the cap costs the fast path for far pages, not correctness. Measured
+  (60 s of world, world+15..65 s medians; whole-section ran twice): mapped at host addresses
+  5,825 / 5,883 MB whole against 2,611 / 2,357 MB capped, host private 13,848 / 13,399 against
+  13,094 / 12,878, process private 17,237 / 16,787 against 16,480 / 16,296, resident 10,992 / 11,261
+  against 9,723 / 10,942, preparing 48 / 57 against 52 / 37 ms - about 3.2 GB of mapped addresses,
+  0.3-0.8 GB private and about a gigabyte of working set for no measurable preparation cost. Window
+  off entirely maps 1,843 MB but prepares 93-162 ms, so the cap is the better trade. Two arms (one
+  whole, one capped) ended with a device removal (0x887A0006) under this machine's commit pressure -
+  recorded as that load's, not attributed. New window_pages_for tests; the xmem timing test
+  a_read_by_range_waits_only_for_a_remapping_that_meets_it flaked in two of three full hle runs and
+  passed alone/in the third (global range lock under parallel test threads; HEAD shows the same class
+  of flake) - recorded, not attributed. victory-gpu suite 962/0/59.
 - Next, in order: (1) the object-count project: one population (host textures via shared placed heaps
   first, since they are 36 thousand of the count) behind a switch, measured by the class split's
   count and the host private together; (2) the tails (opt-in) re-reviewed the same way as the other

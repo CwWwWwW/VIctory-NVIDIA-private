@@ -717,11 +717,33 @@ struct Section {
     /// Pagefile sections made with `SEC_RESERVE` need each mapped view
     /// committed. File sections and Wine's `SEC_COMMIT` sections do not.
     reserved: bool,
-    /// A view of the whole section, kept ([`Section::window`]); 0 if the
-    /// host gave none.
-    window: OnceLock<usize>,
+    /// A kept view of the section ([`Section::window`]), and the pages it maps from the start; 0
+    /// if the host gave none.
+    window: OnceLock<(usize, usize)>,
     /// A bit per page: committed, as far as [`Section::window`] asked.
     committed: Box<[std::sync::atomic::AtomicU64]>,
+}
+
+/// The pages a kept section window maps from the section's start: `VICTORY_SECTION_WINDOW_MB`
+/// (default 512; 0 keeps the whole section, as before). One whole-section view of a page-pool
+/// section was measured at 3,977 MB and 1,024 MB of mapped host addresses; a write past the kept
+/// window maps its own view, so the cap costs the fast path for far pages, not correctness
+/// (design section 59).
+fn window_pages(pages: usize) -> usize {
+    static CAP_MB: LazyLock<Option<u64>> = LazyLock::new(|| match std::env::var("VICTORY_SECTION_WINDOW_MB") {
+        // 0 keeps the whole section, as before the cap.
+        Ok(text) => text.trim().parse::<u64>().ok(),
+        Err(_) => Some(512),
+    });
+    window_pages_for(pages, *CAP_MB)
+}
+
+/// `window_pages` without the environment, for tests: `cap_mb` None or 0 maps the whole section.
+fn window_pages_for(pages: usize, cap_mb: Option<u64>) -> usize {
+    match cap_mb {
+        Some(mb) if mb > 0 => (((mb as usize) << 20) / PAGE).min(pages).max(1),
+        _ => pages,
+    }
 }
 
 impl Section {
@@ -818,11 +840,15 @@ impl Section {
         if !*ON || index + n > self.pages {
             return None;
         }
-        let base = *self.window.get_or_init(|| {
-            // SAFETY: the whole of a section we own.
-            unsafe { MapViewOfFile(self.handle, FILE_MAP_WRITE, 0, 0, self.pages * PAGE) }.Value as usize
+        let (base, mapped) = *self.window.get_or_init(|| {
+            let pages = window_pages(self.pages);
+            // SAFETY: a view of the section we own, from its start.
+            let base = unsafe { MapViewOfFile(self.handle, FILE_MAP_WRITE, 0, 0, pages * PAGE) }.Value as usize;
+            (base, if base == 0 { 0 } else { pages })
         });
-        if base == 0 {
+        // Past the kept window a write maps its own view (`View::map`), the older path: the cap costs
+        // the fast path for far pages, not correctness.
+        if base == 0 || index + n > mapped {
             return None;
         }
         let missing = |page: usize| self.committed[page / 64].load(Ordering::Acquire) >> (page % 64) & 1 == 0;
@@ -881,7 +907,7 @@ unsafe impl Sync for Section {}
 impl Drop for Section {
     fn drop(&mut self) {
         use windows_sys::Win32::System::Memory::UnmapViewOfFile;
-        if let Some(&base) = self.window.get()
+        if let Some(&(base, _)) = self.window.get()
             && base != 0
         {
             // SAFETY: our view; whoever writes through it holds the section.
@@ -3795,6 +3821,18 @@ pub(crate) fn module() -> HleModule {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_section_window_maps_at_most_the_cap() {
+        // No cap (None or 0): the whole section, as before the cap.
+        assert_eq!(window_pages_for(16, None), 16);
+        assert_eq!(window_pages_for(16, Some(0)), 16);
+        // A cap smaller than the section: its pages, at least one.
+        assert_eq!(window_pages_for(16 * 1024, Some(2)), (2 << 20) / PAGE);
+        assert_eq!(window_pages_for(64, Some(1)), (1 << 20) / PAGE);
+        // A cap larger than the section: the section.
+        assert_eq!(window_pages_for(4, Some(512)), 4);
+    }
 
     fn query(address: *const c_void) -> BasicInformation {
         // SAFETY: plain data; zero is a valid value.

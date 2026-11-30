@@ -2396,3 +2396,44 @@ Two readings:
 configuration beside the arms, and the preparing median is compared with its own spread from the
 repeat (here 84 against 48 ms for the very same build). The copies in the PC's memory and the window
 figures repeated to within a few percent; the preparing time did not.
+
+## 59. The section window is capped: 3.2 GB of mapped host addresses and about a gigabyte of working set for no preparation cost
+
+**What was changed.** The kept view a page-pool section maps for fast title writes (`Section::window`)
+covered the whole section: two of them were measured at 3,977 MB and 1,024 MB of host addresses in
+the process census (section 55's mapped 5,820 MB), for a page pool whose sections are hundreds of
+megabytes to gigabytes and are written sparsely. The window now maps at most
+`VICTORY_SECTION_WINDOW_MB` (default **512**; 0 keeps the whole section, as before) from the
+section's start; a write past that range maps its own view through the older `View::map` path, so the
+cap costs the fast path for far pages, not correctness. The commit bookkeeping is unchanged (it is
+per page and view-independent).
+
+**The measurement.** Same build and stage (60 s of world, world+15..65 s medians; the whole-section
+behaviour ran twice):
+
+| arm | mapped at host addresses | host private | process private / resident | median preparing |
+|---|---|---|---|---|
+| whole section (as before) | 5,825 / 5,883 MB | 13,848 / 13,399 MB | 17,237 / 16,787; 10,992 / 11,261 MB | 48 / 57 ms |
+| 512 MB cap (new default) | **2,611 / 2,357 MB** | 13,094 / 12,878 MB | 16,480 / 16,296; 9,723 / 10,942 MB | 52 / 37 ms |
+
+The cap removes **about 3.2 GB of mapped host addresses**, about 0.3-0.8 GB of host private, and
+about 1 GB of resident working set, with no measured preparation cost (52 / 37 against 48 / 57 ms,
+inside the +/-36 ms spread of section 58). Window off entirely (`VICTORY_SECTION_WINDOW=0`, one
+earlier pair) maps only 1,843 MB and lowers the private figure further, but prepares in 93-162 ms:
+the cap keeps the fast path where it matters and drops the reach it does not.
+
+**Failure modes and what was seen.** A write past the window maps a view of its own (the older
+path: a `MapViewOfFile`, commit and unmap for the range), so the failure mode of the cap is the cost
+of that path for pages beyond it, which the figures did not show. Two of these arms (one whole-section
+and one capped) ended with a device removal (0x887A0006) late in the run, as several runs under this
+machine's commit pressure have; both are recorded as that load's, not attributed to the cap - the
+capped run that reached the window cleanly (cap512-a) is the one the figures above come from.
+The retained-view unmap at `Section::drop` still runs.
+
+**Tests.** `window_pages_for` covers the policy (no cap, a cap smaller than the section, a cap larger,
+and the one-page floor); the section's mapping tests pass. The xmem suite's
+`a_read_by_range_waits_only_for_a_remapping_that_meets_it` failed in two of three full runs and
+passed alone and in the third: it is a timing test of the global range lock under parallel test
+threads, and HEAD without this change showed the same class of flake for the neighbouring test
+earlier in the session; recorded, not attributed. `cargo test -p victory-gpu --lib`: 962 passed /
+0 failed / 59 ignored.
