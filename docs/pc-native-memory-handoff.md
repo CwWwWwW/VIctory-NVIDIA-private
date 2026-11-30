@@ -220,3 +220,12 @@ has its fallback (design section 22), and the decisions replay in unit tests wit
   source, so sparse pre-state alone is work without a memory win. Revival path: a send that reads title
   memory without the diff range explosion (by-address one-buffer). Next work: the copies/landings that
   dominate the preparing frame.
+
+- Section 35 (docs/pc-native-memory.md): a gameplay profile of the preparing split (default switches)
+  and the send-buffer lead: VICTORY_SEND_BAR's default (card memory, small shared budget) costs 7.9 ms
+  a frame filling 20 MB of sends; host memory (SEND_BAR=0) took 1.6-2.5 ms and the same gameplay stage
+  went 16.3-17.0 to 16.2-20.0 fps in the default-switch A/B. But the launcher-config verification run
+  ended in upload-buffer E_OUTOFMEMORY (4 MiB/256 KiB) and a private-mirror snapshot failure at the
+  memory wall, so the switch was NOT added to the launcher (reverted the same round). Next: launcher
+  A/B for it on a fresh machine; the profile's biggest items remain 24 ms lists' steps (refreshes 14.6)
+  and 11.3 ms copies in the card's memory.

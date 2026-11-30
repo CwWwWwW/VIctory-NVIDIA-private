@@ -1358,3 +1358,33 @@ Until then phase 4 is deferred, the S0/S1 seam and the audit stay as the record,
 next work is on the paths that are measured to matter: the copies and landings that dominate the
 preparing frame (section 29/32's numbers), not the storage of a mirror that is file-backed already
 on a small host.
+
+## 35. The send buffers' memory: a real CPU lead, a failed launcher A/B
+
+The preparing frame's split (this round's profile of a gameplay frame, default switches,
+4,456-4,482 draws) names the pieces of the submitting thread's 42-47 ms: 24.2 ms in the lists'
+steps (refreshes 14.6 of it, with 9,289 of 10,566 flushes known to copy nothing), **11.3 ms "for
+copies in the card's memory"**, 3.6 asking the write watch, 3.9 putting the title's bytes under the
+flights' writes, 3.8 planning steps on the card, 4.5 the heaps' records. The relay's copy-back was
+12.8-15.2 ms of the frame line, 17.3 flights landed in 11-12 landings.
+
+One of those pieces is a switch's choice: on a small shared budget the send buffers (about 20-22 MB
+a submission) are filled **in the card's memory through the bus** (`VICTORY_SEND_BAR`'s default when
+`shared_is_small`), and the send-own line measured the cost: 19.6-22.8 MB a frame, 40,000-99,000 word
+pairs, **7.9 ms taking them out of the CPU sides**. With `VICTORY_SEND_BAR=0` (host upload memory)
+the same line read **1.6-2.5 ms**, and the same gameplay stage (4,425-4,531 draws) moved from
+16.3-17.0 fps to 16.2-20.0 (mostly 18.6-20.0), preparing 42-47 ms to 39-43, no failed buffer and no
+device removal in the two arms.
+
+It is a real CPU lead, but the A/B was made with the default switch set, and the launcher's curated
+configuration differs (`VICTORY_RELAY=2`, thin lists, the texture pool): putting `VICTORY_SEND_BAR=0`
+into the launcher's settings for a verification run ended in E_OUTOFMEMORY - upload buffers of 4 MiB
+and 256 KiB failing, then "could not snapshot 48 dirty bytes from a private CPU mirror" - at the
+machine's memory wall, in a run whose earlier frames were already 3 fps (the GPU had been through a
+device removal earlier the same session, which may be part of it). The switch was **not** added to
+the launcher and its play settings are back as they were.
+
+What that leaves: `VICTORY_SEND_BAR=0` is a measured lead for a machine with a small shared budget
+and an idle card - 6 ms of CPU a frame - but it spends host memory where the launcher's configuration
+has none to give, and the launcher-config A/B has to be made on a fresh machine before it could be a
+setting. The frame line and the send-own line are how it is measured.
