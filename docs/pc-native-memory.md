@@ -1480,3 +1480,26 @@ is its cause - it spends 434 MB of the shared budget that the copies would other
 the trade the admission of section 37 now bounds but does not change. That is the argument for
 keeping it opt-in and bounded on this machine, and for not generalising this laptop's numbers to
 hosts whose budgets have room for it.
+
+## 38. The diagnostics build runs the direct class - and the debug layer this host cannot give
+
+With the diagnostics feature compiling again (section 37.2's fixes), a release diagnostics build was
+made and run with the direct class on a rested machine (`VICTORY_INPLACE=3`,
+`VICTORY_D3D12_DEBUG=1`, launcher configuration):
+
+- it reached the world and **stayed in gameplay**: 36-37 windows / 236-242 MB placed (all from the
+  private route, 0 refused by the host, 0 over the ceiling, 0 over the room), frames 12-16.6 fps at
+  41-51 MB of copies a frame, committed memory around 19.8-21.7 GB, and no failed allocation, no
+  device removal and no failure for the several minutes it was watched - cleaner than any earlier
+  direct run, and the state the class should have been tested in from the beginning;
+- but the command-level attribution the section 33 TDR needs **cannot be made on this host**: the
+  first thing the diagnostics build logged was "no D3D12 debug layer (0x887A002D)", the SDK debug
+  layer being an optional Windows component this machine does not have. Without it the
+  `VICTORY_D3D12_DEBUG=1` path cannot name the command behind a device loss, and DRED (the other
+  route to that evidence) is behind the same component.
+
+So the attribution is **blocked by the environment, not by the code**: the diagnostics harness is in
+place and the class runs under it; what is missing is the D3D12 debug layer on the test machine
+(Windows optional capability "Graphics Tools"). Installing it is an additive system change the
+mandate's admin allowance could cover; until then the TDR remains unattributed, and the direct class
+stays opt-in with the runtime admission of section 37.

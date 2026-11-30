@@ -279,3 +279,12 @@ has its fallback (design section 22), and the decisions replay in unit tests wit
   local that shadowed `fn timing()` in host::submit). `cargo check --features diagnostics` is
   clean, so the VICTORY_D3D12_DEBUG=1 build that names device-loss commands can now be made - the
   next stability step.
+
+- Section 38: first diagnostics-build run of the direct class (VICTORY_INPLACE=3, VICTORY_D3D12_DEBUG=1,
+  rested machine) reached the world and stayed in gameplay for minutes: 36-37 windows / 236-242 MB
+  placed, 12-16.6 fps, 41-51 MB copies/frame, ~19.8-21.7 GB committed, no failed allocation, no
+  device removal. But the D3D12 debug layer is missing on this host ("no D3D12 debug layer
+  (0x887A002D)"), so the VICTORY_D3D12_DEBUG=1 path cannot name a device-loss command and DRED is
+  behind the same component: TDR attribution is blocked by the environment (needs the Windows
+  "Graphics Tools" optional capability or another host), not by the code. Class remains opt-in with
+  runtime admission.
