@@ -62,11 +62,15 @@ acceptance tests stay unmodified and the change is A/B-able without risking corr
    `land_card`, `placed_copy` read it, `Shadow::data` is no longer touched by merge code), with the
    `shadow::pre_state_tests` harness (dense holder bytes; the three-way rule through the seam); no
    behaviour change, suite 951/0/57;
-3. S2 (next) the sparse holder behind `VICTORY_PRE_STATE`, with the dense fallback per copy; unit and
-   WARP tests that the merge's rule is unchanged; then the title A/B;
-4. S3 the default flip (one-commit rollback), S4 deletion of the dense mirror where the holder
-   covers it, then phase 3 (sends from title memory) and the by-address arenas' mirror removal,
-   which need no pre-state at all.
+3. Phase 3 first (the phase-4 audit's entry criteria: the send path must read title memory and
+   write the reference before the dense mirror can go): 3.1 read-only carded copies send from title
+   (`VICTORY_SEND_TITLE`, one-commit rollback "0"), 3.2 the send writes the reference and the
+   refresh stops writing it (`VICTORY_SEND_REF`), 3.3/3.4 as docs/research/sends-from-title-memory.md
+   section 8 stages them; title A/B per stage;
+4. Then phase 4: S2 the sparse holder behind `VICTORY_PRE_STATE` with the dense per-copy fallback,
+   S3 the default flip (one-commit rollback), S4 deletion of the dense mirror for the copies the
+   holder covers and the by-address arenas' one-buffer rewrite (they need no pre-state), then
+   H1/H3 as separate decision records.
 
 `C:\work\analysis\phase4-one-buffer.md` (complete) is the phase-4 audit: every use of
 `Card::staging`/`CardCpu`/`Shadow::data`, the four pre-state holders compared, the staged plan
