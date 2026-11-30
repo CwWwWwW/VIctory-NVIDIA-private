@@ -759,6 +759,64 @@ fn carded(shadow: &Arc<Shadow>) {
 /// bytes; the waits for the card the fetches added and their microseconds.
 pub(crate) static CARD_STATS: [AtomicU64; 7] = [const { AtomicU64::new(0) }; 7];
 
+/// The shader-write ranges declared in flight, as a per-submission pre-state would hold them (for
+/// the pre-state budget of docs/pc-native-memory.md section 21 phase 2): the copies with pending
+/// ranges, the ranges, their bytes, and the bytes of their union once overlapping views of the same
+/// memory are counted once, each clipped to its copy. Without a device.
+pub(crate) fn declared_stats() -> [u64; 4] {
+    let mut out = [0u64; 4];
+    let carded = CARDED.lock().unwrap_or_else(|e| e.into_inner());
+    for weak in carded.iter() {
+        let Some(shadow) = weak.upgrade() else { continue };
+        if shadow.card.is_none() {
+            continue;
+        }
+        let pending = shadow.pending.lock().unwrap_or_else(|e| e.into_inner());
+        if pending.is_empty() {
+            continue;
+        }
+        out[0] += 1;
+        let (start, len) = (shadow.start as usize, shadow.len as usize);
+        let (ranges, bytes, union) = union_stats(pending.iter().map(|&(a, b)| (a.max(start), b.min(start + len))));
+        out[1] += ranges;
+        out[2] += bytes;
+        out[3] += union;
+    }
+    out
+}
+
+/// Ranges, their bytes, and the bytes their union covers (ranges are in no order, may overlap and
+/// may be empty: `a >= b`).
+fn union_stats(ranges: impl Iterator<Item = (usize, usize)>) -> (u64, u64, u64) {
+    let (mut count, mut bytes) = (0u64, 0u64);
+    let mut all: Vec<(usize, usize)> = Vec::new();
+    for (a, b) in ranges {
+        if a >= b {
+            continue;
+        }
+        count += 1;
+        bytes += (b - a) as u64;
+        all.push((a, b));
+    }
+    all.sort_unstable();
+    let mut union = 0u64;
+    let mut cur: Option<(usize, usize)> = None;
+    for (a, b) in all {
+        match cur {
+            Some((from, to)) if a <= to => cur = Some((from, to.max(b))),
+            Some((from, to)) => {
+                union += (to - from) as u64;
+                cur = Some((a, b));
+            }
+            None => cur = Some((a, b)),
+        }
+    }
+    if let Some((from, to)) = cur {
+        union += (to - from) as u64;
+    }
+    (count, bytes, union)
+}
+
 pub(crate) fn live_span_bytes() -> u64 {
     CARD_BYTES[0].load(Ordering::Relaxed)
         + WINDOW_CARD_BYTES.load(Ordering::Relaxed)
@@ -10369,3 +10427,23 @@ mod arena_card_tests {
 
 #[cfg(test)]
 mod file_backing_tests;
+
+#[cfg(test)]
+mod declared_tests {
+    use super::union_stats;
+
+    /// Overlapping declared ranges (the world declares dozens of views of the same heap) count once
+    /// in the union and once each in the sum: the two figures the pre-state budget needs.
+    #[test]
+    fn the_union_counts_overlapping_views_once() {
+        assert_eq!(union_stats([(0usize, 100usize), (50, 120), (200, 210)].into_iter()), (3, 180, 130));
+        assert_eq!(union_stats(std::iter::empty()), (0, 0, 0));
+        // Adjacent and touching ranges are one range's bytes.
+        assert_eq!(union_stats([(0, 10), (10, 20), (19, 30)].into_iter()), (3, 31, 30));
+        // Out of order, and a range wholly inside another.
+        assert_eq!(union_stats([(100, 200), (0, 10), (50, 60), (120, 130)].into_iter()), (4, 130, 120));
+        // Empty ranges (a declaration was clipped to nothing) are not ranges.
+        assert_eq!(union_stats([(300, 300), (400, 350), (5, 6)].into_iter()), (1, 1, 1));
+    }
+}
+

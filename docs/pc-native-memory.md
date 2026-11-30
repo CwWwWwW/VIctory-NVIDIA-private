@@ -822,6 +822,32 @@ Phases, each a commit of its own:
    sites is updated with what each one reads after the change. The ledger keeps the copy classes it
    already counts, with the pre-state's bytes reported as its own line.
 
+**Measured (2026-11-30, one title run on the test host with the defaults and the counters this
+commit adds; the world was reached).** 3,759-3,789 copies in the card's memory, 2,257-2,309 MB; the
+shader-write ranges in flight at the samples: 67-245 copies, 67-247 ranges, 6.3-25.7 MB declared,
+and their union was the same figure to 0.1 MB, 0.3-1.1% of the copies' bytes (the overlapping views
+of a heap the PC-memory copies' comment mentions are not what a carded copy declares); 225-303 pieces
+fetched a frame (6.9-10.3 MB) of 3,187-7,967 compared; 16-51 MB sent up a frame. A transient
+pre-state of a submission's declared ranges is therefore a few tens of MB in flight, not the
+"several hundred MB of VRAM per submission" the first draft feared, and the sparse persistent holder
+is bounded by the pieces a copy ever declares, not by the copy's size. The run later hit the known
+device removal after pipeline-creation OOM warnings under commit pressure (section 20's risk, after
+the figures above were taken); the landing path is the same three-way merge as before, so nothing in
+the run is new behaviour. Still to measure before the holder is chosen: the pieces a copy ever
+declares (the persistent holder's size), and the cost of a send that reads title memory (phase 3).
+
+**Decision for the next step (provisional, to be settled by the census above).** The pre-state moves
+to a *sparse persistent* holder first: the CPU side kept only for the 64 KiB pieces a copy declares
+as shader-written, created lazily at the first declaration after the range's refresh, updated on the
+same events that update the mirror today (send, landing, merge_under_writes), in the file-backed
+arena of sections 11/18, bounded by a switchable MB figure, with the stock dense mirror as the
+per-copy fallback when it cannot be held. It keeps the merge's exact contract and its locks - the
+audit's acceptance tests stay unmodified - and it is the smallest complete step. A transient
+per-submission pre-state (the measured few tens of MB) is the next candidate; a GPU-side snapshot
+with an exact per-dword mask is the only route to a true single host buffer. Copies that never
+declare shader writes need no pre-state at all, and the by-address arenas can drop the mirror
+outright: those are phase 4's no-risk wins to ship first.
+
 ## 22. Universality: one host classification, adaptive defaults, and a fallback for every mechanism
 
 Requirement, stated by the fork's owner: the layer must run on any Windows 11 system, whatever its

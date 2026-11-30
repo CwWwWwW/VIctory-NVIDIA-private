@@ -39,23 +39,33 @@ load; passes alone). Build:
 ## The next step: pre-state budget and decision (section 21 phase 2)
 
 The negative result leaves one question: what holds the byte-level pre-state once the persistent
-mirror goes? Section 21 lists the three candidates (a transient per-submission pre-state of the
-declared ranges; a sparse pre-state only where shaders write; the file-backed mirror of sections
-11/18 as the fallback). The work:
+mirror goes? Section 21 lists the candidates and now carries the first measurement: on this title a
+sample of the shader-write ranges in flight is 67-245 copies, 67-247 ranges, 6.3-25.7 MB declared
+(union equal to the sum to 0.1 MB; 0.3-1.1% of the 2,258 MB of copies), while 225-303 pieces (6.9-10.3
+MB) are fetched a frame and 16-51 MB sent up. A transient pre-state is therefore a few tens of MB, not
+hundreds; the sparse persistent one is bounded by the pieces a copy ever declares.
 
-1. measure a frame's declared shader-write ranges (union, overlap, bytes) and the fetched-piece
-   footprint (the ledger counts copies and bytes; `VICTORY_WALLS_TRACE=1` prints the frame line);
-2. write the decision record on the mandate's six questions for the chosen holder, including what
-   happens where the hardware/driver differs;
-3. implement the chosen holder behind a switch with unit tests that keep `safecopy::merge`'s
-   three-way contract, and the WARP refresh tests; no behaviour change with the switch off;
-4. A/B the title with it on, then start phase 3 (sends from title memory) and phase 4 (one host
-   buffer, re-scoped: the CPU side becomes the pre-state holder instead of null).
+The provisional decision is the *sparse persistent* holder first (H2 in the phase-4 audit): the CPU
+side kept only for the 64 KiB pieces a copy declares shader-written, created lazily at the first
+declaration after the range's refresh, updated on send/landing/merge_under_writes exactly where the
+mirror is updated today, in the file-backed arena of sections 11/18 with the stock dense mirror as
+the per-copy fallback. It keeps `safecopy::merge`'s three-way contract and its locks, so the
+acceptance tests stay unmodified and the change is A/B-able without risking corruption. The work:
 
-Two analyses are in progress for the later phases: `C:\work\analysis\phase3-sends.md` (every
-place a send reads the CPU side today, and the ordering rules it must keep) and
-`C:\work\analysis\phase4-one-buffer.md` (every use of `Card::staging`/`CardCpu`/the file arena
-and what replaces it). They are drafts; fold what stands into the repo docs when the phases start.
+1. S0 census (next): the pieces a copy ever declares (the persistent holder's size) and the sends'
+   bytes - add a cumulative counter beside `declared_stats` and run the title once;
+2. S1 `PreState` seam: a `piece()`/`put()`/`take()` API over the dense mirror, no behaviour change,
+   the merge reaches its reference through it; suite and A/B baseline;
+3. S2 the sparse holder behind `VICTORY_PRE_STATE`, with the dense fallback per copy; unit and WARP
+   tests that the merge's rule is unchanged; then the title A/B;
+4. S3 the default flip (one-commit rollback), S4 deletion of the dense mirror where the holder
+   covers it, then phase 3 (sends from title memory) and the by-address arenas' mirror removal,
+   which need no pre-state at all.
+
+`C:\work\analysis\phase4-one-buffer.md` (complete) is the phase-4 audit: every use of
+`Card::staging`/`CardCpu`/`Shadow::data`, the four pre-state holders compared, the staged plan
+S0-S6, failure modes and rollback. `C:\work\analysis\phase3-sends.md` (in progress) is the send
+path's design. Fold what stands into the repo docs when the phases start.
 
 ## What not to redo
 

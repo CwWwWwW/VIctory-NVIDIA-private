@@ -14377,6 +14377,22 @@ impl Meter {
                     per_frame(6) / 1e3
                 );
             }
+            if crate::shadow::cards() {
+                let declared = crate::shadow::declared_stats();
+                if declared[0] > 0 {
+                    tracing::info!(
+                        "declared shader writes in flight: {} copies, {} ranges, {:.1} MB declared ({:.1} MB in their union, {:.1} % \
+                         of the copies' {} MB): the most a pre-state per submission would hold (a copy's ranges once, the world \
+                         declares overlapping views of the same heap)",
+                        declared[0],
+                        declared[1],
+                        declared[2] as f64 / 1e6,
+                        declared[3] as f64 / 1e6,
+                        declared[3] as f64 * 100.0 / (card[8].max(1) as f64),
+                        card[8] >> 20
+                    );
+                }
+            }
             let [raw_srv, raw_uav] = crate::descriptor::host::raw_view_counts();
             tracing::info!(
                 "{fps:.1} fps, {ms:.1} ms/frame ({cpu:.1} preparing: copies {copy_ms:.1} ms \
