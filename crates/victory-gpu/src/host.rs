@@ -13085,9 +13085,37 @@ fn zero(to: *mut u8, n: usize) {
     unsafe { to.write_bytes(0, n) };
 }
 
+/// The callers of tiny title reads since the last frame line (`VICTORY_READ_STAT=1`): file, line,
+/// calls, bytes. A command/descriptor parser reads a field at a time; this names the sites.
+static SMALL_READERS: std::sync::Mutex<Option<std::collections::HashMap<&'static std::panic::Location<'static>, [u64; 2]>>> =
+    std::sync::Mutex::new(None);
+
+/// [`SMALL_READERS`], taken: the sites by calls, at most `most`.
+pub(crate) fn small_readers(most: usize) -> Vec<(String, [u64; 2])> {
+    let Some(map) = SMALL_READERS.lock().unwrap_or_else(|e| e.into_inner()).take() else {
+        return Vec::new();
+    };
+    let mut all: Vec<(&'static std::panic::Location<'static>, [u64; 2])> = map.into_iter().collect();
+    all.sort_unstable_by_key(|(_, b)| std::cmp::Reverse(b[0]));
+    all.into_iter().take(most).map(|(l, b)| (format!("{}:{}", l.file(), l.line()), b)).collect()
+}
+
+/// Notes a tiny title read at `location` (`VICTORY_READ_STAT=1` only).
+fn note_small_reader(location: &'static std::panic::Location<'static>, len: usize) {
+    let mut map = SMALL_READERS.lock().unwrap_or_else(|e| e.into_inner());
+    let counts = map.get_or_insert_with(std::collections::HashMap::new).entry(location).or_default();
+    counts[0] += 1;
+    counts[1] += len as u64;
+}
+
 /// Reads title memory at `src` into `dst`; false if a page of it is not
-/// readable.
+/// readable. With `VICTORY_READ_STAT=1` a read of 64 bytes or less is attributed to its
+/// caller (the command and descriptor parsers read a field at a time).
+#[track_caller]
 pub(crate) fn read_into(src: *const u8, dst: &mut [u8]) -> bool {
+    if dst.len() <= 64 && read_stat() {
+        note_small_reader(std::panic::Location::caller(), dst.len());
+    }
     read(src, dst.as_mut_ptr(), dst.len())
 }
 
@@ -13137,6 +13165,21 @@ pub(crate) fn read_there(src: *const u8, dst: &mut [u8]) -> usize {
 /// refresh makes is what `VICTORY_READ_CHUNK_KB` sets.
 pub(crate) static READ_STAT: [std::sync::atomic::AtomicU64; 2] = [const { std::sync::atomic::AtomicU64::new(0) }; 2];
 
+/// Title reads by size (`VICTORY_READ_STAT=1`): calls and bytes of <= 64 B (a field of a
+/// command), <= 4 KiB (a page), <= 64 KiB (a piece), and larger. The command parsers and
+/// the texture paths read small fields and pages, the copy machinery pieces and runs; the
+/// buckets say which of them the call storm is.
+pub(crate) static READ_BUCKETS: [[std::sync::atomic::AtomicU64; 2]; 4] =
+    [const { [const { std::sync::atomic::AtomicU64::new(0) }; 2] }; 4];
+
+/// [`READ_BUCKETS`], taken.
+pub(crate) fn read_bucket_stats() -> [[u64; 2]; 4] {
+    std::array::from_fn(|i| [
+        READ_BUCKETS[i][0].swap(0, std::sync::atomic::Ordering::Relaxed),
+        READ_BUCKETS[i][1].swap(0, std::sync::atomic::Ordering::Relaxed),
+    ])
+}
+
 pub(crate) fn read_stat() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| std::env::var_os("VICTORY_READ_STAT").is_some_and(|v| v == "1"))
@@ -13156,6 +13199,9 @@ fn read(src: *const u8, dst: *mut u8, len: usize) -> bool {
     if read_stat() {
         READ_STAT[0].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         READ_STAT[1].fetch_add(len as u64, std::sync::atomic::Ordering::Relaxed);
+        let bucket = if len <= 64 { 0 } else if len <= 4096 { 1 } else if len <= 65536 { 2 } else { 3 };
+        READ_BUCKETS[bucket][0].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        READ_BUCKETS[bucket][1].fetch_add(len as u64, std::sync::atomic::Ordering::Relaxed);
     }
     // Views the runtime keeps in its books alone (`VICTORY_SOFT_VIEWS`) are
     // read from their pages, and stay as they are: no view of the host's is
@@ -14428,6 +14474,22 @@ impl Meter {
                 }
             }
             if crate::host::read_stat() {
+                let readers = crate::host::small_readers(8);
+                if !readers.is_empty() {
+                    let parts: Vec<String> = readers
+                        .iter()
+                        .map(|(site, b)| format!("{site} {} calls", (b[0] as f64 / frames).round()))
+                        .collect();
+                    tracing::info!("tiny title reads by caller (VICTORY_READ_STAT=1): {}", parts.join("; "));
+                }
+                let buckets = crate::host::read_bucket_stats();
+                let names = ["<=64 B", "<=4 KiB", "<=64 KiB", ">64 KiB"];
+                let parts: Vec<String> = buckets
+                    .iter()
+                    .zip(names)
+                    .map(|(b, name)| format!("{name}: {:.0} calls {:.1} MB", b[0] as f64 / frames, b[1] as f64 / 1e6 / frames))
+                    .collect();
+                tracing::info!("title reads by size (VICTORY_READ_STAT=1): {}", parts.join("; "));
                 let sites = crate::shadow::read_site_stats();
                 let total: u64 = sites.iter().map(|s| s[0]).sum();
                 if total > 0 {

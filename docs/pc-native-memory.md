@@ -840,6 +840,11 @@ Phases, each a commit of its own:
    refresh's own reads, and the read counter to find the other hot sites; batching the refresh alone
    does not move the frame line, so per-site counters and the remaining sites are the next step.
 
+4. *One host buffer, re-scoped*: the CPU side becomes the chosen pre-state holder rather than null;
+   `Card::staging`, the file arena and the mirror accounting are replaced by it, and the audit's list of
+   sites is updated with what each one reads after the change. The ledger keeps the copy classes it
+   already counts, with the pre-state's bytes reported as its own line.
+
 **Read attribution (2026-11-30, `VICTORY_READ_STAT=1`, a world frame).** 124,000-158,000 title reads a
 frame, 368-424 MB at 2.7-3.0 KB a call. By the instrumented site: `copy-card` (the refresh's whole-range
 path for carded copies) 1,536-1,750 calls / 84-94 MB (54 KB a call), `copy-memory` (PC-memory copies)
@@ -850,11 +855,20 @@ instrumented shadow sites account for about half the bytes and under 5 % of the 
 read elsewhere - title textures, command/queue/descriptor parsing, arena bring-ups (about 60 call
 sites). The next two measurements are then free or nearly so: (a) A/B `VICTORY_SEND_CHANGED=1`
 (exact word diffs against the CPU side instead of whole-range refresh and send; no code change), and
-(b) size-bucket counters on `host::read` to name the sites behind the 96 % of calls.
-4. *One host buffer, re-scoped*: the CPU side becomes the chosen pre-state holder rather than null;
-   `Card::staging`, the file arena and the mirror accounting are replaced by it, and the audit's list of
-   sites is updated with what each one reads after the change. The ledger keeps the copy classes it
-   already counts, with the pre-state's bytes reported as its own line.
+(b) size-bucket counters on `host::read` to name the sites behind the remaining calls.
+
+**Size buckets and the tiny-read caller (2026-11-30, `VICTORY_READ_STAT=1`).** The reads' calls are
+dominated by 64 B or less - 101,000-138,000 a frame, 1.4-1.9 MB, the bytes negligible - then 4 KiB or
+less (25,000-48,000 / 18-35 MB); the bytes sit in the 64 KiB-or-less and larger buckets (100-680 MB
+a frame, the copy machinery). With `#[track_caller]` on `host::read_into` the tiny reads are named:
+**`descriptor/host.rs:4773` (`HostHeap::copied_view_address`) 92,000-101,000 calls a frame**, then
+`host/card_steps.rs:927` 800-1,200, `list.rs:2935` 520-700, `texture.rs:2823` 245-610. So the call
+storm is one site: for a descriptor slot it re-reads the 12-byte guest view record - which lies in
+the page it has just read into `records` a moment before - to catch a title CPU copy that changed the
+address before a draw uses the descriptor. That is the next optimization: pass the record from the
+bytes already in hand and re-read only where the write watch says the page changed since that read
+(or ask once per page), keeping the guarantee the re-read exists for. The buckets and the caller
+table are in this commit, behind `VICTORY_READ_STAT=1`.
 
 **Measured (2026-11-30, one title run on the test host with the defaults and the counters this
 commit adds; the world was reached).** 3,759-3,789 copies in the card's memory, 2,257-2,309 MB; the

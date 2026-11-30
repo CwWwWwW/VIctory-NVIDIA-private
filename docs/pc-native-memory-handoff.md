@@ -77,7 +77,10 @@ acceptance tests stay unmodified and the change is A/B-able without risking corr
    `copy-card` 84-94 MB and `copy-memory` 72-93 MB are the instrumented half (the carded refresh is
    whole-range because `VICTORY_SEND_CHANGED` is off by default), the rest is title textures, command
    parsing and arena bring-ups. Next: A/B `VICTORY_SEND_CHANGED=1` (no code) and size-bucket counters
-   on `host::read`; then 3.2/3.3/3.4;
+   on `host::read` (now in: 101,000-138,000 tiny reads a frame are attributed by caller -
+   `descriptor/host.rs:4773` `copied_view_address` alone is 92,000-101,000 of them: it re-reads the
+   12-byte guest view record from a page already read into `records` just before; pass it from the
+   page bytes and re-read only where the write watch says the page changed). Then 3.2/3.3/3.4;
 4. Then phase 4: S2 the sparse holder behind `VICTORY_PRE_STATE` with the dense per-copy fallback,
    S3 the default flip (one-commit rollback), S4 deletion of the dense mirror for the copies the
    holder covers and the by-address arenas' one-buffer rewrite (they need no pre-state), then
