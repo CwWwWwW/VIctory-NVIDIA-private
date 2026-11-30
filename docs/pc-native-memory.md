@@ -1107,3 +1107,47 @@ world. The fix is the one the section path already has: a shared heap per privat
 size bounded as `REGION_MOST` bounds a section run, and a placement-count figure in the ledger. Until
 that lands the route stays behind its switches (`VICTORY_INPLACE=3` and/or `VICTORY_INPLACE_VIEW`),
 as the legacy in-place levels do.
+
+## 28. The direct window class meets the GPU's shared-memory budget (and a registry made for ten copies)
+
+With the length/address bug fixed (section 27), the per-ask stretch route places up to its cap:
+4,758 windows / 1,536 MB at `VICTORY_INPLACE_MB=1536`, 5,934 / 2,048 MB at 2048, 11,645 / 4,096 MB at
+4096 - the whole-window route of section 25 placed 33 / 216-246 MB. All three runs then died in the
+*loading* frame, and not of host commit: `no shared buffer ... 0x8007000E` for 6 MiB requests while
+"the PC's shared with the card" was 7,435-7,439 MB in use - the DXGI **shared-memory budget** (7,183 MB
+on this card) was exhausted. The control run without placements had 3,766 MB of it in use at the same
+point.
+
+What the shared budget is spent on is the point: a placed copy is a GPU-visible heap over system
+memory, and it is charged against that budget exactly as the system-memory buffer it replaces was;
+on a 16 GB / 8 GB laptop the budget, not the process commit, is what the loading frame runs out of.
+Replacing one shared buffer by one small placed heap per ask is not neutral in it - the count of
+heaps and their pinned ranges add up, and the thousands of placements drove the accounted use from
+3.7 GB to the 7.4 GB wall; section 25's 33 whole-window heaps stayed under it and the run reached the
+world.
+
+The same runs also showed a scaling bug of the layer's own: the "buffer views of the heap made
+ready" step of the loading frame took 8.7-11.8 seconds against 16-29 ms in runs without the stretch
+route, and the placed-copy registry was a flat list scanned on every mapping change ("this list is
+short and exact", written when it held ten copies). It is now filed by 4 MiB cells
+(`shadow::PLACED_CELL`), each placed copy in every cell it spans, so a mapping change visits only the
+copies that can overlap it; a placement of 10 KiB no longer costs a scan of thousands. This is kept
+regardless of the route (it is how the registry stays exact at either scale).
+
+To keep the route to heaps that can pay for themselves, the stretch it places has a minimum:
+`VICTORY_INPLACE_STRETCH_KB` (0 = every stretch). At 1 MiB the loading frame placed 666 windows /
+1,592 MB instead of 11,645 / 4,096; the shared wall was still hit (7,439 MB), so the minimum is a
+size knob, not the answer.
+
+Where this leaves the class on this machine: the direct copies' viable scope here is the *few large
+whole-window* cases section 25 measured (216-246 MB, 33 heaps, world reached), not per-ask stretches.
+A host whose card has room for windows (`window_card_most` > 0, cards from 8 GiB up) is a different
+trade: there the direct placement substitutes a device-local buffer, and the budget it spends is the
+card's, which is not the one this laptop runs out of. The route stays opt-in behind
+`VICTORY_INPLACE=3`/`VICTORY_INPLACE_VIEW`.
+
+Next: (a) a measurement of the shared budget per placed heap (in use before and after, by heap size),
+to see whether a placement budget can be written that keeps the loading frame under the line; (b)
+otherwise the class stays a small, large-window exception and the next project on this machine is
+the phase-4 sparse pre-state (it removes host memory and copy machinery without touching the shared
+budget).

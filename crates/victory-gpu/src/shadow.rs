@@ -8293,19 +8293,31 @@ pub(crate) fn extent(address: u64) -> Option<(u64, u64)> {
 /// tables, so that the next ask makes a copy or opens the memory anew, and
 /// goes when no list and no slot holds it any more. Returns how many.
 /// The copies that are not copies but title memory in place (`crate::inplace`), weakest: the
-/// registry does not keep one alive. A mapping change must let go of every placed copy over the
-/// range, and the copies' own tables cannot be searched reliably for it: they are keyed by the
-/// ask that made the copy, a placed copy can start far below the range (a big title buffer), and
-/// any one scan is bounded. This list is short and exact: only placed copies are here.
-static PLACED: Mutex<Vec<std::sync::Weak<Shadow>>> = Mutex::new(Vec::new());
+/// registry does not keep one alive.
+
+/// The unit the placed-copy registry is filed on, in bytes. A placed copy lies in one or more
+/// cells and is filed in each, so a mapping change visits only the copies that can overlap it (the
+/// window route can place hundreds of stretches; a scan of a flat list on every mapping change made
+/// the loading frame take 8-12 seconds against 29 ms without it, docs section 27).
+const PLACED_CELL: u64 = 4 << 20;
+
+/// Placed copies by the cells they lie in. A mapping change must let go of every placed copy over
+/// its range, and the copies' own tables cannot be searched reliably for it: they are keyed by the
+/// ask that made the copy, a placed copy can start far below the range (a big title buffer).
+static PLACED: Mutex<std::collections::BTreeMap<u64, Vec<std::sync::Weak<Shadow>>>> = Mutex::new(std::collections::BTreeMap::new());
 
 /// Notes a placed copy for [`in_place_let_go`]; called where a `Shadow::placed` is made.
 fn remember_placed(shadow: &Arc<Shadow>) {
     let mut placed = PLACED.lock().unwrap_or_else(|e| e.into_inner());
-    if placed.len() >= 64 {
-        placed.retain(|weak| weak.strong_count() > 0);
+    let first = shadow.start / PLACED_CELL;
+    let last = shadow.start.saturating_add(shadow.len.saturating_sub(1)) / PLACED_CELL;
+    for cell in first..=last {
+        let list = placed.entry(cell).or_default();
+        if list.len() >= 64 {
+            list.retain(|weak| weak.strong_count() > 0);
+        }
+        list.push(Arc::downgrade(shadow));
     }
-    placed.push(Arc::downgrade(shadow));
 }
 
 /// Title memory `[at, at + len)` is about to show something else or be given up: what is in
@@ -8315,40 +8327,61 @@ fn remember_placed(shadow: &Arc<Shadow>) {
 pub(crate) fn in_place_let_go(at: u64, len: u64) -> u64 {
     let end = at.saturating_add(len);
     let mut gone: Vec<Arc<Shadow>> = Vec::new();
+    let mut empty: Vec<u64> = Vec::new();
     {
         let mut placed = PLACED.lock().unwrap_or_else(|e| e.into_inner());
-        let mut i = 0;
-        while i < placed.len() {
-            match placed[i].upgrade() {
-                Some(shadow) if shadow.start < end && shadow.start.saturating_add(shadow.len) > at => {
-                    placed.swap_remove(i);
-                    gone.push(shadow);
-                }
-                Some(_) => i += 1,
-                None => {
-                    placed.swap_remove(i);
+        let first = at / PLACED_CELL;
+        let last = end.saturating_sub(1) / PLACED_CELL;
+        for cell in first..=last {
+            let Some(list) = placed.get_mut(&cell) else { continue };
+            let mut i = 0;
+            while i < list.len() {
+                match list[i].upgrade() {
+                    Some(shadow) if shadow.start < end && shadow.start.saturating_add(shadow.len) > at => {
+                        list.swap_remove(i);
+                        if !gone.iter().any(|s| Arc::ptr_eq(s, &shadow)) {
+                            gone.push(shadow);
+                        }
+                    }
+                    Some(_) => i += 1,
+                    None => {
+                        list.swap_remove(i);
+                    }
                 }
             }
+            if list.is_empty() {
+                empty.push(cell);
+            }
+        }
+        for cell in empty {
+            placed.remove(&cell);
         }
     }
     if gone.is_empty() {
         return 0;
     }
     // Out of the tables, by the key the ask that made each copy used; a copy the tables hold
-    // under another key is removed by identity.
+    // under another key is removed by identity, in one pass when any key misses.
     {
         let mut map = LOOSE.write().unwrap_or_else(|e| e.into_inner());
+        let mut missed: Vec<Arc<Shadow>> = Vec::new();
         for shadow in &gone {
             let key = (shadow.start, shadow.len);
-            if map.get(&key).is_some_and(|s| Arc::ptr_eq(s, shadow)) {
-                map.remove(&key);
-            } else {
-                map.retain(|_, s| !Arc::ptr_eq(s, shadow));
+            match map.get(&key) {
+                Some(s) if Arc::ptr_eq(s, shadow) => {
+                    map.remove(&key);
+                }
+                _ => missed.push(shadow.clone()),
             }
+        }
+        if !missed.is_empty() {
+            let ids: std::collections::HashSet<*const Shadow> = missed.iter().map(|s| Arc::as_ptr(s)).collect();
+            map.retain(|_, s| !ids.contains(&Arc::as_ptr(s)));
         }
     }
     {
         let mut map = buffers();
+        let mut missed: Vec<Arc<Shadow>> = Vec::new();
         for shadow in &gone {
             let key = (shadow.start, shadow.len as usize);
             if map.get(&key).is_some_and(|e| e.shadow.as_ref().is_some_and(|s| Arc::ptr_eq(s, shadow))) {
@@ -8356,10 +8389,14 @@ pub(crate) fn in_place_let_go(at: u64, len: u64) -> u64 {
                     entry.shadow = None;
                 }
             } else {
-                for entry in map.values_mut() {
-                    if entry.shadow.as_ref().is_some_and(|s| Arc::ptr_eq(s, shadow)) {
-                        entry.shadow = None;
-                    }
+                missed.push(shadow.clone());
+            }
+        }
+        if !missed.is_empty() {
+            let ids: std::collections::HashSet<*const Shadow> = missed.iter().map(|s| Arc::as_ptr(s)).collect();
+            for entry in map.values_mut() {
+                if entry.shadow.as_ref().is_some_and(|s| ids.contains(&Arc::as_ptr(s))) {
+                    entry.shadow = None;
                 }
             }
         }

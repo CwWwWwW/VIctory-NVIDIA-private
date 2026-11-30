@@ -111,6 +111,15 @@ fn most() -> u64 {
     *MOST.get_or_init(|| std::env::var("VICTORY_INPLACE_MB").ok().and_then(|v| v.trim().parse::<u64>().ok()).unwrap_or(4096) << 20)
 }
 
+/// The smallest openable stretch the window route places, in bytes (`VICTORY_INPLACE_STRETCH_KB`,
+/// 0 = every stretch): a placed window costs a heap of its own on the private route, and the
+/// loading frame asked for thousands of small ones, whose heaps exhausted the GPU's shared
+/// memory (docs section 27). A minimum keeps the route to the runs worth a heap.
+fn stretch_least() -> u64 {
+    static LEAST: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+    *LEAST.get_or_init(|| std::env::var("VICTORY_INPLACE_STRETCH_KB").ok().and_then(|v| v.trim().parse::<u64>().ok()).unwrap_or(0) << 10)
+}
+
 /// What kind of backing `[start, start + len)` has for a direct placement, without opening
 /// anything. The two openings the layer has (see the module comment) decide what a placement can
 /// use: a committed part of one private allocation, or one run of one section through a view of
@@ -574,7 +583,7 @@ fn place_stretch_paths(start: u64, end: u64, clamp: (u64, u64), window: bool, (v
             tracing::error!(start = format_args!("{start:#x}"), end = format_args!("{end:#x}"), from = format_args!("{from:#x}"), to = format_args!("{to:#x}"), "in place stretch refused: not a sensible range for the ask");
             return false;
         }
-        true
+        to - from >= stretch_least()
     };
     if view
         && let Some((from, to)) = view_stretch(start, end, clamp)

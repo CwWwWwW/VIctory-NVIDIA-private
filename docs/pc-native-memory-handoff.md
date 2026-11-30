@@ -159,3 +159,17 @@ has its fallback (design section 22), and the decisions replay in unit tests wit
   of 7.2 GB), where section 25's 33 whole-window heaps reached the world. Next: a shared heap per
   private committed region (as `REGIONS` does for section runs) and a placement-count ledger figure;
   the route stays behind its switches until then. `VICTORY_INPLACE_TRACE=1` stays as the tool.
+
+- Section 28 (docs/pc-native-memory.md): with the stretch route on, the loading frame dies of the
+  **DXGI shared-memory budget** (7,435-7,439 MB in use of 7,183 MB; control 3,766 MB), not of host
+  commit: a placed copy is a GPU-visible system heap and is charged there per heap. Section 25's 33
+  whole-window heaps (216-246 MB) reached the world; thousands of per-ask heaps do not. Also fixed
+  the placed-copy registry's flat-list scan (now filed by 4 MiB cells) - it made the loading frame
+  8.7-11.8 s against 16-29 ms - and added `VICTORY_INPLACE_STRETCH_KB` (min stretch; 1 MiB gives
+  666 windows/1,592 MB but the shared wall remains). Next: measure the shared budget per placed
+  heap; if no placement budget keeps it under, the Direct class stays a large-window exception here
+  and phase 4 (sparse pre-state) is the project, since it does not spend the shared budget.
+- Note: the ~19 GB of "committed bytes" that appear idle on this machine after crashed runs are real
+  to Windows but not to any process (process private bytes total ~4.5 GB); a GPU device restart (with
+  admin) did not free them. Runs during that state die at startup; wait until perfinfo's
+  commit_total falls back to ~7 GB before measuring.
