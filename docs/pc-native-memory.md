@@ -839,6 +839,18 @@ Phases, each a commit of its own:
    adds `VICTORY_READ_CHUNK_KB` (64 KiB by default; 4 = a page a time, as before) to batch the
    refresh's own reads, and the read counter to find the other hot sites; batching the refresh alone
    does not move the frame line, so per-site counters and the remaining sites are the next step.
+
+**Read attribution (2026-11-30, `VICTORY_READ_STAT=1`, a world frame).** 124,000-158,000 title reads a
+frame, 368-424 MB at 2.7-3.0 KB a call. By the instrumented site: `copy-card` (the refresh's whole-range
+path for carded copies) 1,536-1,750 calls / 84-94 MB (54 KB a call), `copy-memory` (PC-memory copies)
+1,316-1,512 / 72-93 MB, `landed` ~1,000 / 8-11 MB, `under-writes` 279-566 / 5-8 MB, `refresh`
+(the chunked `take`) 12-14 calls / 0.1 MB - because `VICTORY_SEND_CHANGED` is off by default, a carded
+refresh takes the whole-range `copy()` path, so the exact-diff read is not in the run at all. The
+instrumented shadow sites account for about half the bytes and under 5 % of the calls: the rest is
+read elsewhere - title textures, command/queue/descriptor parsing, arena bring-ups (about 60 call
+sites). The next two measurements are then free or nearly so: (a) A/B `VICTORY_SEND_CHANGED=1`
+(exact word diffs against the CPU side instead of whole-range refresh and send; no code change), and
+(b) size-bucket counters on `host::read` to name the sites behind the 96 % of calls.
 4. *One host buffer, re-scoped*: the CPU side becomes the chosen pre-state holder rather than null;
    `Card::staging`, the file arena and the mirror accounting are replaced by it, and the audit's list of
    sites is updated with what each one reads after the change. The ledger keeps the copy classes it

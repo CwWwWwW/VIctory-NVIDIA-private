@@ -4512,6 +4512,49 @@ pub(crate) fn read_chunk_kb() -> usize {
     read_chunk() >> 10
 }
 
+/// Title reads by call site, since the last frame line (`VICTORY_READ_STAT=1`): calls and
+/// bytes. The refresh, the landings and the merges each read title memory their own way; this
+/// is where the 75,000-235,000 reads a frame are attributed.
+pub(crate) static READ_SITES: [[std::sync::atomic::AtomicU64; 2]; 9] =
+    [const { [const { std::sync::atomic::AtomicU64::new(0) }; 2] }; 9];
+
+/// [`READ_SITES`]'s sites, in the frame line's order.
+pub(crate) const READ_SITE_NAMES: [&str; 9] = [
+    "refresh",
+    "landed",
+    "copy-card",
+    "copy-memory",
+    "under-writes",
+    "card-merge",
+    "relay-merge",
+    "copy-back",
+    "land-back",
+];
+pub(crate) const READ_SITE_REFRESH: usize = 0;
+pub(crate) const READ_SITE_LANDED: usize = 1;
+pub(crate) const READ_SITE_COPY: usize = 2;
+pub(crate) const READ_SITE_UNDER: usize = 4;
+pub(crate) const READ_SITE_CARD_MERGE: usize = 5;
+pub(crate) const READ_SITE_RELAY_MERGE: usize = 6;
+pub(crate) const READ_SITE_COPY_BACK: usize = 7;
+pub(crate) const READ_SITE_LAND_BACK: usize = 8;
+
+/// [`READ_SITE_COPY`] of a copy outside the card's memory (its CPU side is the only side).
+pub(crate) const READ_SITE_COPY_MEMORY: usize = 3;
+
+/// Counts one title read of `len` bytes at `site` (nothing when `VICTORY_READ_STAT` is off).
+pub(crate) fn read_site(site: usize, len: usize) {
+    if crate::host::read_stat() {
+        READ_SITES[site][0].fetch_add(1, Ordering::Relaxed);
+        READ_SITES[site][1].fetch_add(len as u64, Ordering::Relaxed);
+    }
+}
+
+/// [`READ_SITES`], taken.
+pub(crate) fn read_site_stats() -> [[u64; 2]; 9] {
+    std::array::from_fn(|i| [READ_SITES[i][0].swap(0, Ordering::Relaxed), READ_SITES[i][1].swap(0, Ordering::Relaxed)])
+}
+
 /// Since the last frame-rate line, of pages taken into copies in the
 /// card's memory ([`send_changed`]): bytes compared, those of pages that
 /// held the same, bytes to go up, and the runs they are.
@@ -6218,7 +6261,10 @@ impl Shadow {
                 // writes it.
                 let host = unsafe { std::slice::from_raw_parts_mut(self.data.add(at), n) };
                 let old = &before[at - from..at - from + n];
-                let read = |first: usize, title: &mut [u8]| crate::host::read_into((start + at + first) as *const u8, title);
+                let read = |first: usize, title: &mut [u8]| {
+                    read_site(READ_SITE_COPY_BACK, title.len());
+                    crate::host::read_into((start + at + first) as *const u8, title)
+                };
                 let Some((first, n)) = back_piece(host, old, &mut title, &mut mask, &mut runs, read) else {
                     continue;
                 };
@@ -6313,6 +6359,7 @@ impl Shadow {
         title.resize(n, 0);
         // Title memory not there: looked at again when the next flight
         // that declared the range lands (the snapshot stays as it is).
+        read_site(READ_SITE_LAND_BACK, n);
         if !crate::host::read_into((start + at) as *const u8, title) {
             return 0;
         }
@@ -6735,6 +6782,7 @@ impl Shadow {
         TITLE.with_borrow_mut(|title| {
             title.resize(PAGE, 0);
             let title = &mut title[..n];
+            read_site(READ_SITE_UNDER, n);
             if !crate::host::read_into(lo as *const u8, title) {
                 return Ok(None);
             }
@@ -7253,6 +7301,7 @@ impl Shadow {
                 title.resize(to - from, 0);
                 // (Pages that are not there read as zeros.)
                 crate::host::copy_mapped(title.as_mut_ptr(), from as *const u8, to - from, false);
+                read_site(READ_SITE_LANDED, to - from);
                 let mut at = from;
                 while at < to {
                     let next = ((at / KERNEL_PAGE + 1) * KERNEL_PAGE).min(to);
@@ -7301,6 +7350,7 @@ impl Shadow {
                 let n = (chunk - at % chunk).min(to - at);
                 // (Pages that are not there read as zeros.)
                 crate::host::copy_mapped(title.as_mut_ptr(), at as *const u8, n, false);
+                read_site(READ_SITE_REFRESH, n);
                 let mut page = at;
                 while page < at + n {
                     let page_len = (PAGE - page % PAGE).min(at + n - page);
@@ -7352,10 +7402,12 @@ impl Shadow {
                 let was = self.card_held(a, b - a);
                 // SAFETY: inside the mapping, as above.
                 crate::host::copy_mapped(unsafe { self.data.add(a) }, (start + a) as *const u8, b - a, false);
+                read_site(if self.card.is_some() { READ_SITE_COPY } else { READ_SITE_COPY_MEMORY }, b - a);
                 crate::host::upcheck::note(self.id, a, &was, &self.card_held(a, b - a));
             });
         } else {
             crate::host::copy_mapped(at, from as *const u8, to - from, false);
+            read_site(if self.card.is_some() { READ_SITE_COPY } else { READ_SITE_COPY_MEMORY }, to - from);
         }
         // After the bytes are in: a snapshot taken meanwhile is not current.
         self.changed(from - start, to - start);
@@ -7629,6 +7681,7 @@ impl Shadow {
         title.clear();
         title.resize(n, 0);
         let mut written = 0;
+        read_site(READ_SITE_CARD_MERGE, n);
         if crate::host::read_into((start + at) as *const u8, title) {
             // The stretch as read: what the card did not change is the
             // title's, and may have been written again since.
@@ -7708,6 +7761,7 @@ impl Shadow {
         };
         title.clear();
         title.resize(n, 0);
+        read_site(READ_SITE_RELAY_MERGE, n);
         let mapped = crate::host::read_into((start + at) as *const u8, title);
         let was = title.clone();
         let mut changed = false;

@@ -13137,7 +13137,7 @@ pub(crate) fn read_there(src: *const u8, dst: &mut [u8]) -> usize {
 /// refresh makes is what `VICTORY_READ_CHUNK_KB` sets.
 pub(crate) static READ_STAT: [std::sync::atomic::AtomicU64; 2] = [const { std::sync::atomic::AtomicU64::new(0) }; 2];
 
-fn read_stat() -> bool {
+pub(crate) fn read_stat() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| std::env::var_os("VICTORY_READ_STAT").is_some_and(|v| v == "1"))
 }
@@ -14425,6 +14425,19 @@ impl Meter {
                         reads[1] as f64 / 1e3 / reads[0] as f64,
                         crate::shadow::read_chunk_kb()
                     );
+                }
+            }
+            if crate::host::read_stat() {
+                let sites = crate::shadow::read_site_stats();
+                let total: u64 = sites.iter().map(|s| s[0]).sum();
+                if total > 0 {
+                    let parts: Vec<String> = sites
+                        .iter()
+                        .zip(crate::shadow::READ_SITE_NAMES)
+                        .filter(|(s, _)| s[0] > 0)
+                        .map(|(s, name)| format!("{name} {:.0} calls {:.1} MB ({:.1} KB/call)", s[0] as f64 / frames, s[1] as f64 / 1e6 / frames, s[1] as f64 / 1e3 / s[0] as f64))
+                        .collect();
+                    tracing::info!("title reads by site (VICTORY_READ_STAT=1): {}", parts.join("; "));
                 }
             }
             if crate::shadow::pre_state_census_on() {
