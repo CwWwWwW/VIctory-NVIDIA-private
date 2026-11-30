@@ -2259,3 +2259,31 @@ than at a cache of ours. The next measurement should be a differential that shri
 population* itself - for example a run that never makes host copies for textures the title never
 samples (`VICTORY_LAZY_TEXTURES`-style eager off already the default; the lazy-twin and placed-texture
 paths are the ones to count by class) - before another trimming policy is written.
+
+## 55. The host textures are VRAM, not host memory - and the host private figure is the driver's
+
+The live split by heap class settles what section 54 could not: the host textures (the ~36 thousand
+resources `HostTexture` keeps) are almost all **device-local**. At world+55 s, one run: 36,438 host
+textures / 3,953 MB, of them **device-local 36,132 (3,953 MB)** and only 306 of another class
+(0 MB); 3,296 MB of them filled from title memory. So they are the card's memory, counted in the
+local DXGI budget (6.1-6.7 GB of 6.9-7.1 GB in these runs), and **they are not part of the 12 GB of
+host-address private memory at all**. The same split is in the ledger line now (by class, beside the
+filled figure).
+
+That also explains the eviction arms of section 54: freeing host textures cannot lower the host's
+private bytes because their bytes never were host private. What the ~130 KB per live resource is,
+then, is the **D3D12 driver's own working memory per resource** - page tables, descriptor and
+allocation bookkeeping, command and heap metadata - which the driver keeps per live object and does
+not hand back to the process when the object goes (the old-mapped arms freed 7-9 thousand textures
+and the host private did not fall; the local VRAM usage did not clearly fall either, within the
++/-400 MB run scatter: 6,132 / 6,555 MB against 6,281 MB base).
+
+**So the 12 GB is a function of the resource *count*, and the only way to reduce it is to make
+fewer D3D12 objects** - not to trim a cache. Where the count comes from: 36 thousand host textures
+(the lazy host copy of every title texture used at least once), about 5-11 thousand shadow copy
+buffers, the pool's placed resources, the descriptor heaps and the command machinery. The
+architectural questions that follow are the next project, not a policy: can host textures live in
+fewer, placer-shared resources (the pool already places some into shared heaps)? Can title textures
+that are aliases of one another share one host texture? Can the copy machinery's per-window buffers
+share a heap (placed) instead of one committed resource each? Each is measurable with the class
+split and the census; each reduces the object count, which is the figure the host private tracks.

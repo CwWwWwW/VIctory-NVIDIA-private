@@ -558,10 +558,23 @@ has its fallback (design section 22), and the decisions replay in unit tests wit
   it is the D3D12 driver's retained working memory for the title's many resources (about 30 thousand
   host textures and thousands of placed resources) - the next measurement must shrink the resource
   *population* by class (lazy twins, placed textures) rather than trim a cache. Suite 962/0/59.
-- Next, in order: (1) count the title-facing resources by class (lazy twins, placed textures, host
-  copies) and find which population setting moves host-address private; then a differential that
-  shrinks the population itself rather than a cache - only then another trimming policy; (2) the
-  quiet-machine confirmation of the 64 KiB default and of the reuse policy (frame figures against
-  6.4-6.9 thousand windows); (3) the sparse pair repeated for the one device removal, and the
-  net-memory A/B repeated if the class is ever made to place more again; (4) same-stage comparisons,
-  failure counting and small revertible commits; no default is left on this laptop's numbers alone.
+- Round 53 (2026-12-02): the host textures' class split (design section 55). The ledger now prints
+  the live host textures by the class of their heap. At world+55 s: 36,438 host textures / 3,953 MB,
+  of them device-local 36,132 (3,953 MB), other classes 306 (0 MB), 3,296 MB filled from title
+  memory. So the host textures are the card's memory (local DXGI 6.1-6.7 GB of 6.9-7.1 in these
+  runs), not host memory; the 12 GB of host-address private is the **D3D12 driver's working memory per
+  live resource**, which the old-mapped eviction of section 54 freed 7-9 thousand of without the host
+  private falling (nor local VRAM clearly: 6,132 / 6,555 MB against 6,281, within the scatter). The
+  only way to reduce it is to make fewer D3D12 objects: 36 thousand host textures, 5-11 thousand
+  shadow buffers, the pool's placed resources, descriptor and command machinery. The next project is
+  architectural, not a trimming policy: host textures in fewer placed resources (the pool already
+  places some into shared heaps), title textures that are aliases sharing one host texture, the copy
+  machinery's per-window buffers in placed heaps - each measurable with the class split and the
+  census, each reducing the object count the host private tracks. Suite 962/0/59.
+- Next, in order: (1) the object-count project: pick one population (host textures via shared placed
+  heaps first, since they are 36 thousand of the count), implement it behind a switch, and measure the
+  class split's count and the host private together; (2) the quiet-machine confirmation of the 64 KiB
+  default and of the reuse policy (frame figures against 6.4-6.9 thousand windows); (3) the sparse
+  pair repeated for the one device removal, and the net-memory A/B repeated if the class is ever made
+  to place more again; (4) same-stage comparisons, failure counting and small revertible commits; no
+  default is left on this laptop's numbers alone.

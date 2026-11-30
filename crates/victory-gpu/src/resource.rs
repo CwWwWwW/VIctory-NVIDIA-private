@@ -1318,6 +1318,8 @@ struct Resource {
 pub(crate) struct HostTexture {
     pub(crate) texture: windows::Win32::Graphics::Direct3D12::ID3D12Resource,
     pub(crate) state: std::sync::atomic::AtomicU32,
+    /// The class of the heap it was made in (the memory line's live split).
+    class: crate::residency::HeapClass,
     /// The bytes the host gives it.
     bytes: u64,
     /// Whether its contents come from title memory ([`fills`]): counted in
@@ -3914,11 +3916,14 @@ impl HostTexture {
         let bytes = host_bytes(&texture);
         // SAFETY: a live texture.
         let flags = unsafe { texture.GetDesc() }.Flags.0 as u32;
+        let class = crate::residency::class_of(&texture);
         HOST_TEXTURES[0].fetch_add(1, Relaxed);
         HOST_TEXTURES[1].fetch_add(bytes, Relaxed);
+        crate::residency::texture_made(class, bytes);
         HostTexture {
             texture,
             state: std::sync::atomic::AtomicU32::new(state),
+            class,
             bytes,
             filled: false,
             tiled: None,
@@ -3943,9 +3948,12 @@ impl HostTexture {
         HOST_TEXTURES[0].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         // SAFETY: a live texture.
         let flags = unsafe { texture.GetDesc() }.Flags.0 as u32;
+        let class = crate::residency::class_of(&texture);
+        crate::residency::texture_made(class, 0);
         HostTexture {
             texture,
             state: std::sync::atomic::AtomicU32::new(state),
+            class,
             bytes: 0,
             filled: false,
             tiled: None,
@@ -3969,9 +3977,12 @@ impl HostTexture {
         HOST_TEXTURES[0].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         // SAFETY: a live texture.
         let flags = unsafe { texture.GetDesc() }.Flags.0 as u32;
+        let class = crate::residency::class_of(&texture);
+        crate::residency::texture_made(class, 0);
         HostTexture {
             texture,
             state: std::sync::atomic::AtomicU32::new(state),
+            class,
             bytes: 0,
             filled: false,
             tiled: Some(tiled),
@@ -3992,6 +4003,7 @@ impl Drop for HostTexture {
         use std::sync::atomic::Ordering::Relaxed;
         HOST_TEXTURES[0].fetch_sub(1, Relaxed);
         HOST_TEXTURES[1].fetch_sub(self.bytes, Relaxed);
+        crate::residency::texture_gone(self.class, self.bytes);
         if self.filled {
             KINDS[0].fetch_sub(1, Relaxed);
             KINDS[1].fetch_sub(self.bytes, Relaxed);

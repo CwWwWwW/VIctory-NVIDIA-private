@@ -465,6 +465,31 @@ impl HeapClass {
 /// Buffers made since the start, as (count, bytes), by the class the API reports.
 static MADE_BY_CLASS: [[AtomicU64; 2]; CLASSES] = [const { [const { AtomicU64::new(0) }; 2] }; CLASSES];
 
+/// Host textures alive by the class of the heap they were made in (count, bytes): the live split
+/// the memory line prints beside the cumulative made-since-start figures (design section 55).
+static TEXTURES_BY_CLASS: [[AtomicU64; 2]; CLASSES] = [const { [const { AtomicU64::new(0) }; 2] }; CLASSES];
+
+/// A host texture of `bytes` was made in `class`'s heap (`HostTexture`'s constructors).
+pub(crate) fn texture_made(class: HeapClass, bytes: u64) {
+    let [count, total] = &TEXTURES_BY_CLASS[class.index()];
+    count.fetch_add(1, Ordering::Relaxed);
+    total.fetch_add(bytes, Ordering::Relaxed);
+}
+
+/// That host texture went (`HostTexture`'s drop).
+pub(crate) fn texture_gone(class: HeapClass, bytes: u64) {
+    let [count, total] = &TEXTURES_BY_CLASS[class.index()];
+    count.fetch_sub(1, Ordering::Relaxed);
+    total.fetch_sub(bytes, Ordering::Relaxed);
+}
+
+/// The live host textures by class, as the memory line prints them.
+pub(crate) fn textures_by_class() -> [[u64; 2]; CLASSES] {
+    std::array::from_fn(|i| {
+        [TEXTURES_BY_CLASS[i][0].load(Ordering::Relaxed), TEXTURES_BY_CLASS[i][1].load(Ordering::Relaxed)]
+    })
+}
+
 fn class_of_properties(props: &D3D12_HEAP_PROPERTIES) -> HeapClass {
     if props.Type == D3D12_HEAP_TYPE_DEFAULT {
         HeapClass::DeviceLocal

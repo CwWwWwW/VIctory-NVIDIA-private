@@ -14599,8 +14599,19 @@ impl Meter {
                 // The live host ledger at the stage the line is read at: the subsystem populations beside
                 // each other, so the next memory decision has a figure for each instead of a total.
                 let (resident, committed) = panel::process_memory();
+                // The live host textures by the class of their heap: the split the cumulative
+                // made-since-start figures cannot give (design section 55).
+                let tex = crate::residency::textures_by_class();
+                let names = ["device-local", "CPU-visible", "staging", "readback", "mapped VRAM", "other"];
+                let tex_line: Vec<String> = tex
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, c)| c[0] > 0)
+                    .map(|(i, c)| format!("{} {} ({} MB)", names[i], c[0], c[1] >> 20))
+                    .collect();
+                let tex_line = tex_line.join(", ");
                 tracing::info!(
-                    "host ledger now: title copies in the PC's memory {} MB (windows {} MB), mirrors {} MB (arena {} + shared {} + private {}), host textures alive {} ({} MB, of them {} MB filled from title memory), texture staging alive {} MB, card-side copies {} MB, direct placements {} MB; the process: {} MB resident, {} MB committed",
+                    "host ledger now: title copies in the PC's memory {} MB (windows {} MB), mirrors {} MB (arena {} + shared {} + private {}), host textures alive {} ({} MB, of them {} MB filled from title memory; by class: {}), texture staging alive {} MB, card-side copies {} MB, direct placements {} MB; the process: {} MB resident, {} MB committed",
                     crate::residency::fallback_live_bytes() >> 20,
                     windows[1] >> 20,
                     (arena + crate::shadow::MIRROR_SHARED_BYTES.load(AtomicOrdering::Relaxed) + crate::shadow::PRIVATE_CPU_BYTES.load(AtomicOrdering::Relaxed)) >> 20,
@@ -14610,6 +14621,7 @@ impl Meter {
                     crate::resource::HOST_TEXTURES[0].load(AtomicOrdering::Relaxed),
                     crate::resource::HOST_TEXTURES[1].load(AtomicOrdering::Relaxed) >> 20,
                     crate::resource::KINDS[1].load(AtomicOrdering::Relaxed) >> 20,
+                    tex_line,
                     crate::texture::live_staging_bytes() >> 20,
                     card[8] >> 20,
                     crate::residency::direct_live_bytes() >> 20,
