@@ -586,10 +586,21 @@ has its fallback (design section 22), and the decisions replay in unit tests wit
   fixes four runs prepared **60-77 ms** (median), the class keeps its memory benefit and the sparse
   holder its behavior. Documented lesson: read the breakdown's preparing/copies/textures medians over a
   stage, not fps alone. Suite 962/0/59.
-- Next, in order: (1) re-run the perf review of the defaults that were decided on fps beside memory
-  (64 KiB grid, reuse, tails, direct class) with the fixed build and median preparing time as the
-  figure; (2) the object-count project: one population (host textures via shared placed heaps first,
-  since they are 36 thousand of the count) behind a switch, measured by the class split's count and
-  the host private together; (3) the sparse pair repeated for the one device removal, and the
-  net-memory A/B repeated if the class is ever made to place more again; (4) same-stage comparisons,
-  failure counting and small revertible commits; no default is left on this laptop's numbers alone.
+- Round 55 (2026-12-02): the window grid's default back to 256 KiB (design section 57; section 50 is
+  annotated as superseded, kept as history). With section 56's send fix, the frame line's median
+  preparing time where fps could not resolve it: 64 KiB prepared 179 and 357 ms a frame in two runs
+  for 930 / 965 MB of copies in the PC's memory; 256 KiB 51 ms for 1,257 MB (windows 3,292 / 1,439
+  MB); 512 KiB 53 ms for 1,313 MB; 1 MiB 105 ms for 2,087 MB; 4 MiB 68 ms for 4,705 MB (60 s of
+  world, world+15..65 s medians). 64 KiB with reuse off prepared 52 ms: the expensive combination is
+  the fine grid *with* the reuse (many overlapping asks refreshing very small windows). The default
+  is 256 KiB again; grid()'s default and its test moved back, the window() doc comment records the
+  full 4 MiB -> 256 KiB -> 64 KiB -> 256 KiB history. No-switch verification run: world, 0 failures,
+  median preparing 82 ms, windows 4,358 / 1,849 MB, copies 1,437 MB. Suite 962/0/59.
+- Next, in order: (1) the same preparing-time review of the other fps-informed defaults: the reuse
+  itself (on/off), the tails (opt-in), the direct class (on by default) and the no-mirror class's
+  remaining paths, all with median preparing time and memory together; (2) the object-count project:
+  one population (host textures via shared placed heaps first, since they are 36 thousand of the
+  count) behind a switch, measured by the class split's count and the host private together; (3) the
+  sparse pair repeated for the one device removal, and the net-memory A/B repeated if the class is
+  ever made to place more again; (4) same-stage comparisons, failure counting and small revertible
+  commits; no default is left on this laptop's numbers alone.

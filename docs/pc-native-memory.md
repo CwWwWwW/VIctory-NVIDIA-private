@@ -2077,6 +2077,10 @@ instead of guessed. That is the next round's first measurement; the title's own 
 (4 sections, 4,679 MB reserved) are not the layer's to change, and the card-side copies are VRAM,
 where the local budget (6.7 of 7.1 GB at the world) is the one to watch.
 
+> **Superseded (kept as history):** the 64 KiB default recorded in section 50 was measured
+> against a preparation cost that section 56 later found and fixed; section 57's measurement put the
+> default back at 256 KiB. The 64 KiB numbers here stay as the record.
+
 ## 50. The 64 KiB grid is the default: the reuse-era measurement
 
 **What was changed.** The window grid of section 46 (asks with a length; the default went 4 MiB ->
@@ -2325,3 +2329,38 @@ reuse, direct class, sparse opt-in) were taken on memory figures that are stable
 frame figures quoted beside them are not, and the class's preparation regression sat under them for
 ten rounds. The lesson is in the frame line already: read the breakdown's own numbers (preparing,
 copies, textures) with medians over a stage, not fps alone.
+
+## 57. The window grid goes back to 256 KiB: with the sends fixed, the preparing time decides
+
+**What was changed.** Section 50 made the default window grid 64 KiB on a memory-versus-fps table
+whose fps could not resolve the difference. Section 56 then found and fixed the preparation-time
+regression that had hidden the cost of the window policy (class copies were sending from title memory
+after promotion; the title reads they still make are now batched), and this round read the frame
+line's **median preparing time** where the fps had been. Five grids, same build and stage (60 s of
+world, world+15..65 s medians; the 64 KiB arm ran twice):
+
+| grid (reuse on) | median preparing | median fps | windows alive | copies in the PC's memory |
+|---|---|---|---|---|
+| **64 KiB** | **179 / 357 ms** | 6.9 / 2.0 | 6,803 / 7,048 | 930 / 965 MB |
+| **256 KiB** | **51 ms** | 9.6 | 3,292 | 1,257 MB |
+| 512 KiB | 53 ms | 9.0 | 2,454 | 1,313 MB |
+| 1 MiB | 105 ms | 6.4 | 1,925 | 2,087 MB |
+| 4 MiB | 68 ms | 12.0 | 849 | 4,705 MB |
+| 64 KiB, reuse off | 52 ms | 6.2 | 8,680 | 2,542 MB |
+
+The 64 KiB grid's 300 MB of copies cost **128-306 ms a frame** against the 256 KiB grid, and no other
+grid is both cheap and small: 512 KiB is one more copy-megabyte per 2 ms, 1 MiB prepares in 105 ms and
+holds 830 MB more, 4 MiB is the fast but 4.7 GB one. The default is **256 KiB** again. The failure
+mode is worth recording: 64 KiB *with the reuse* is the expensive combination (the same grid with
+reuse off prepares in 52 ms) - the reuse serves many overlapping asks through very small windows and
+the same window is refreshed for each of them; a fine grid must not be taken on memory alone when the
+reuse is on.
+
+**Dependents.** `grid()`'s default and its test moved back; the `window()` doc comment records the
+full 4 MiB -> 256 KiB -> 64 KiB -> 256 KiB history and the measurements. Section 50 is superseded by
+this section and kept (with its own numbers); section 46's 256 KiB choice returns with new evidence
+rather than by undoing a mistake. `VICTORY_WINDOW_KB` still names any power of two from 64 KiB to
+4 MiB for other hosts and for the fine-grid measurements.
+
+**Verification.** The no-switch default run after the change: world reached, 0 failures, median
+preparing 82 ms, median fps 6.3, windows 4,358 / 1,849 MB, copies in the PC's memory 1,437 MB.
