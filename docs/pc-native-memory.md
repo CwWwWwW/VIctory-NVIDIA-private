@@ -1270,3 +1270,37 @@ makes the loading frame less reliable on the memory wall. The class stays behind
 the measured exception sections 25/30 describe; the next project on this machine remains phase 4
 (the sparse pre-state), which reduces host memory and copy machinery without spending either GPU
 budget. The two arms' logs are kept (run-ab-off, run-ab-on; run-region16b for the placed world).
+
+## 32. Windows on the card, measured properly: no gain in play, no default change
+
+The windows-on-the-card default for small hosts (`default_window_card_mb`, 0 below an 8 GiB budget)
+looked like the one clear win the earlier rounds had missed: with `VICTORY_CARD_WINDOWS_MB=512` a run
+reached 15.7-18.0 fps at 4,473 draws with 257-337 MB of title reads a frame, against 3.3-8.0 fps at
+1,326-3,683 draws and 628-1,055 MB in a run without it. But the two runs were not at the same point of
+the title's sequence - one was still in the opening cutscene when it was sampled, the other had
+reached play. Measured again, both arms through the same gameplay scene:
+
+| | windows on the card (512 MiB) | windows in the PC's memory (0) |
+|---|---|---|
+| play frames, draws | 4,382-4,446 | 4,626-4,862 |
+| fps / frame | 12.5-17.7 fps, 56-80 ms | 15.1-17.6 fps, 57-66 ms |
+| copies phase | 16.2-22.1 ms for 39.2-44.1 MB | 19.0-23.1 ms for 41.4-51.2 MB |
+| title reads | 340-400 MB a frame | 331-376 MB a frame |
+| local budget in use | 7,050 / 7,090-7,142 MB | (the control run's samples) 6,985-7,000 MB range |
+| shared in use | 5,778 / 7,183 MB | similar |
+| failures | none | none |
+
+**No gain in play**, and the earlier apparent 5x was the scene. The candidate default is therefore
+not taken: `default_window_card_mb` keeps 0 below 8 GiB (the change was made and reverted in the
+same round), and `VICTORY_CARD_WINDOWS_MB` stays as the switch for hosts and experiments where the
+card has room. The band 0 was not conservatism after all: on this card the windows' reads from the
+PC's memory are not what the frame time waits on.
+
+What the run did show is how close both arms are to the card's own line: the local budget sat at
+6,985-7,050 MB of 7,090-7,142 MB, and `window_line` is what keeps the textures' and targets' room
+while windows are on the card. That is the state of this 16 GB machine in play, with every long run
+ending at a wall (commit or the card's line); the windows-on-card question is settled as a
+non-change, not as a feature.
+
+The earlier arms' logs are kept (run-wc-on, run-wc-off2 for the cutscene mismatch; run-default-new
+and run-wc-ctl for the controlled comparison).

@@ -200,3 +200,12 @@ has its fallback (design section 22), and the decisions replay in unit tests wit
   the world. **Decision: not made the default** - its cost lands on the budget the machine runs out
   of, and the copies phase does not improve. The class stays opt-in; next project is phase 4 (sparse
   pre-state), which spends neither GPU budget.
+
+- Section 32 (docs/pc-native-memory.md): windows on the card for small hosts looked like a 5x win
+  until the arms were compared at the same point: in the same gameplay scene 512 MiB of windows on
+  the card gave 12.5-17.7 fps at 4,382-4,446 draws and 340-400 MB reads a frame against 15.1-17.6
+  fps at 4,626-4,862 draws and 331-376 MB with windows in the PC's memory - **no gain**. The
+  candidate default was made and reverted in the round; `default_window_card_mb` stays 0 below
+  8 GiB and `VICTORY_CARD_WINDOWS_MB` remains the switch. The earlier "win" was a cutscene/gameplay
+  mismatch. Both arms' local budget was at 6,985-7,050 of ~7,100 MB - the card's line is the wall in
+  play on this machine.
