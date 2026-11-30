@@ -63,10 +63,17 @@ acceptance tests stay unmodified and the change is A/B-able without risking corr
    `shadow::pre_state_tests` harness (dense holder bytes; the three-way rule through the seam); no
    behaviour change, suite 951/0/57;
 3. Phase 3 first (the phase-4 audit's entry criteria: the send path must read title memory and
-   write the reference before the dense mirror can go): 3.1 read-only carded copies send from title
-   (`VICTORY_SEND_TITLE`, one-commit rollback "0"), 3.2 the send writes the reference and the
-   refresh stops writing it (`VICTORY_SEND_REF`), 3.3/3.4 as docs/research/sends-from-title-memory.md
-   section 8 stages them; title A/B per stage;
+   write the reference before the dense mirror can go). **3.1 was tried and withdrawn (2026-11-30):**
+   the ReadOnly class was over-broad (1,122 of 3,322 classed copies had to be promoted within two
+   minutes), a reference-less refresh can only send page extents, and the A/B showed no copy-phase
+   gain (docs section 21 phase 3; docs/research/sends-from-title-memory.md status note). Keeping the
+   reference for every copy stands; 3.2 (the send writes the reference) is still open but its saving
+   is a few ms. **The measured lever is now the title read:** a world frame makes
+   75,000-235,000 `read()` calls (180-680 MB at 2.5-3.4 KB a call) - the per-4 KiB reads of the
+   refresh, `merge_under_writes` and the merges. `VICTORY_READ_STAT=1` counts them and
+   `VICTORY_READ_CHUNK_KB` (64 by default, 4 = as before) batches the refresh's own; next is a
+   per-call-site counter to find the others, then batch them (same bytes, fewer calls), title A/B;
+   the rebuild of `merge_under_writes`' per-page read is the likely first one; then 3.2/3.3/3.4;
 4. Then phase 4: S2 the sparse holder behind `VICTORY_PRE_STATE` with the dense per-copy fallback,
    S3 the default flip (one-commit rollback), S4 deletion of the dense mirror for the copies the
    holder covers and the by-address arenas' one-buffer rewrite (they need no pre-state), then

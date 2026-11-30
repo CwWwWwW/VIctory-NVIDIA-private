@@ -13132,9 +13132,31 @@ pub(crate) fn read_there(src: *const u8, dst: &mut [u8]) -> usize {
     got
 }
 
+/// Whether title reads are counted (`VICTORY_READ_STAT=1`): calls and bytes since the last
+/// frame line. One call is one kernel/user transition (or one `safecopy` copy): how many a
+/// refresh makes is what `VICTORY_READ_CHUNK_KB` sets.
+pub(crate) static READ_STAT: [std::sync::atomic::AtomicU64; 2] = [const { std::sync::atomic::AtomicU64::new(0) }; 2];
+
+fn read_stat() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_READ_STAT").is_some_and(|v| v == "1"))
+}
+
+/// [`READ_STAT`], taken: calls and bytes since the last line.
+pub(crate) fn read_stats() -> [u64; 2] {
+    [
+        READ_STAT[0].swap(0, std::sync::atomic::Ordering::Relaxed),
+        READ_STAT[1].swap(0, std::sync::atomic::Ordering::Relaxed),
+    ]
+}
+
 /// Copies `len` bytes from `src` to `dst` unless a source page is not
 /// readable.
 fn read(src: *const u8, dst: *mut u8, len: usize) -> bool {
+    if read_stat() {
+        READ_STAT[0].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        READ_STAT[1].fetch_add(len as u64, std::sync::atomic::Ordering::Relaxed);
+    }
     // Views the runtime keeps in its books alone (`VICTORY_SOFT_VIEWS`) are
     // read from their pages, and stay as they are: no view of the host's is
     // made for our reading. What lies between them is read as before.
@@ -14390,6 +14412,18 @@ impl Meter {
                         declared[3] as f64 / 1e6,
                         declared[3] as f64 * 100.0 / (card[8].max(1) as f64),
                         card[8] >> 20
+                    );
+                }
+            }
+            if crate::host::read_stat() {
+                let reads = crate::host::read_stats();
+                if reads[0] > 0 {
+                    tracing::info!(
+                        "title reads (VICTORY_READ_STAT=1): {} a frame, {:.1} MB, {:.1} KB a call (VICTORY_READ_CHUNK_KB={})",
+                        reads[0] as f64 / frames,
+                        reads[1] as f64 / 1e6 / frames,
+                        reads[1] as f64 / 1e3 / reads[0] as f64,
+                        crate::shadow::read_chunk_kb()
                     );
                 }
             }

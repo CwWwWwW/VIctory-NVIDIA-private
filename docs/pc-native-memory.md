@@ -825,7 +825,20 @@ Phases, each a commit of its own:
 3. *Sends from title memory*: refresh/`take` no longer write a mirror; what a submission sends is read
    from title memory at prepare time (the write-watch ranges), with the ordering rules; the mirror's
    byte source disappears from the send path. (Unchanged by the negative result: the send path needs
-   the sent bytes, not the pre-state.)
+   the sent bytes, not the pre-state.) **Stage 3.1 was tried and withdrawn (2026-11-30)**: a
+   `ReadOnly` class (copies of `!writable` resources send from title, no CPU side, promotion on the
+   first declared write) classed 3,322 of 3,691 copies and **1,122 of them had to be promoted** within
+   two minutes - `Entry.writable == false` does not mean "never written on the card" - and without the
+   CPU side the refresh can only mark page extents dirty, so the class copies' sends read 58-72 MB a
+   frame from title memory instead of the exact changed dwords; PCIe stayed comparable (22-23 MB
+   against 20.1-21.5 MB a frame) and the copy phase did not improve in the two short A/B runs. The
+   design note is docs/research/sends-from-title-memory.md's status note. Keeping the reference for
+   every copy stays; the next lever the measurement named is **the title read itself**:
+   `VICTORY_READ_STAT=1` shows 75,000-235,000 title reads a frame, 180-680 MB a frame at 2.5-3.4 KB a
+   call - the per-4 KiB reads of the refresh, the merge-under-writes path and the merges. This commit
+   adds `VICTORY_READ_CHUNK_KB` (64 KiB by default; 4 = a page a time, as before) to batch the
+   refresh's own reads, and the read counter to find the other hot sites; batching the refresh alone
+   does not move the frame line, so per-site counters and the remaining sites are the next step.
 4. *One host buffer, re-scoped*: the CPU side becomes the chosen pre-state holder rather than null;
    `Card::staging`, the file arena and the mirror accounting are replaced by it, and the audit's list of
    sites is updated with what each one reads after the change. The ledger keeps the copy classes it

@@ -714,3 +714,38 @@ Compatibility consequences:
 - memory.rs: owner_wrote calls 644, 822, 931, 1203; keep_stores 740; by_address use 399/536/604.
 - host/upcheck.rs: 1-22 (premise), note 109, record 155, look 522, card_sides 560.
 - host/place.rs: Placed 233; prepare 261; docs 22-32.
+
+
+---
+
+## Status note (2026-11-30): stage 3.1 tried and withdrawn
+
+Stage 3.1 (ReadOnly class: copies of `!writable` resources send from title memory, the CPU side
+never maintained, promotion on the first declared write) was implemented, unit-tested and A/B'd on
+the test laptop, then withdrawn. The evidence:
+
+- Class premise is weak: 3,322 of the 3,691 carded copies were classed ReadOnly at creation, and
+  **1,122 of them were promoted** to the CPU-side reference (a write was declared for them after
+  all) within the first ~2 minutes. `Entry.writable == false` does not mean "never written on the
+  card": the layer writes such buffers itself (copy destinations and the copy-back machinery), and
+  only the promotion hook kept that correct.
+- Without a CPU-side reference the refresh cannot diff exactly, so a class copy's send carries the
+  whole write-watched extent (pages) instead of the changed dwords: ~58-72 MB a frame were then read
+  from title memory for such copies, against ~20 MB/frame PCIe sent up in the control. PCIe itself
+  stayed comparable (22-23 MB/frame against 20.1-21.5 MB/frame), i.e. the extra read work was not
+  paid for by less traffic.
+- The A/B's copy phase did not improve (copies 17.3-23.4 ms against 9.6-16.0 ms in the two short
+  runs; the scenes were not frame-matched, so only the direction is evidence), and the promotions
+  add whole-copy title reads on the submitting thread.
+- No correctness failure was seen (the suite's merge/landing tests and the class tests passed, the
+  picture was correct, no device removal), but a stage that buys nothing and costs CPU reads and
+  promotion churn does not land, and defaulting it would be a regression.
+
+Conclusion: keep the reference for every carded copy, as the negative result of section 21 says; the
+send-side work of stage 3.2 stays open, but its expected saving is the redundant CPU-side read (a few
+ms), not the elimination of the title read. **The next lever named by the measurements is the title
+read itself**: with `VICTORY_READ_STAT=1` a world frame shows 75,000-235,000 title reads/frame,
+180-680 MB/frame at 2.5-3.4 KB a call - the per-4 KiB reads of the refresh, the merge-under-writes
+path and the merges. `VICTORY_READ_CHUNK_KB` (see the commit that added it) batches the refresh's
+own reads; it does not move the frame line alone because the other per-page read sites dominate, and
+finding them (per-site counters) is the next step.

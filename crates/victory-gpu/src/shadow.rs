@@ -4490,6 +4490,28 @@ fn send_changed() -> bool {
     })
 }
 
+/// How much of title memory a refresh reads a call (`VICTORY_READ_CHUNK_KB`; 64 KiB by
+/// default; 4 = a page a time, as before). One `copy_mapped` is one `ReadProcessMemory`
+/// call, and the refresh reads some 40 MB a frame: a page a call is some 10,000 kernel
+/// calls, a chunk 64 KiB one 640. The pages are looked at one by one inside the chunk, so
+/// what the refresh does with the bytes is unchanged.
+fn read_chunk() -> usize {
+    static CHUNK: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *CHUNK.get_or_init(|| {
+        std::env::var("VICTORY_READ_CHUNK_KB")
+            .ok()
+            .and_then(|v| v.trim().parse::<usize>().ok())
+            .filter(|kb| (4..=1024).contains(kb) && kb.is_power_of_two())
+            .unwrap_or(64)
+            << 10
+    })
+}
+
+/// [`read_chunk`] in KiB, for the frame line.
+pub(crate) fn read_chunk_kb() -> usize {
+    read_chunk() >> 10
+}
+
 /// Since the last frame-rate line, of pages taken into copies in the
 /// card's memory ([`send_changed`]): bytes compared, those of pages that
 /// held the same, bytes to go up, and the runs they are.
@@ -7269,41 +7291,50 @@ impl Shadow {
         };
         let whole = !known && card.before.get().is_none();
         let start = self.start as usize;
+        // One `copy_mapped` is one kernel call: read a chunk at a time and look at the pages
+        // inside it (see [`read_chunk`]).
+        let chunk = read_chunk();
         TITLE.with_borrow_mut(|title| {
-            title.resize(PAGE, 0);
+            title.resize(chunk, 0);
             let mut at = from;
             while at < to {
-                let n = (PAGE - at % PAGE).min(to - at);
-                let title = &mut title[..n];
+                let n = (chunk - at % chunk).min(to - at);
                 // (Pages that are not there read as zeros.)
                 crate::host::copy_mapped(title.as_mut_ptr(), at as *const u8, n, false);
-                // SAFETY: inside the mapping of the copy's CPU side, which
-                // nothing else reads or writes there (the card copies from
-                // it): no shader's range holds it, and the parts of a
-                // refresh lie apart.
-                let held = unsafe { std::slice::from_raw_parts_mut(self.data.add(at - start), n) };
-                let was = crate::host::upcheck::on().then(|| held.to_vec());
-                let runs = if whole {
-                    held.copy_from_slice(title);
-                    self.changed(at - start, at - start + n);
-                    vec![(0, n)]
-                } else {
-                    let runs = word_runs_and_update(at, title, held);
-                    for &(a, len) in &runs {
-                        self.changed(at - start + a, at - start + a + len);
+                let mut page = at;
+                while page < at + n {
+                    let page_len = (PAGE - page % PAGE).min(at + n - page);
+                    let offset = page - at;
+                    let title = &mut title[offset..offset + page_len];
+                    // SAFETY: inside the mapping of the copy's CPU side, which
+                    // nothing else reads or writes there (the card copies from
+                    // it): no shader's range holds it, and the parts of a
+                    // refresh lie apart.
+                    let held = unsafe { std::slice::from_raw_parts_mut(self.data.add(page - start), page_len) };
+                    let was = crate::host::upcheck::on().then(|| held.to_vec());
+                    let runs = if whole {
+                        held.copy_from_slice(title);
+                        self.changed(page - start, page - start + page_len);
+                        vec![(0, page_len)]
+                    } else {
+                        let runs = word_runs_and_update(page, title, held);
+                        for &(a, len) in &runs {
+                            self.changed(page - start + a, page - start + a + len);
+                        }
+                        runs
+                    };
+                    self.card_changed_runs(runs.iter().map(|&(a, len)| (page - start + a, page - start + a + len)));
+                    if let Some(was) = was {
+                        crate::host::upcheck::note(self.id, page - start, &was, held);
                     }
-                    runs
-                };
-                self.card_changed_runs(runs.iter().map(|&(a, len)| (at - start + a, at - start + a + len)));
-                if let Some(was) = was {
-                    crate::host::upcheck::note(self.id, at - start, &was, held);
+                    SEND[0].fetch_add(page_len as u64, Ordering::Relaxed);
+                    if runs.is_empty() {
+                        SEND[1].fetch_add(page_len as u64, Ordering::Relaxed);
+                    }
+                    SEND[2].fetch_add(runs.iter().map(|r| r.1 as u64).sum(), Ordering::Relaxed);
+                    SEND[3].fetch_add(runs.len() as u64, Ordering::Relaxed);
+                    page += page_len;
                 }
-                SEND[0].fetch_add(n as u64, Ordering::Relaxed);
-                if runs.is_empty() {
-                    SEND[1].fetch_add(n as u64, Ordering::Relaxed);
-                }
-                SEND[2].fetch_add(runs.iter().map(|r| r.1 as u64).sum(), Ordering::Relaxed);
-                SEND[3].fetch_add(runs.len() as u64, Ordering::Relaxed);
                 at += n;
             }
         });
