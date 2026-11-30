@@ -773,11 +773,20 @@ Phases, each a commit of its own:
    frames=1160 with take-mode; 13.0-13.3 fps against 11.0-17.3 (the same scene's rate varies that
    much between runs); the copies the same 41-54 MB a frame (13-24 ms); the lands 115-120 against
    134-138 blocks a frame; no device removal in either and the picture correct in the take run
-   (ab-mergeB.png). Next: flipping the default fails six land tests that assert the compare's
-   bookkeeping, so the default flip comes with the test migration (the mandate's rule: tests
-   validate the new intended behaviour, and superseded expectations go). What the compare path's
-   removal then saves is a smaller diff than expected: the merge's title/guard machinery stays and
-   only its reference goes.
+   (ab-mergeB.png). Next: flipping the default fails six tests, and their failure messages say what
+   the migration still needs: (`land::tests`) a piece's parts expect the compare's byte bookkeeping
+   (rounds where the title's bytes and the card's differ outside `skip` - a state take-mode's
+   premise, title == the sent bytes outside `skip`, does not cover); `pieces_land_as_the_merge_one_by_one`
+   the same; `host::refresh_tests::landings_title_writes_and_light_refreshes_at_once` and
+   `land::tests::landings_beside_the_title_and_its_refreshes_lose_nothing` report a title write
+   undone - take-mode reads the title's bytes once into its scratch and stores over them later, so a
+   title thread's write between the read and the store of the same dword is lost, where the old
+   merge's store reads the title at each block; and `host::card_steps` is the tree's known flake.
+   So the default flip needs (a) the land tests re-derived from the new invariant, and (b) a safe
+   per-block read-before-store in take-mode for a title that writes the same dword meanwhile (or a
+   proof that `parts` excludes those writes, as `merge_under_writes`' lock does). Until then the
+   switch is opt-in and the compare path stays; this is the mandate's rule at work (tests validate
+   the new intended behaviour, and a phase that cannot keep the ordering rules does not land).
 3. *Sends from title memory*: refresh/`take` no longer write a mirror; what a submission sends is
    read from title memory at prepare time (the write-watch ranges), with the ordering rules; the
    mirror's byte source disappears from the send path.
