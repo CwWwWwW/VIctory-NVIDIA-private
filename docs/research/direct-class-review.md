@@ -78,12 +78,26 @@ no-switch run is recorded below.
   `HeapCharge` for the private heaps, `heap_room` admission, the 8 MiB centred span, the 15 %
   budget share, and `inplace::heap_charge()` in the texture queue's used figure. The interleaved
   A/B then came back clean (section 3.1) and the default flipped.
-- **The view route opens nothing on this title.** The refusal reason is one counter ('not private
-  memory committed whole or not one section run') for four different causes: the memory is not
-  native-import eligible, its pages are not committed, it is scattered across sections, or it has
-  holes. The counters must be split before the route can be judged; until then it is not known
-  whether the page-pool windows can be placed at all on a real title (the WARP tests place
-  synthetic committed sections, and they do open).
+- **The view route opens nothing on this title, and the split says why (reviewed this round).** The
+  one refusal counter was split into its causes and the title was run with the route on
+  (`VICTORY_INPLACE_VIEW=2`, no committed-section switch): of 1,335 view asks, **959 had holes**
+  (part of the window's address range is not mapped), **250 were in no view of a section at all**,
+  **63 were scattered** across views of different sections, and **0** were not native-import
+  eligible, **0** had uncommitted pages, **0** were refused by the host. So whole-window placement
+  cannot cover the page-pool windows: the window's range is holed or not one run. The counters and
+  the line are kept; the route stays for titles whose windows are one contiguous committed run
+  (the WARP test opens a synthetic one), but the page-pool population needs **composed placement**
+  (several placed parts per copy, one per openable stretch, with the copy's remaining ranges
+  handled as the copy they are) - the next project, and the reassessment's section 24 direction.
+- **A placement is net memory, measured (resolved this round).** The frame line now prints, in one
+  line, the copies alive in the PC's memory and the direct placements beside them. The same stage,
+  three runs: off (`VICTORY_INPLACE=0`) copies alive 4,137-4,145 MB, 0 placed; default (level 3)
+  copies 3,602-3,608 MB with 270 MB placed (41 windows) and 415 MB of region heaps charged to the
+  shared budget; view-route arm copies 3,932-3,944 MB with 250 MB placed. The copies fall by more
+  than the placement adds (535 MB against 270 MB on the default arm, single runs), and the shared
+  budget's highest figure on the default arm was 6,290 MB against the off arm's 6,511 MB: the class
+  is not paying memory for its placements. Repeated A/Bs are still owed before the figure is quoted
+  as a law.
 - **The copies a placement replaces are not counted against the copies the placed windows still
   need**, in the same run. The earlier rounds measured the system-memory copy population growing
   when windows were placed (sections 26-31); that is an accounting question of the placement's
@@ -115,5 +129,9 @@ no-switch run is recorded below.
   region heaps were not counted anywhere, so two on arms went past the shared budget's line and
   failed while the off arms did not. Fixed as section 4 describes; the repeated interleaved A/B is
   clean (section 3.1) and the default is on.
-- The view and section routes remain unjudged on the title: no heap opens, and the refusal reason
-  must be split before they can be reviewed.
+- The view route's refusal split (section 4) says the page-pool windows are holed or outside any
+  section view on this title: whole-window placement cannot cover them, and the project that can is
+  composed placement, not a fix to this route.
+- The net-memory question is answered for this title by the one-line ledger: the copies alive fall
+  by more than the placements add. The method and the figures are in section 4; the repeated A/B is
+  the remaining check.

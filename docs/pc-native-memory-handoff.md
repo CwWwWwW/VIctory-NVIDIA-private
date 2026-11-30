@@ -377,10 +377,23 @@ has its fallback (design section 22), and the decisions replay in unit tests wit
   lines. The earlier on-arm failures (45 and 2 failure lines, shared past the line) are gone with the
   ledger fixed - the attribution was the implementation, as the owner's rule says. Suite 958/0/59
   (two load-sensitive flakes failed once each under the machine's own load and pass alone).
-- Next, in order: (1) the view route: split and count its refusal reasons (native-import eligible /
-  committed / holes / scattered), then judge or remove it; the section-heap route likewise; (2) the
-  copies a placement replaces against the copies placed windows still need, counted in one run, to
-  answer whether a placement is net memory (sections 26-31 saw the copy population grow); (3) the
-  sparse pre-state for the copies the no-mirror class promotes (about 442 MB of dense mirrors alive
-  at the world here), phase 4's H2; (4) same-stage comparisons, failure counting and small
-  revertible commits; no default is left on this laptop's numbers alone.
+- Round 40 (2026-12-01): the view route reviewed and the net memory of a placement measured. The
+  view route's refusals are now split by cause and printed on the in-place line; a run with
+  VICTORY_INPLACE_VIEW=2 on this title turned down 1,335 asks of which 959 had holes, 250 were in no
+  view of a section, 63 were scattered, and none failed for import eligibility, committed pages or
+  the host. Whole-window placement cannot cover the page-pool windows: the next coverage project is
+  composed placement (several placed parts per copy, one per openable stretch), the same direction
+  the reassessment named. The frame line now prints the copies alive in the PC's memory beside the
+  direct placements: off 4,137-4,145 MB of copies and 0 placed; default 3,602-3,608 MB with 270 MB
+  placed (41 windows, 415 MB of region heaps charged); view arm 3,932-3,944 MB with 250 MB placed.
+  The copies fall by more than the placement adds (535 against 270 MB), and the default arm's
+  highest shared figure (6,290 MB) was under the off arm's (6,511 MB): a placement is net memory on
+  this title, single runs, repeated A/B owed. Suite 958/0/59; no default changed this round.
+- Next, in order: (1) composed placement for holed windows: a shadow's coverage becomes parts (one
+  buffer per openable stretch) instead of one buffer, with the draw/binding sites using the part that
+  holds the address and the copy's remaining ranges kept as copies; then the same-stage A/B on the
+  page-pool population (the 3.6-4.1 GB of system copies) with the ledger's heap charge and the net
+  line; (2) the repeated A/B of the net-memory claim above; (3) the sparse pre-state for the copies
+  the no-mirror class promotes (about 442 MB of dense mirrors alive at the world here), phase 4's H2;
+  (4) same-stage comparisons, failure counting and small revertible commits; no default is left on
+  this laptop's numbers alone.

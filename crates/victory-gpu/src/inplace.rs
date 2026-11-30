@@ -239,7 +239,60 @@ pub(crate) fn openability(start: u64, len: u64) -> Openability {
 /// then, since the start: asks turned down because the memory is a view
 /// or not private memory committed whole, because the host refused,
 /// because of [`most`]; and what was let go because its memory changed.
-static STATS: [AtomicU64; 9] = [const { AtomicU64::new(0) }; 9];
+static STATS: [AtomicU64; 10] = [const { AtomicU64::new(0) }; 10];
+
+/// Why the view route turned an ask down, since the start: the view registry's answer, so the
+/// route can be judged (docs/research/direct-class-review.md section 4). The causes are the ones
+/// `native_stretch` and the committed check can refuse for.
+mod view_refused {
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    pub(super) const SCATTERED: usize = 0;
+    pub(super) const HOLES: usize = 1;
+    pub(super) const NO_VIEW: usize = 2;
+    pub(super) const NOT_IMPORTABLE: usize = 3;
+    pub(super) const NOT_COMMITTED: usize = 4;
+    pub(super) const MIXED: usize = 5;
+    pub(super) const HOST: usize = 6;
+    pub(super) const CAUSES: usize = 7;
+
+    static COUNTS: [AtomicU64; CAUSES] = [const { AtomicU64::new(0) }; CAUSES];
+
+    pub(super) fn count(why: usize) {
+        COUNTS[why].fetch_add(1, Ordering::Relaxed);
+    }
+
+    pub(super) fn counts() -> [u64; CAUSES] {
+        std::array::from_fn(|i| COUNTS[i].load(Ordering::Relaxed))
+    }
+}
+
+/// Why `native_stretch` would turn `[at, at + len)` down, by cause.
+fn view_refusal_cause(at: usize, len: usize) -> usize {
+    let v = views();
+    let Some((first, bytes, section, _)) = stretch_in(&v.views, at, len) else {
+        return match cover_in(&v.views, at, len) {
+            Cover::Scattered => view_refused::SCATTERED,
+            Cover::Holes => view_refused::HOLES,
+            Cover::None => view_refused::NO_VIEW,
+            Cover::Run(..) => view_refused::MIXED,
+        };
+    };
+    let Some(identity) = v.identities.get(&first) else {
+        return view_refused::NOT_IMPORTABLE;
+    };
+    if identity.handle != section || !identity.native_importable {
+        return view_refused::NOT_IMPORTABLE;
+    }
+    if v.views.range(first..first.saturating_add(bytes)).any(|(&base, _)| v.identities.get(&base) != Some(identity)) {
+        return view_refused::MIXED;
+    }
+    match v.sections.iter().find(|s| s.0 == section) {
+        Some(s) if s.3 == identity.generation && s.2 => {}
+        _ => return view_refused::NOT_IMPORTABLE,
+    }
+    view_refused::MIXED
+}
 
 /// A buffer placed over title memory, and its heap.
 pub(crate) struct Placed {
@@ -656,6 +709,7 @@ fn region_for_with(device: &ID3D12Device, at: u64, end: u64, on_section: bool) -
     // used. The duplicated handle is alive until the heap is opened: it is the exact section
     // generation the eligibility check was made against.
     let Some(stretch) = native_stretch(at as usize, (end - at) as usize) else {
+        view_refused::count(view_refusal_cause(at as usize, (end - at) as usize));
         return Err((NoDirect::NotOpenable, format!("not one run of one section: {:?}", cover(at as usize, (end - at) as usize))));
     };
     let (run_start, run_bytes, run_offset) = (stretch.first as u64, stretch.bytes as u64, stretch.offset);
@@ -703,11 +757,15 @@ fn region_for_with(device: &ID3D12Device, at: u64, end: u64, on_section: bool) -
         return Err((NoDirect::HostRefused, "no view of the run".to_owned()));
     };
     if !committed(view.base(), area_bytes as usize) {
+        view_refused::count(view_refused::NOT_COMMITTED);
         return Err((NoDirect::NotOpenable, "pages of the run are not committed".to_owned()));
     }
     let heap = match open(device, From::Part(view.base(), area_bytes as usize)) {
         Ok(heap) => heap,
-        Err(e) => return Err((NoDirect::HostRefused, format!("refused by the host: {e}"))),
+        Err(e) => {
+            view_refused::count(view_refused::HOST);
+            return Err((NoDirect::HostRefused, format!("refused by the host: {e}")));
+        }
     };
     let charge = charge_heap(area_bytes);
     regions.push(Region { start: area_start, end: area_end, heap: heap.clone(), charge: charge.clone(), view: Some(view.clone()), base: 0 });
@@ -978,10 +1036,26 @@ fn say() {
     }
     let s: Vec<u64> = STATS.iter().map(|s| s.load(Ordering::Relaxed)).collect();
     let heap_mb = HEAP_CHARGE.load(Ordering::Relaxed) >> 20;
+    let view = view_refused::counts();
+    let views_line = if view.iter().any(|&n| n != 0) {
+        format!(
+            "; the view route turned down: {} scattered, {} with holes, {} in no view of a section, \
+             {} not native-import eligible, {} pages not committed, {} views of mixed generations, {} refused by the host",
+            view[view_refused::SCATTERED],
+            view[view_refused::HOLES],
+            view[view_refused::NO_VIEW],
+            view[view_refused::NOT_IMPORTABLE],
+            view[view_refused::NOT_COMMITTED],
+            view[view_refused::MIXED],
+            view[view_refused::HOST]
+        )
+    } else {
+        String::new()
+    };
     tracing::info!(
         "title memory in place: {} windows {} MB, {} title buffers {} MB (no copy, no refresh, no copy-back); their region heaps charge {} MB of the PC's shared memory; turned down: {} not private memory committed whole or not one section run, \
          {} refused by the host, {} over VICTORY_INPLACE_MB, {} over the room left in the PC's shared memory; \
-         {} let go because their memory changed",
+         {} let go because their memory changed{}",
         s[0],
         s[1] >> 20,
         s[2],
@@ -991,7 +1065,8 @@ fn say() {
         s[5],
         s[6],
         s[8],
-        s[7]
+        s[7],
+        views_line
     );
 }
 

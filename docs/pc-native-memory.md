@@ -1730,14 +1730,27 @@ The class now stays within the budget with its charge visible on both sides of t
 machine's own (the second off arm itself reached 7,439 MB of the 7,183). `VICTORY_INPLACE` defaults
 to 3 from this; a run with no switch at all is recorded below.
 
-**Open (next round, implementation first).** The view route opens no heap on this title even with
-the page pool's sections committed (0 section heaps, 0 heap charge): the refusals are all counted as
-one reason ("not private memory or not one section run") and must be split by cause (native-import
-eligibility, committed pages, holes, scattered) before the route can be judged. The copies the class
-replaces and the copies the placed windows still need must be counted separately, in the same run,
-to answer whether a placement is net memory; the earlier measurements saw the copy population grow
-when windows were placed (sections 26-31) and that is an accounting question of the placement's
-coverage, not of the machine.
+**The view route reviewed: the page-pool windows are holed.** The route's single refusal counter was
+split into its causes (scattered / holes / no view of a section / not native-import eligible / pages
+not committed / mixed generations / the host's refusal) and reported on the in-place line. A run with
+`VICTORY_INPLACE_VIEW=2` on this title: of 1,335 asks the route turned down, **959 had holes** (part
+of the window's range is not mapped), **250 were in no view of a section at all**, **63 were
+scattered**, and none failed for import eligibility, committed pages or the host. Whole-window
+placement therefore cannot cover the page-pool population; the windows are not one contiguous run.
+The route stays for titles whose windows are one committed run (the WARP test opens a synthetic
+one), but the coverage project is **composed placement**: several placed parts per copy, one per
+openable stretch of its range, with the remaining ranges as the copy they are - the reassessment's
+section 24 direction, now with a ledger that makes its budget cost honest.
+
+**A placement is net memory, measured.** The frame line now prints the copies alive in the PC's
+memory beside the direct placements in one line (system-memory GPU sides and refresh machinery
+against windows/title buffers placed and their heap charge). Same stage, three runs: off
+(`VICTORY_INPLACE=0`) 4,137-4,145 MB of copies and 0 placed; default (level 3) 3,602-3,608 MB of
+copies with 270 MB placed (41 windows) and 415 MB of region heaps charged; the view arm 3,932-3,944
+MB of copies with 250 MB placed. The copies fall by more than the placement adds - 535 MB against
+270 MB on the default arm, single runs - and the class's highest shared-budget figure (6,290 MB)
+was under the off arm's (6,511 MB). So the class is not paying memory for what it places; the
+repeated A/B is the remaining check before the figure is quoted as a law.
 
 
 ## 43. Defaults for PC hardware, and the Direct class as the next project

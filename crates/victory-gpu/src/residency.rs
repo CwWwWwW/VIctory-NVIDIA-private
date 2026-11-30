@@ -623,6 +623,11 @@ pub(crate) fn direct_freed(window: bool, bytes: u64) {
 }
 
 /// Bytes of copies alive now that the GPU reaches through the title's own backing.
+/// Directly backed copies alive, as (windows, title buffers), each (count, bytes).
+pub(crate) fn direct_live() -> [(u64, u64); 2] {
+    std::array::from_fn(|i| (DIRECT_LIVE[i][0].load(Ordering::Relaxed), DIRECT_LIVE[i][1].load(Ordering::Relaxed)))
+}
+
 pub(crate) fn direct_live_bytes() -> u64 {
     DIRECT_LIVE.iter().map(|slot| slot[1].load(Ordering::Relaxed)).sum()
 }

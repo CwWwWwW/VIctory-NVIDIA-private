@@ -14555,6 +14555,19 @@ impl Meter {
                     per_frame(5),
                     per_frame(6) / 1e3
                 );
+                // The copies in the PC's memory and the direct placements beside them, in one
+                // figure: what the direct class removes must show as copies not made.
+                let direct = crate::residency::direct_live();
+                tracing::info!(
+                    "copies in the PC's memory (system-memory GPU sides, refresh machinery) alive: {} MB, direct placements alive: {} MB ({} windows {} MB, {} title buffers {} MB), their region heaps charge {} MB",
+                    crate::residency::fallback_live_bytes() >> 20,
+                    crate::residency::direct_live_bytes() >> 20,
+                    direct[0].0,
+                    direct[0].1 >> 20,
+                    direct[1].0,
+                    direct[1].1 >> 20,
+                    crate::inplace::heap_charge() >> 20
+                );
                 let no_mirror = crate::shadow::no_mirror_stats();
                 if no_mirror[0] > 0 || no_mirror[2] > 0 {
                     tracing::info!(
