@@ -9682,14 +9682,24 @@ static TAKEN_OVER_N: AtomicU64 = AtomicU64::new(0);
 pub(crate) static GROWN: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
 
 /// The windows outside any buffer alive, as (count, their bytes, the bytes between the lowest and
-/// highest address ever asked for in each): the copies are for the last figure, the first two say
-/// what the coverage costs. Read by the memory line.
-pub(crate) fn window_stats() -> [u64; 3] {
+/// highest address ever asked for in each, the windows an ask without a length was served by and
+/// their bytes, the windows not asked for in 2 s and 4 frames and their bytes): the copies are for
+/// the asked figure, the last four say what the coverage and the reuse cost. Read by the memory line.
+pub(crate) fn window_stats() -> [u64; 7] {
     let map = LOOSE.read().unwrap_or_else(|e| e.into_inner());
     let mut count = 0u64;
     let mut bytes = 0u64;
     let mut asked = 0u64;
+    let mut unsized_count = 0u64;
+    let mut unsized_bytes = 0u64;
+    let mut stale_count = 0u64;
+    let mut stale_bytes = 0u64;
+    // A window can stand under several keys (holder moves, tails): count each copy once.
+    let mut seen = std::collections::HashSet::new();
     for shadow in map.values() {
+        if !seen.insert(std::sync::Arc::as_ptr(shadow) as usize) {
+            continue;
+        }
         count += 1;
         bytes += shadow.len;
         let low = shadow.asked[0].load(Ordering::Relaxed);
@@ -9697,8 +9707,18 @@ pub(crate) fn window_stats() -> [u64; 3] {
         if high > low {
             asked += high - low;
         }
+        if shadow.unsized_asks.load(Ordering::Relaxed) > 0 {
+            unsized_count += 1;
+            unsized_bytes += shadow.len;
+        }
+        // Not asked for in 2 s and 4 frames: the reuse policy can keep a window a small ask
+        // touched once alive past what its own ask needed (the memory line watches it).
+        if crate::host::long_ago(shadow.used.load(Ordering::Relaxed), 2_000, 4) {
+            stale_count += 1;
+            stale_bytes += shadow.len;
+        }
     }
-    [count, bytes, asked]
+    [count, bytes, asked, unsized_count, unsized_bytes, stale_count, stale_bytes]
 }
 
 /// Whether windows change identity when they grow ([`grow`]): the machinery of a longer window
@@ -9914,7 +9934,7 @@ fn loose(address: u64, end: u64, unsized_ask: bool, any: bool) -> Option<Arc<Sha
             shadow.unsized_asks.fetch_add(1, Ordering::Relaxed);
         }
     };
-    if reuse_windows() && !grow() && !tails() {
+    if reuse_windows() && !grow() {
         return window_for_ask(address, end, unsized_ask, &note);
     }
     if grow() {
@@ -9986,7 +10006,10 @@ fn covering_near(map: &BTreeMap<(u64, u64), Arc<Shadow>>, address: u64, end: u64
 /// The window an ask gets with [`reuse_windows`]: the smallest live window that holds it, else the
 /// window its grid names.
 fn window_for_ask(address: u64, end: u64, unsized_ask: bool, note: &dyn Fn(&Shadow)) -> Option<Arc<Shadow>> {
-    let named = named_window(address, end, unsized_ask, window(), reach());
+    // An ask without a length reads from its address to its cell's end and `reach` past it: with the
+    // tails asked for, its window begins at the ask's tail step, not at the cell's line (the finer
+    // grid of section 50 is what makes the tail pay).
+    let named = if unsized_ask && tails() { tail_of(address, end, reach()) } else { named_window(address, end, unsized_ask, window(), reach()) };
     {
         let map = LOOSE.read().unwrap_or_else(|e| e.into_inner());
         if let Some(shadow) = map.get(&named) {

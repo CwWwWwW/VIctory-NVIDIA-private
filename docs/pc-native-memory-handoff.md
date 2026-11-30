@@ -502,11 +502,26 @@ has its fallback (design section 22), and the decisions replay in unit tests wit
   moved; WINDOW stays 4 MiB for asks without a length; VICTORY_WINDOW_KB still overrides. Suite
   962/0/59. The quiet-machine confirmation of the doubled count is still owed (the arms ran at
   2-2.5 fps under the desktop's load).
-- Next, in order: (1) the tails' window identity rules reviewed (incompatible with reuse as gated:
-  reuse is off when tails are on) and either composed with reuse or kept opt-in with reasons;
-  (2) by-name breakdown of the host-address 12.8 GB private memory (procmem grouping by the layer's
-  buffer names), then attack the largest group; (3) the quiet-machine confirmation of the 64 KiB
-  default (frame figures against 6.4-6.9 thousand windows, the idle time of big reused windows) and
-  of the reuse policy; (4) the sparse pair repeated for the one device removal, and the net-memory
-  A/B repeated if the class is ever made to place more again; (5) same-stage comparisons, failure
-  counting and small revertible commits; no default is left on this laptop's numbers alone.
+- Round 49 (2026-12-01): what the windows are made of (design section 51). The window figure now
+  splits the windows serving asks without a length and the ones not asked for in 2 s; the first
+  version double counted (LOOSE can hold one window under several keys) and is deduped by Arc
+  pointer now. The tails were composed with reuse (window_for_ask names an ask without a length with
+  tail_of when VICTORY_WINDOW_TAILS=1; the reuse runs first, the tail then, the grid's window last),
+  measured in four interleaved 60 s runs (off/on/off/on, world+15..75 s averages): windows 1,370 /
+  1,323 MB off against 1,289 / 1,263 MB on, of them unsized 662 / 695 MB against 655 / 593 MB,
+  not-asked-in-2-s 447 / 370 MB against 386 / 403 MB, copies in the PC's memory 1,079 / 1,110 MB
+  against 982 / 1,148 MB, frame-rate medians 2.2 / 2.1 in both. The tails buy 40-80 MB and add a
+  real hazard (several windows per cell, a write through a shorter tail not forwarded to a longer
+  one), so they stay opt-in: the complete-system rule outweighs the default-on rule at this size,
+  and the option keeps its numbers. The split says about half of the window memory (650-700 MB)
+  serves asks without a length - irreducible under the current reach semantics, the tails are the
+  designed way to cut it and found only 17-41 MB - and 370-450 MB are windows held by slots/lists
+  (the sweep already frees the unheld ones at 2 s under pressure). Suite 962/0/59.
+- Next, in order: (1) the host-address 12.8 GB private memory: attribute it - a by-name grouping of
+  the layer's buffers where their sizes are known, and differential runs with the existing switches
+  (VICTORY_CARD_BUFFERS=0, VICTORY_MIRROR_FILE_MB=0, VICTORY_NO_MIRROR=0, VICTORY_GPU_DETILE=0) to
+  see which subsystems move the private/committed figures - then attack the largest; (2) the
+  quiet-machine confirmation of the 64 KiB default and of the reuse policy (frame figures against
+  6.4-6.9 thousand windows); (3) the sparse pair repeated for the one device removal, and the
+  net-memory A/B repeated if the class is ever made to place more again; (4) same-stage comparisons,
+  failure counting and small revertible commits; no default is left on this laptop's numbers alone.

@@ -2116,3 +2116,39 @@ the tails are asked for). The 64 KiB floor means a 64-byte ask still holds a 64 
 window count, the sweep's cost and the allocation churn are the figures to watch, and the quiet
 machine still owes the confirmation that the doubled count costs nothing measurable (the arms here
 ran at 2-2.5 fps under the desktop's load, too slow to resolve a millisecond).
+
+## 51. What the windows are made of: unsized asks half, cold windows a third, tails still opt-in
+
+**The split.** The memory line's window figure now also says how much of it serves asks without a
+length (root views) and how much has not been asked for in 2 s and 4 frames. The first version
+double counted: `LOOSE` can hold one window under several keys (a holder move, the tails' longer
+window), so the split is computed over the unique copies (an `Arc` pointer set) now - the bug and
+its fix stay here with the numbers they produced in the first pair of runs.
+
+**Tails composed with reuse.** `VICTORY_WINDOW_TAILS=1` used to disable the reuse path (the lookups
+were gated as alternatives); `window_for_ask` now names an ask without a length with `tail_of` when
+the tails are asked for, and the reuse runs as usual (the covering-window scan first, then the tail,
+then the grid's window). Measured, four interleaved runs of 60 s of world each (off/on/off/on), world
++15..75 s averages:
+
+| arm | windows alive | of them serving asks without a length | not asked for in 2 s | copies in the PC's memory | frame-rate median |
+|---|---|---|---|---|---|
+| tails off | 1,370 MB | 662 MB | 447 MB | 1,079 MB | 2.2 fps |
+| tails on | 1,289 MB | 655 MB | 386 MB | 982 MB | 2.2 fps |
+| tails off | 1,323 MB | 695 MB | 370 MB | 1,110 MB | 2.1 fps |
+| tails on | 1,263 MB | 593 MB | 403 MB | 1,148 MB | 2.1 fps |
+
+**Decision: the tails stay opt-in.** They buy 40-80 MB at the same stage and nothing measured on the
+frame side, but they add a real semantic hazard: several windows can hold one cell, and a write
+through a shorter tail is not forwarded to a longer one (the same frame-late trade `grow` documents);
+the owner's rule that a correct feature is on by default is weighed against the complete-system rule
+here, and 40-80 MB does not pay for a data-freshness hazard. The option stays with its number.
+
+**What the split says about the remaining copies** (about 1.2 GB of windows at the world, with the
+64 KiB grid and reuse): about **half of the window memory serves asks without a length** (650-700 MB)
+- their window is the 4 MiB cell and `reach` past it whatever the shader reads, and reducing
+`reach` was rejected earlier for clipping mesh streams; the tails are the one designed way to cut
+it, and they only found 17-41 MB because root asks usually begin at their cell's line. Another
+**370-450 MB are windows not asked for in 2 s**, which are held by descriptor slots or lists (the
+sweep already frees the unheld ones at 2 s under this host's memory pressure). Neither leaves a large
+lever; the next target is the 12.8 GB of private host-address memory from section 49.

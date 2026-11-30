@@ -14567,12 +14567,16 @@ impl Meter {
                 let dense_mirrors = arena.saturating_sub(pre[1]);
                 let windows = crate::shadow::window_stats();
                 tracing::info!(
-                    "copies in the PC's memory (system-memory GPU sides, refresh machinery) alive: {} MB, of them windows outside buffers: {} windows {} MB for {} MB ever asked ({} % of the asks), direct placements alive: {} MB ({} windows {} MB, {} title buffers {} MB), their region heaps charge {} MB, mirror arena handed out: {} MB (dense mirrors {} MB, sparse pieces {} MB), shared mirrors {} MB, private mirrors {} MB, pre-state holders (VICTORY_PRE_STATE): {} pieces in {} copies, {} misses; promoted {} copies ({} MB) of the class, {} copies ({} MB) still with no CPU side",
+                    "copies in the PC's memory (system-memory GPU sides, refresh machinery) alive: {} MB, of them windows outside buffers: {} windows {} MB for {} MB ever asked ({} % of the asks; {} windows / {} MB serving asks without a length, {} windows / {} MB not asked for in 2 s), direct placements alive: {} MB ({} windows {} MB, {} title buffers {} MB), their region heaps charge {} MB, mirror arena handed out: {} MB (dense mirrors {} MB, sparse pieces {} MB), shared mirrors {} MB, private mirrors {} MB, pre-state holders (VICTORY_PRE_STATE): {} pieces in {} copies, {} misses; promoted {} copies ({} MB) of the class, {} copies ({} MB) still with no CPU side",
                     crate::residency::fallback_live_bytes() >> 20,
                     windows[0],
                     windows[1] >> 20,
                     windows[2] >> 20,
                     windows[1].saturating_mul(100).checked_div(windows[2].max(1)).unwrap_or(0),
+                    windows[3],
+                    windows[4] >> 20,
+                    windows[5],
+                    windows[6] >> 20,
                     crate::residency::direct_live_bytes() >> 20,
                     direct[0].0,
                     direct[0].1 >> 20,
