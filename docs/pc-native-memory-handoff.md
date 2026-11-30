@@ -173,3 +173,12 @@ has its fallback (design section 22), and the decisions replay in unit tests wit
   to Windows but not to any process (process private bytes total ~4.5 GB); a GPU device restart (with
   admin) did not free them. Runs during that state die at startup; wait until perfinfo's
   commit_total falls back to ~7 GB before measuring.
+
+- Section 29 (docs/pc-native-memory.md): after the machine restart (and clearing `cache/pipelines`,
+  which the crashes had left unusable) the title runs normally again. Control reached the world with
+  shared-with-the-card 4,431-5,058 MB; the **private route** (`VICTORY_INPLACE=3`, cap 512 MB) reached
+  the world with 48-56 windows / 274-293 MB placed and the heap-view pass at 22 ms - the cell
+  registry fix works (8.7 s before). The **committed-section package** died in loading twice with
+  E_OUTOFMEMORY at 5,311-6,157 MB shared (no placements made yet). World-phase memory: 19 GB process
+  private, ~0.5-0.9 GB free commit - the machine's wall. Next: same-scene controlled A/B of shared
+  bytes per placed byte (or a fixed synthetic placement), then a placement budget or phase 4.

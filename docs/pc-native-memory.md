@@ -1151,3 +1151,39 @@ to see whether a placement budget can be written that keeps the loading frame un
 otherwise the class stays a small, large-window exception and the next project on this machine is
 the phase-4 sparse pre-state (it removes host memory and copy machinery without touching the shared
 budget).
+
+## 29. On a healthy machine: the private route survives, the committed-section route does not, and the registry fix is real
+
+The runs of sections 27/28 were taken while the machine's memory state was degrading (a GPU device
+restart, and later a machine restart, did not free the ~19 GB of "committed bytes" no process owned).
+After the restart and with the pipeline cache moved aside (`cache/pipelines`, 237 MB of shader and
+pipeline records rebuilt from scratch), the title runs normally again:
+
+- **Control** (default switches): reached the world (1,399 draws), shared-with-the-card 4,431-5,058 MB
+  in use, copies 23-38 ms / 64-157 MB a frame, system-memory copies 673 / 4,096 MB, heap-view pass
+  28 ms, no failed shared buffers.
+- **Private route** (`VICTORY_INPLACE=3`, `VICTORY_INPLACE_MB=512`, everything else default):
+  reached the world (2,986 -> 2,870 draws, 0.6-0.7 fps cutscene), 48 -> 56 windows / 274 -> 293 MB
+  placed directly, no device removal, and the heap-view pass took **22 ms** - the 4 MiB-cell registry
+  of this commit is what makes that possible (with the flat list and 4,758 placements it was 8.7 s,
+  section 27). Shared-with-the-card at the world was 6,163-6,218 MB, against the control's
+  4,431-5,058 (different scenes, so this is the direction, not a figure), i.e. the placed heaps do
+  spend the shared budget; a marginal measurement needs a controlled same-scene A/B.
+- **Committed-section package** (`VICTORY_SECTION_COMMIT=1`, `VICTORY_INPLACE_SECTION=1`,
+  `VICTORY_INPLACE_VIEW=2`, `VICTORY_SOFT_VIEWS=0`, `VICTORY_INPLACE=3`, cap 512 MB): both attempts
+  died in the loading frame with E_OUTOFMEMORY (once "no host list for a state prelude", once a host
+  command list that did not close) with shared-with-the-card at 5,311-6,157 MB; no placements were
+  made before the failure (the ledger still read 0 windows). On this machine's current state the
+  committed page-pool sections plus the load's own 4,400 heap-view copies do not fit; the private
+  route does.
+
+The machine's own wall is visible in the same run: the compile-memory line read 19,028 MB of process
+private, 538 MB of free memory and 871 MB left to commit at the world, and the run lived about
+90 seconds of world before it was stopped; that is the machine this whole migration runs against.
+
+Kept from this round: the 4 MiB-cell placed-copy registry (code, section 27's change) and the
+evidence above; the route switches stay opt-in. Next, in order: a same-scene controlled A/B of the
+shared budget per placed byte (or a switch that places a fixed synthetic amount at a known moment and
+reads `memory now` before and after); then, if the marginal cost is acceptable, a placement budget
+default; otherwise the private route stays a small exception here and phase 4 (sparse pre-state) is
+the next project, since it does not spend the shared budget.
