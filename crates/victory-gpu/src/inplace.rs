@@ -111,6 +111,46 @@ fn most() -> u64 {
     *MOST.get_or_init(|| std::env::var("VICTORY_INPLACE_MB").ok().and_then(|v| v.trim().parse::<u64>().ok()).unwrap_or(4096) << 20)
 }
 
+/// [`most`] bounded by a share of what the PC's shared budget has free: [`room_limit`]. A placed
+/// heap's pages are charged to the shared budget (the CUSTOM write-back benchmark, docs section 31),
+/// so what is left of that budget bounds the class on any host - no fixed ceiling is safe everywhere.
+/// The groups are asked where the title lives (`IDXGIAdapter3`); without them the switch's ceiling
+/// alone decides, as before.
+fn admission_limit() -> u64 {
+    let shared = crate::host::host()
+        .and_then(|host| host.video_memory_groups())
+        .map(|groups| groups[1])
+        .map(|[budget, used, ..]| (budget, used));
+    let limit = room_limit(most(), shared);
+    static SAID: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+    if !SAID.swap(true, Ordering::Relaxed) {
+        let (limit, ceiling) = (limit >> 20, most() >> 20);
+        match shared {
+            Some((budget, used)) => tracing::info!(
+                limit, ceiling, free = (budget.saturating_sub(used)) >> 20, budget = budget >> 20, used = used >> 20,
+                "title memory placement budget: {} MB (the switch's ceiling {} MB; the PC's shared budget has {} MB free of {}, {} in use)",
+                limit, ceiling, (budget.saturating_sub(used)) >> 20, budget >> 20, used >> 20,
+            ),
+            None => tracing::info!(
+                limit, ceiling,
+                "title memory placement budget: {} MB (the switch's ceiling {} MB; the shared budget is not known)",
+                limit, ceiling,
+            ),
+        }
+    }
+    limit
+}
+
+/// The most bytes of title memory in place under a share of the PC's shared budget: the more of the
+/// two thirds that is left, the larger; a third of the free budget stays for the title's own
+/// allocations and the frame's transient peaks. Without the system's groups, `ceiling` alone.
+pub(crate) fn room_limit(ceiling: u64, shared: Option<(u64, u64)>) -> u64 {
+    match shared {
+        Some((budget, used)) => ceiling.min(budget.saturating_sub(used) / 3 * 2),
+        None => ceiling,
+    }
+}
+
 /// The smallest openable stretch the window route places, in bytes (`VICTORY_INPLACE_STRETCH_KB`,
 /// 0 = every stretch): a placed window costs a heap of its own on the private route, and the
 /// loading frame asked for thousands of small ones, whose heaps exhausted the GPU's shared
@@ -171,7 +211,7 @@ pub(crate) fn openability(start: u64, len: u64) -> Openability {
 /// then, since the start: asks turned down because the memory is a view
 /// or not private memory committed whole, because the host refused,
 /// because of [`most`]; and what was let go because its memory changed.
-static STATS: [AtomicU64; 8] = [const { AtomicU64::new(0) }; 8];
+static STATS: [AtomicU64; 9] = [const { AtomicU64::new(0) }; 9];
 
 /// A buffer placed over title memory, and its heap.
 pub(crate) struct Placed {
@@ -402,9 +442,15 @@ fn place_private(start: u64, len: u64, window: bool) -> Option<Placed> {
             return None;
         }
     }
-    if STATS[1].load(Ordering::Relaxed) + STATS[3].load(Ordering::Relaxed) + len > most() {
+    let placed = STATS[1].load(Ordering::Relaxed) + STATS[3].load(Ordering::Relaxed);
+    if placed + len > most() {
         STATS[6].fetch_add(1, Ordering::Relaxed);
         crate::residency::direct_refused(len, crate::residency::NoDirect::Cap);
+        return None;
+    }
+    if placed + len > admission_limit() {
+        STATS[8].fetch_add(1, Ordering::Relaxed);
+        crate::residency::direct_refused(len, crate::residency::NoDirect::Room);
         return None;
     }
     let Some(host) = crate::host::host() else {
@@ -590,9 +636,15 @@ fn place_view_checked(start: u64, len: u64, window: bool) -> Option<Placed> {
     use crate::residency::NoDirect;
     let at = start & !(K64 as u64 - 1);
     let bytes = (start + len.max(1)).next_multiple_of(K64 as u64) - at;
-    if STATS[1].load(Ordering::Relaxed) + STATS[3].load(Ordering::Relaxed) + bytes > most() {
+    let placed = STATS[1].load(Ordering::Relaxed) + STATS[3].load(Ordering::Relaxed);
+    if placed + bytes > most() {
         STATS[6].fetch_add(1, Ordering::Relaxed);
         crate::residency::direct_refused(bytes, NoDirect::Cap);
+        return None;
+    }
+    if placed + bytes > admission_limit() {
+        STATS[8].fetch_add(1, Ordering::Relaxed);
+        crate::residency::direct_refused(bytes, NoDirect::Room);
         return None;
     }
     let Some(host) = crate::host::host() else {
@@ -806,7 +858,8 @@ fn say() {
     let s: Vec<u64> = STATS.iter().map(|s| s.load(Ordering::Relaxed)).collect();
     tracing::info!(
         "title memory in place: {} windows {} MB, {} title buffers {} MB (no copy, no refresh, no copy-back); turned down: {} not private memory committed whole or not one section run, \
-         {} refused by the host, {} over VICTORY_INPLACE_MB; {} let go because their memory changed",
+         {} refused by the host, {} over VICTORY_INPLACE_MB, {} over the room left in the PC's shared memory; \
+         {} let go because their memory changed",
         s[0],
         s[1] >> 20,
         s[2],
@@ -814,6 +867,7 @@ fn say() {
         s[4],
         s[5],
         s[6],
+        s[8],
         s[7]
     );
 }
@@ -2922,5 +2976,29 @@ mod region_tests {
         drop((first, second));
         // SAFETY: our allocation.
         unsafe { windows_sys::Win32::System::Memory::VirtualFree(base as *mut c_void, 0, windows_sys::Win32::System::Memory::MEM_RELEASE) };
+    }
+}
+#[cfg(test)]
+mod admission_tests {
+    /// The placement budget never exceeds the switch's ceiling and keeps a third of the shared
+    /// budget's free bytes for the title (docs section 31: placed heaps charge that budget).
+    #[test]
+    fn placement_room_keeps_a_third_of_the_shared_budget() {
+        use super::room_limit;
+        const GIB: u64 = 1 << 30;
+        const MIB: u64 = 1 << 20;
+        // No groups known: the switch's ceiling, as before.
+        assert_eq!(room_limit(4 * GIB, None), 4 * GIB);
+        // The ceiling binds while the budget has room for more than it.
+        assert_eq!(room_limit(4 * GIB, Some((7 * GIB, 1 * GIB))), 4 * GIB);
+        // The room binds when the budget is nearly full: two thirds of what is left.
+        let two_thirds_of_a_gib = (GIB / 3) * 2;
+        assert_eq!(room_limit(4 * GIB, Some((7 * GIB, 6 * GIB))), two_thirds_of_a_gib);
+        assert_eq!(room_limit(1 * GIB, Some((7 * GIB, 6 * GIB))), two_thirds_of_a_gib);
+        // Nothing left, or the figures inconsistent: nothing is admitted by room.
+        assert_eq!(room_limit(4 * GIB, Some((7 * GIB, 7 * GIB))), 0);
+        assert_eq!(room_limit(4 * GIB, Some((7 * GIB, 99 * GIB))), 0);
+        // Integer arithmetic keeps the third: 3 MiB free admits 2.
+        assert_eq!(room_limit(4 * GIB, Some((10 * MIB, 7 * MIB))), 2 * MIB);
     }
 }

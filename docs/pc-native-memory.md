@@ -1416,3 +1416,30 @@ statement left is that the send buffer's location is worth a couple of ms at mos
 
 The round's lesson is the same one section 32 learned: a first number from one configuration and one
 scene must be reproduced in the configuration that would actually ship before it changes a default.
+
+## 37. The direct class's admission is a runtime budget, not a fixed ceiling
+
+Section 33 left the direct class with a fixed ceiling and no admission policy: two runs at a 1 GiB
+`VICTORY_INPLACE_MB` exhausted the shared budget (669 failed shared buffers) and one of three
+device-removed. The benchmark of section 31 is the mechanism: a placed heap's pages are charged to
+the PC's shared GPU-memory budget, *not* the card's own, so the class's headroom is whatever that
+budget has free - a fraction no fixed number can express for every host.
+
+The admission is now, in order, on every placement:
+
+1. the switch's ceiling (`VICTORY_INPLACE_MB`, unchanged) - a hard limit for experiments;
+2. **two thirds of what the PC's shared budget has free**, one third kept for the title's own
+   allocations and the frame's transient peaks: `room_limit(ceiling, shared)` in `inplace`, with
+   `IDXGIAdapter3::QueryVideoMemoryInfo` asked where the title lives. Without the groups (a host
+   without the interface) the ceiling alone decides, as before;
+3. a refusal returns to the copy path, counted by reason (`NoDirect::Room`, new, and
+   `NoDirect::Cap`), and the first placement logs the budget it decided under: "title memory
+   placement budget: N MB (the switch's ceiling C MB; the PC's shared budget has F MB free of B, U
+   in use)". The ledger's "turned down" list names the room refusals as its own number.
+
+Tests: `inplace::admission_tests::placement_room_keeps_a_third_of_the_shared_budget` covers the
+policy's arithmetic - ceiling when the budget has room, two thirds free when it binds, zero with no
+free bytes, the integer split (3 MiB free admits 2). The class stays opt-in and no default changes:
+on this host the shared budget at play is a few hundred MB free at the wall, so the runtime admission
+would admit a bounded population and fall back for the rest - which is exactly what section 33's runs
+needed and did not have.

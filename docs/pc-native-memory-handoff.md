@@ -252,3 +252,10 @@ has its fallback (design section 22), and the decisions replay in unit tests wit
   ~10,100 refreshes a frame actually copy. The refresh cost is the bridge's data movement, not
   bookkeeping - so the plan's first priority changed from flush bookkeeping to reducing the data
   movement (direct/one-buffer coverage, budget-gated) and the recording/send side.
+
+- Round 29: direct-class admission is now runtime-budgeted (section 37): ceiling (switch) then two
+  thirds of the PC's shared budget's free bytes, one third kept for the title; `NoDirect::Room`
+  refusal falls back to the copy path and is counted/ledgered; the first placement logs the budget.
+  `room_limit` has unit tests (admission_tests). Class still opt-in, no defaults changed. Not yet
+  exercised with a title run: next round, with VICTORY_INPLACE=3 and the admission line checked
+  against the memory line.

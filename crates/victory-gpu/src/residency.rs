@@ -620,9 +620,12 @@ pub(crate) enum NoDirect {
     HostRefused,
     /// No host device, or no `ID3D12Device13` for the part-opening call.
     HostUnavailable,
+    /// What the PC's shared budget has left (two thirds of its free bytes, margin kept) is less than
+    /// the placement asks for: the runtime admission, no fixed ceiling.
+    Room,
 }
 
-const NO_DIRECT: usize = 4;
+const NO_DIRECT: usize = 5;
 
 impl NoDirect {
     fn index(self) -> usize {
@@ -631,6 +634,7 @@ impl NoDirect {
             NoDirect::Cap => 1,
             NoDirect::HostRefused => 2,
             NoDirect::HostUnavailable => 3,
+            NoDirect::Room => 4,
         }
     }
 
