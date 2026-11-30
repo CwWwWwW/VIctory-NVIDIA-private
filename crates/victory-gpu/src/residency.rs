@@ -731,7 +731,7 @@ pub(crate) fn placement_line(memory: Option<[[u64; 4]; 2]>) {
     let refused: Vec<String> = (0..NO_DIRECT)
         .filter_map(|i| {
             let n = NO_DIRECT_TOTAL[i][0].load(Ordering::Relaxed);
-            (n != 0).then(|| format!("{} {n}", ["not openable", "cap", "host refused", "host unavailable"][i]))
+            (n != 0).then(|| format!("{} {n}", ["not openable", "cap", "host refused", "host unavailable", "room"][i]))
         })
         .collect();
     let direct_detail = format!(

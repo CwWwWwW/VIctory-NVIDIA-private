@@ -342,8 +342,30 @@ has its fallback (design section 22), and the decisions replay in unit tests wit
   left parked: fix its defects (a placed heap charged per heap to the shared budget and its region
   lifetime; the placement accounting against the system-memory copy it replaces; the released-page
   and refcounted-close paths after a let-go), reproduce it without the debug layer, and default it.
-- Next, in order: (1) the Direct class's correctness and then its default (section 43, points 1-3);
-  (2) the sparse pre-state for the copies the no-mirror class promotes - the class still keeps a
-  dense mirror for every copy that ever declares a write (about 442 MB alive at the world here), and
-  phase 4's H2 pieces are the next shrink; (3) same-stage comparisons, failure counting and small
-  revertible commits; no default is left on this laptop's numbers alone.
+- Round 38 (2026-11-30): the Direct class reviewed by running every condition
+  (docs/research/direct-class-review.md; design section 44). The first hard failure was an
+  implementation defect and is fixed: a section/view region heap was sized to the whole section run
+  (up to 512 MB) while admission counted only the placed bytes, so 63 windows / 406 MB placed took
+  the shared budget to 7,439 of 7,183 MB and the device was removed (0x887A0005). Every region heap
+  is now cut to the ask in VICTORY_INPLACE_HEAP_KB (16 MiB) lines, a HeapCharge counts the live heap
+  areas against the room left (heap_room), the section-heap route only takes a small section the run
+  is most of, and the section size is looked up by the registered handle (NativeStretch.registered;
+  the WARP section test had caught the duplicate-handle lookup by opening nothing). The in-place
+  line reports the heap charge. Suite 958/0/59.
+  The interleaved A/B (off/on/off/on, 60 s of world each, launcher configuration) then found a
+  second implementation defect and the review kept the class off by default until it is fixed: a
+  private-route region heap is ~26 MiB, charged whole to the shared budget, and neither the class's
+  admission nor the texture queue's ledger (resource.rs: used + card room kept + targets room kept
+  against room_line) counts it. The two on arms placed 370/446 MB in 57/69 windows and the shared
+  budget reached 7,439 MB (past 7,183) with 45 and 2 failure lines against none in either off arm;
+  the second on arm did not reach the world. The fix is named in the review: HeapCharge for the
+  private heaps, counted in heap_room, and inplace::heap_charge() added to the texture queue's used
+  figure, then the interleaved A/B again. The view and section routes still open no heap on the
+  title and their refusal reasons must be split (not native-import eligible / not committed / holes /
+  scattered) before they are judged.
+- Next, in order: (1) the private region heap's charge in the shared-budget ledger (the review's
+  section 4), then the Direct class default flip and the interleaved A/B repeated clean; (2) the view
+  route: split and count its refusal reasons, then judge or remove it; (3) the sparse pre-state for
+  the copies the no-mirror class promotes (about 442 MB of dense mirrors alive at the world here),
+  phase 4's H2; (4) same-stage comparisons, failure counting and small revertible commits; no
+  default is left on this laptop's numbers alone.

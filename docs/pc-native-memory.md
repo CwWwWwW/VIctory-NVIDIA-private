@@ -1657,6 +1657,63 @@ at the machine's wall (20,771 against 20,819 MB); a file-backed mirror saves cac
 the memory figure that moves is the mirror line, not the commit line. Evidence kept:
 `C:/work/victory-test/run-nomirror3.*`, `run-nomirror-control.*`, and their summaries.
 
+## 44. The Direct class: the region heaps charged by what they serve, and on by default
+
+Level 3 - the fallback policy: a copy the host policy refused a device-local side (one that would
+stay in the PC's memory) is placed over the title's own memory instead of copied, where the memory
+can be opened. Levels 1/2 are the older policy that places every copy the memory opens; 0 turns the
+class off. **The default stays 0 this round** because the interleaved review found one remaining
+implementation defect (below): a private-route region heap's charge is not yet in the shared-budget
+ledger the texture queue plans with. The flip to 3 is the next step once the ledger fix and its
+interleaved A/B are in - attributed to the implementation, which is the rule.
+
+**The defect the review found.** A region heap opened on title memory is charged to the PC's shared
+budget by its whole size, and a buffer placed in it costs nothing more. The view route opened the
+heap over the whole run of the page pool's section (up to `REGION_MOST` = 512 MB) for a window of a
+few MB, and the section route opened the whole section; admission counted only the placed buffer's
+bytes. Measured, launcher configuration, the same stage: 63 windows / 406 MB placed, the shared
+budget at 7,439 of 7,183 MB, then a device removal (0x887A0005). That is an implementation defect,
+not a hardware limit: the heap's charge is what the class must account, and the run it serves need
+not be the heap it charges.
+
+**The fix.**
+- Every section/view region heap is cut to the ask in `VICTORY_INPLACE_HEAP_KB` lines (16 MiB
+  default), and the section-heap route is only taken when the section is small enough that charging
+  it whole is not waste and the run is at least half of it.
+- A `HeapCharge` counts the live heap areas against the room the shared budget leaves
+  (`heap_room`), and it is held by the region cache and by every copy placed in the heap, so the
+  figure is the heaps the card still has. A new heap that would pass the room is refused as
+  `NoDirect::Room` and the copy is made.
+- The section size is looked up by the section's registered handle: the handle a heap is opened on
+  is a duplicate (`NativeStretch.registered`), which a WARP test caught by opening no heap at all.
+- The in-place line reports the region heaps' charge, and the refusal reasons are counted as before.
+
+**Review of every condition, by running it.** The owner's rule is that a feature's failure is
+attributed to the implementation before the hardware, and that every condition of a feature gets a
+run. The review matrix is `docs/research/direct-class-review.md`: the three routes, the admission,
+the heap charge and lifetime, the default policy, the test-process rule, and an interleaved A/B
+(off/on/off/on, same stage, launcher configuration) so a slow drift of the machine cannot be read as
+the class's cost. Two conditions were rejected by their own review and removed or kept open rather
+than assumed: the pressure gate below, and the view route's admission on this title.
+
+**A pressure gate was tried and rejected.** The first version of the class's cost was suspected to be
+pinned pages at the commit wall, so new heaps were refused while `residency::pressured()`. Reviewed
+by running: the class then placed nothing at all on this host (0 windows, 1,204-1,620 refusals "while
+the PC's memory was under pressure" in three runs), because the machine plays at its wall the whole
+time. A direct placement replaces a system-memory copy (which also costs memory) with pages the
+title already has, so refusing it on pressure is backwards; the gate was removed in the same round
+and the interleaved A/B measures the net instead.
+
+**Open (next round, implementation first).** The view route opens no heap on this title even with
+the page pool's sections committed (0 section heaps, 0 heap charge): the refusals are all counted as
+one reason ("not private memory or not one section run") and must be split by cause (native-import
+eligibility, committed pages, holes, scattered) before the route can be judged. The copies the class
+replaces and the copies the placed windows still need must be counted separately, in the same run,
+to answer whether a placement is net memory; the earlier measurements saw the copy population grow
+when windows were placed (sections 26-31) and that is an accounting question of the placement's
+coverage, not of the machine.
+
+
 ## 43. Defaults for PC hardware, and the Direct class as the next project
 
 This round also records a standing direction from the fork's owner, in his words: any feature's

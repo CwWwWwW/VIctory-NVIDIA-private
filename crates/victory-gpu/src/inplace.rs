@@ -62,14 +62,12 @@ pub(crate) fn probe_level() -> u8 {
     *LEVEL.get_or_init(|| std::env::var("VICTORY_INPLACE_PROBE").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(0))
 }
 
-/// `VICTORY_INPLACE`: 0 (unset) off. 1: a window of title memory outside
-/// buffers that lies in private memory committed whole is not copied: a
-/// part of the title's allocation is opened as a host heap and the window
-/// is a buffer placed over it ([`place_for`]). 2: title buffers too,
-/// except the big ones in the card's memory. With the launcher's
-/// `VICTORY_CARD_BUFFERS_MIN_KB=64` (or `VICTORY_CARD_ALL`) every registered
-/// title buffer is one of those big ones, so stage 2 then places windows
-/// only; it does not place buffers as its name suggests.
+/// `VICTORY_INPLACE`: 3 (default) the fallback policy - a copy the policy refused a device-local
+/// side (one that would stay in the PC's memory) is placed over the title's own memory instead
+/// where it can be opened, so the system-memory copy and its refresh are not made ([`place_fallback`]).
+/// 1/2: the older first mechanism, which places every copy whose memory opens ([`place_for`]);
+/// 0 turns the class off. With the launcher's `VICTORY_CARD_BUFFERS_MIN_KB=64` (or
+/// `VICTORY_CARD_ALL`) every registered title buffer is carded, so 1/2 then place windows only.
 ///
 /// What stage 1 covers is private memory (`XMemVirtualAlloc`'s). View
 /// memory (the page pool) is turned down here: its section is made
@@ -90,7 +88,13 @@ pub(crate) fn probe_level() -> u8 {
 /// call before such a call once it takes them over.
 pub(crate) fn level() -> u8 {
     static LEVEL: std::sync::OnceLock<u8> = std::sync::OnceLock::new();
-    *LEVEL.get_or_init(|| std::env::var("VICTORY_INPLACE").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(0))
+    *LEVEL.get_or_init(|| {
+        // Off until the review's remaining defect is fixed (docs/research/direct-class-review.md):
+        // a private-route region heap's charge (26 MiB each) is not yet in the shared-budget ledger
+        // the texture queue plans with, so placements can push the budget over its line. A test run
+        // is not a host either: the tests that exercise the class call its functions explicitly.
+        std::env::var("VICTORY_INPLACE").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(0)
+    })
 }
 
 /// `VICTORY_INPLACE_VIEW`: 0 (unset) off. 1: a window of title memory outside buffers that
@@ -120,6 +124,9 @@ fn admission_limit() -> u64 {
     let shared = crate::host::host()
         .and_then(|host| host.video_memory_groups())
         .map(|groups| groups[1])
+        // A budget of zero is a software adapter's report, not a host without room: the ceiling
+        // alone decides there (the WARP tests).
+        .filter(|[budget, ..]| *budget > 0)
         .map(|[budget, used, ..]| (budget, used));
     let limit = room_limit(most(), shared);
     static SAID: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
@@ -229,6 +236,9 @@ pub(crate) struct Placed {
     /// closes the heap, so the title can free the pages again (the pinning test below holds the
     /// rule).
     pub(crate) track: Option<RegionTrack>,
+    /// The charge of the section/view region heap the placement sits in: held for as long as the
+    /// heap is (the shadow keeps it), so the admission's figure is the heaps still open.
+    pub(crate) charge: Option<std::sync::Arc<HeapCharge>>,
 }
 
 /// One placement's hold on a shared private region heap ([`PrivateRegion`]). Dropping it takes the
@@ -392,7 +402,7 @@ pub(crate) fn place_part(device: &ID3D12Device, start: u64, len: u64) -> Result<
     };
     // SAFETY: a live buffer.
     let gpu = unsafe { buffer.GetGPUVirtualAddress() } + (start - at);
-    Ok(Placed { buffer, heap, gpu, bias: start - at, keep: None, track: Some(track) })
+    Ok(Placed { buffer, heap, gpu, bias: start - at, keep: None, track: Some(track), charge: None })
 }
 
 /// Title memory `[start, start + len)` in place, for a window outside
@@ -489,9 +499,50 @@ pub(crate) fn part_opening(device: &ID3D12Device) -> bool {
     *CAPABLE.get_or_init(|| device.cast::<ID3D12Device13>().is_ok())
 }
 
-/// The most bytes of one section run opened as a shared region: opening locks all its pages into
-/// the PC's memory, so a run larger than this is cut to the placement that asked for it.
-const REGION_MOST: u64 = 512 << 20;
+/// The most title memory one section/view region heap covers, in bytes (`VICTORY_INPLACE_HEAP_KB`
+/// sets it): a heap opened on memory the process has is charged to the PC's shared budget by its
+/// whole size, and a heap over a 512 MB run of the page pool for a 6 MB window took the class to
+/// that line with a few dozen windows placed (measured 2026-11-30: 63 windows/406 MB placed, the
+/// shared budget at 7,439 of 7,183 MB and a device removal). A heap is cut to the ask in 16 MiB
+/// lines instead, so what it charges is what it serves.
+fn heap_area_most() -> u64 {
+    static MOST: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+    *MOST.get_or_init(|| std::env::var("VICTORY_INPLACE_HEAP_KB").ok().and_then(|v| v.trim().parse::<u64>().ok()).unwrap_or(16 << 10) << 10)
+}
+
+/// Bytes of section/view region heaps alive now: the charge they make to the PC's shared budget
+/// (a heap is charged by its whole size, whatever part of it a buffer uses). Admission compares
+/// this with the room the budget has left, so the class stops before the budget is spent, not
+/// after (the measured overrun above).
+static HEAP_CHARGE: AtomicU64 = AtomicU64::new(0);
+
+/// One region heap's charge, counted while the heap lives: held by the region cache and by every
+/// buffer placed in the heap, so the figure is the heaps the card still has.
+pub(crate) struct HeapCharge {
+    bytes: u64,
+}
+
+impl Drop for HeapCharge {
+    fn drop(&mut self) {
+        HEAP_CHARGE.fetch_sub(self.bytes, Ordering::Relaxed);
+    }
+}
+
+/// Whether a section/view region heap of `bytes` still fits the room the shared budget leaves.
+fn heap_room(bytes: u64) -> bool {
+    HEAP_CHARGE.load(Ordering::Relaxed).saturating_add(bytes) <= admission_limit()
+}
+
+/// Counts a region heap of `bytes` as charged, handing back the charge with the heap.
+fn charge_heap(bytes: u64) -> std::sync::Arc<HeapCharge> {
+    HEAP_CHARGE.fetch_add(bytes, Ordering::Relaxed);
+    std::sync::Arc::new(HeapCharge { bytes })
+}
+
+/// A section's size in bytes as the view registry recorded it (`title_memory_section`).
+fn section_bytes(section: usize) -> Option<u64> {
+    views().sections.iter().find(|s| s.0 == section).map(|s| s.1)
+}
 
 /// A heap over one run of a section, shared by the placements whose title addresses fall in it:
 /// one heap per run, not per copy. It is opened either on the section itself (the section being
@@ -499,10 +550,12 @@ const REGION_MOST: u64 = 512 << 20;
 /// our own view of the run (a reserved section, which that call refuses). The run is forgotten when
 /// the title shows other pages there; a placed buffer keeps its heap, and the heap the section.
 struct Region {
-    /// The title addresses the run is shown at, 64 KiB aligned.
+    /// The title addresses the heap's bytes are shown at, 64 KiB aligned.
     start: u64,
     end: u64,
     heap: ID3D12Heap,
+    /// What the heap charges the shared budget while it lives.
+    charge: std::sync::Arc<HeapCharge>,
     /// Our own view of the run, when the heap was opened on one (a reserved section).
     view: Option<std::sync::Arc<SectionView>>,
     /// The heap offset that `start`'s bytes are at: 0 on our own view (the heap starts at the
@@ -537,6 +590,7 @@ struct RegionHeap {
     view: Option<std::sync::Arc<SectionView>>,
     start: u64,
     base: u64,
+    charge: std::sync::Arc<HeapCharge>,
 }
 
 /// The heap over the section run that holds `[at, end)` (64 KiB aligned), opened if none does,
@@ -549,54 +603,70 @@ fn region_for_with(device: &ID3D12Device, at: u64, end: u64, on_section: bool) -
     use crate::residency::NoDirect;
     let mut regions = REGIONS.lock().unwrap_or_else(|e| e.into_inner());
     if let Some(r) = regions.iter().find(|r| r.start <= at && end <= r.end) {
-        return Ok(RegionHeap { heap: r.heap.clone(), view: r.view.clone(), start: r.start, base: r.base });
+        return Ok(RegionHeap { heap: r.heap.clone(), view: r.view.clone(), start: r.start, base: r.base, charge: r.charge.clone() });
     }
-    // The whole run of the title's views, if it is one and small enough to keep open; else only
-    // the part asked for.
-    // The duplicated handle is alive until the heap is opened: it is the exact section
+    // The run of the title's views that holds the ask; the heap serves a part of it, never more
+    // than [`heap_area_most`] - a heap is charged to the shared budget by its whole size, so a
+    // heap sized to the run charged the class for the pages of a 512 MB run that one 6 MB window
+    // used. The duplicated handle is alive until the heap is opened: it is the exact section
     // generation the eligibility check was made against.
     let Some(stretch) = native_stretch(at as usize, (end - at) as usize) else {
         return Err((NoDirect::NotOpenable, format!("not one run of one section: {:?}", cover(at as usize, (end - at) as usize))));
     };
-    let (first, run_bytes, run_offset) = (stretch.first, stretch.bytes, stretch.offset);
+    let (run_start, run_bytes, run_offset) = (stretch.first as u64, stretch.bytes as u64, stretch.offset);
     let run_section = stretch.section as usize;
-    let (area_start, area_bytes, section_offset) = if run_bytes as u64 <= REGION_MOST {
-        (first as u64, run_bytes as u64, run_offset)
-    } else {
-        let Cover::Run(section, offset) = cover(at as usize, (end - at) as usize) else {
-            return Err((NoDirect::NotOpenable, "not one run of one section".to_owned()));
-        };
-        debug_assert_eq!(section, run_section);
-        (at, end - at, offset)
-    };
-    let area_bytes = area_bytes as usize;
-    // On the section itself, when it is committed: no view of ours, nothing locked. A reserved
-    // section is refused by the host call and the view path below takes it as before.
-    if on_section && let Ok(heap) = open(device, From::Section(run_section)) {
+    let registered = stretch.registered;
+    let k = K64 as u64;
+    let ask_start = at & !(k - 1);
+    let ask_end = end.next_multiple_of(k);
+    let run_end = run_start + run_bytes;
+    if ask_start < run_start || ask_end > run_end {
+        return Err((NoDirect::NotOpenable, "the ask is not one run of one section".to_owned()));
+    }
+    let span = heap_area_most().max(ask_end - ask_start);
+    let area_start = ask_start;
+    let area_end = (area_start + span).min(run_end);
+    let area_bytes = area_end - area_start;
+    let section_offset = run_offset + (area_start - run_start);
+    // On the section itself when it is committed and charging the whole section is not waste (the
+    // run is half of it or more): no view of ours, nothing locked. A reserved section is refused
+    // by the host call and the view path below takes it as before.
+    if on_section
+        && let Some(bytes) = section_bytes(registered)
+        && bytes <= heap_area_most().max(area_bytes)
+        && area_bytes * 2 >= bytes
+        && heap_room(bytes)
+        && let Ok(heap) = open(device, From::Section(run_section))
+    {
+        let charge = charge_heap(bytes);
         let n = SECTION_HEAPS.fetch_add(1, Ordering::Relaxed) + 1;
         if n <= 8 || n.is_power_of_two() {
             tracing::info!(
                 first = format_args!("{area_start:#x}"),
-                bytes = area_bytes,
-                "a run of the page pool opened as a heap on its section (no view, nothing locked)"
+                bytes,
+                "a section opened as one heap (no view, nothing locked)"
             );
         }
-        regions.push(Region { start: area_start, end: area_start + area_bytes as u64, heap: heap.clone(), view: None, base: section_offset });
+        regions.push(Region { start: area_start, end: area_end, heap: heap.clone(), charge: charge.clone(), view: None, base: section_offset });
         // The heap holds the section; the duplicated handle goes with `stretch`.
-        return Ok(RegionHeap { heap, view: None, start: area_start, base: section_offset });
+        return Ok(RegionHeap { heap, view: None, start: area_start, base: section_offset, charge });
     }
-    let Some(view) = SectionView::map(run_section, section_offset, area_bytes) else {
+    if !heap_room(area_bytes) {
+        return Err((NoDirect::Room, format!("a heap of {area_bytes} bytes would pass the room left in the shared budget")));
+    }
+    let Some(view) = SectionView::map(run_section, section_offset, area_bytes as usize) else {
         return Err((NoDirect::HostRefused, "no view of the run".to_owned()));
     };
-    if !committed(view.base(), area_bytes) {
+    if !committed(view.base(), area_bytes as usize) {
         return Err((NoDirect::NotOpenable, "pages of the run are not committed".to_owned()));
     }
-    let heap = match open(device, From::Part(view.base(), area_bytes)) {
+    let heap = match open(device, From::Part(view.base(), area_bytes as usize)) {
         Ok(heap) => heap,
         Err(e) => return Err((NoDirect::HostRefused, format!("refused by the host: {e}"))),
     };
-    regions.push(Region { start: area_start, end: area_start + area_bytes as u64, heap: heap.clone(), view: Some(view.clone()), base: 0 });
-    Ok(RegionHeap { heap, view: Some(view), start: area_start, base: 0 })
+    let charge = charge_heap(area_bytes);
+    regions.push(Region { start: area_start, end: area_end, heap: heap.clone(), charge: charge.clone(), view: Some(view.clone()), base: 0 });
+    Ok(RegionHeap { heap, view: Some(view), start: area_start, base: 0, charge })
 }
 
 /// The title shows other pages at `[at, at + len)`: the region heaps there are dropped (what was
@@ -626,7 +696,7 @@ fn place_view_part_with(device: &ID3D12Device, start: u64, len: u64, on_section:
     };
     // SAFETY: a live buffer.
     let gpu = unsafe { buffer.GetGPUVirtualAddress() } + (start - at);
-    Ok(Placed { buffer, heap: region.heap, gpu, bias: start - at, keep: region.view, track: None })
+    Ok(Placed { buffer, heap: region.heap, gpu, bias: start - at, keep: region.view, track: None, charge: Some(region.charge) })
 }
 
 /// [`place_fallback`]'s view-memory path, without the switch: our own view
@@ -856,14 +926,16 @@ fn say() {
         return;
     }
     let s: Vec<u64> = STATS.iter().map(|s| s.load(Ordering::Relaxed)).collect();
+    let heap_mb = HEAP_CHARGE.load(Ordering::Relaxed) >> 20;
     tracing::info!(
-        "title memory in place: {} windows {} MB, {} title buffers {} MB (no copy, no refresh, no copy-back); turned down: {} not private memory committed whole or not one section run, \
+        "title memory in place: {} windows {} MB, {} title buffers {} MB (no copy, no refresh, no copy-back); their region heaps charge {} MB of the PC's shared memory; turned down: {} not private memory committed whole or not one section run, \
          {} refused by the host, {} over VICTORY_INPLACE_MB, {} over the room left in the PC's shared memory; \
          {} let go because their memory changed",
         s[0],
         s[1] >> 20,
         s[2],
         s[3] >> 20,
+        heap_mb,
         s[4],
         s[5],
         s[6],
@@ -1315,8 +1387,11 @@ fn stretch_in(views: &BTreeMap<usize, (usize, usize, u64)>, at: usize, len: usiz
 pub(crate) struct NativeStretch {
     pub(crate) first: usize,
     pub(crate) bytes: usize,
+    /// A duplicate of the section's handle, tied to this generation: what a heap is opened on.
     pub(crate) section: windows_sys::Win32::Foundation::HANDLE,
     pub(crate) offset: u64,
+    /// The section's handle as the view registry knows it: what its size is looked up by.
+    pub(crate) registered: usize,
 }
 
 impl Drop for NativeStretch {
@@ -1378,6 +1453,7 @@ pub(crate) fn native_stretch(at: usize, len: usize) -> Option<NativeStretch> {
         bytes,
         section: duplicate,
         offset,
+        registered: section,
     })
 }
 

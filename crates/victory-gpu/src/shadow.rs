@@ -124,6 +124,9 @@ pub(crate) struct Shadow {
     /// With `place`: the view of ours the heap was opened on, held so the section's pages stay
     /// alive while a placed buffer does ([`crate::inplace::SectionView`]).
     place_keep: Option<std::sync::Arc<crate::inplace::SectionView>>,
+    /// With `place`: the charge the placed copy's region heap makes to the PC's shared budget,
+    /// held while the heap is (so the admission's figure is the heaps still open).
+    place_charge: Option<std::sync::Arc<crate::inplace::HeapCharge>>,
     /// Bytes of this copy whose GPU-visible side is system memory because no device-local side
     /// was made, and why ([`crate::residency::Fallback`]); counted in [`crate::residency`] while
     /// the copy lives. 0 when the GPU-visible side is device-local (or the copy is placed).
@@ -6002,6 +6005,7 @@ impl Shadow {
         shadow.window = window;
         shadow.place = Some((placed.heap, placed.bias));
         shadow.place_keep = placed.keep;
+        shadow.place_charge = placed.charge;
         crate::residency::direct_add(window, len);
         shadow
     }
@@ -6108,6 +6112,7 @@ impl Shadow {
             mapped_own: 0,
             place: None,
             place_keep: None,
+            place_charge: None,
             fallback: (0, crate::residency::Fallback::ViewCopy),
             before_me: Mutex::default(),
             taken_over: Default::default(),
