@@ -347,7 +347,7 @@ pub(super) fn take(host: &Host, dirty: &[(std::sync::Arc<Shadow>, crate::shadow:
     let mut total_moves = 0usize;
     let mut total_pair_words = 0u64;
     for (dirty_idx, (shadow, ranges)) in dirty.iter().enumerate() {
-        let title = shadow.no_mirror();
+        let title = shadow.class_no_mirror();
         let mut runs = Vec::new();
         let mut words = 0usize;
         let mut chunk_start = 0usize;
@@ -402,6 +402,19 @@ pub(super) fn take(host: &Host, dirty: &[(std::sync::Arc<Shadow>, crate::shadow:
             crate::land::each_under(title_moves.len(), &one);
         } else {
             one(0);
+        }
+        // The reference takes the bytes the card is sent: a class copy's refresh no longer copies
+        // title memory into a mirror, so this is where its pre-state is kept equal to what the card
+        // receives (the sparse holder's pieces that exist, or the dense fallback's bytes).
+        for ((shadow, _), copy) in dirty.iter().zip(&copies) {
+            if !copy.title || !shadow.class_no_mirror() {
+                continue;
+            }
+            for &(a, to, n) in &copy.runs {
+                // SAFETY: the send's own memory, and `to` is an offset of it (its runs were packed
+                // there); the holder's piece or bytes are its own.
+                shadow.fill_pre_state(unsafe { (memory.data as *mut u8).add(to as usize) }, a, n);
+            }
         }
     }
     let work: Vec<(usize, &[(usize, usize)], usize)> = chunk_plans

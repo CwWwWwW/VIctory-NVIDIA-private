@@ -127,6 +127,11 @@ pub(crate) struct Shadow {
     /// With `place`: the charge the placed copy's region heap makes to the PC's shared budget,
     /// held while the heap is (so the admission's figure is the heaps still open).
     place_charge: Option<std::sync::Arc<crate::inplace::HeapCharge>>,
+    /// Whether this copy was made in the no-mirror class (`VICTORY_NO_MIRROR` at creation): its
+    /// refresh copies nothing and notes what goes up, its sends read title memory, and its
+    /// pre-state is a sparse holder (`VICTORY_PRE_STATE=sparse`) or a dense one made at its first
+    /// declared write.
+    class_no_mirror: bool,
     /// Bytes of this copy whose GPU-visible side is system memory because no device-local side
     /// was made, and why ([`crate::residency::Fallback`]); counted in [`crate::residency`] while
     /// the copy lives. 0 when the GPU-visible side is device-local (or the copy is placed).
@@ -480,6 +485,12 @@ pub(crate) fn mirror_line() -> String {
         NO_MIRROR_BYTES.load(Ordering::Relaxed) >> 20,
         PROMOTIONS.load(Ordering::Relaxed),
         PROMOTED_BYTES.load(Ordering::Relaxed) >> 20,
+    ) + &format!(
+        "; pre-state holders (VICTORY_PRE_STATE): {} pieces {} MB in {} copies, {} misses",
+        pre_state_stats()[0],
+        pre_state_stats()[1] >> 20,
+        pre_state_stats()[2],
+        pre_state_stats()[3],
     )
 }
 
@@ -611,6 +622,22 @@ pub(crate) fn no_mirror_stats() -> [u64; 4] {
         PROMOTIONS.load(Ordering::Relaxed),
         PROMOTED_BYTES.load(Ordering::Relaxed),
     ]
+}
+
+/// Whether a promoted no-mirror copy keeps its pre-state as sparse 64 KiB pieces
+/// (`VICTORY_PRE_STATE=sparse`) instead of a dense mirror. Read when the first shader write is
+/// declared, so it takes a fresh start; `VICTORY_PRE_STATE=full` (and unset) keep the dense holder.
+static PRE_STATE_SPARSE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+
+fn pre_state_sparse() -> bool {
+    *PRE_STATE_SPARSE
+        .get_or_init(|| std::env::var("VICTORY_PRE_STATE").is_ok_and(|v| v.trim().eq_ignore_ascii_case("sparse")))
+}
+
+/// A test takes the sparse holder without an environment (the switch is read once).
+#[cfg(test)]
+pub(crate) fn sparse_pre_state_for_test() {
+    let _ = PRE_STATE_SPARSE.set(true);
 }
 
 /// What a new copy's host side is ([buffer_sides]).
@@ -912,7 +939,7 @@ impl PreState {
 
     /// Whether the sparse holder is the one.
     fn is_sparse(&self) -> bool {
-        self.sparse.get().is_some()
+        self.base().is_null() && self.sparse.get().is_some()
     }
 
     /// Publishes the dense store a promoted copy was given: its bytes are in place before this.
@@ -931,36 +958,50 @@ impl PreState {
 
     /// Makes every piece holding `[at, at + n)` exist: the pieces a declaration covers.
     fn ensure(&self, at: usize, n: usize) -> bool {
+        if !self.base().is_null() {
+            return true;
+        }
         match self.sparse.get() {
             Some(sparse) => sparse.ensure(at, n),
-            None => !self.base().is_null(),
+            None => false,
         }
     }
 
-    /// Copies `[at, at + n)` from `src` into the pieces that exist (the send's bytes into the
-    /// reference). Returns the bytes copied; the dense holder needs nothing (it is the bytes).
+    /// Copies `[at, at + n)` from `src` into the reference: the dense holder's own bytes, or the
+    /// sparse holder's pieces that exist (a range no write declared keeps no piece). Returns the
+    /// bytes copied.
     fn fill(&self, src: *const u8, at: usize, n: usize) -> usize {
+        let dense = self.base();
+        if !dense.is_null() {
+            // SAFETY: inside the dense reference (the copy's `len` bytes) and the caller's source.
+            unsafe { std::ptr::copy_nonoverlapping(src, dense.add(at), n) };
+            return n;
+        }
         match self.sparse.get() {
             Some(sparse) if n > 0 => sparse.fill(src, at, n),
             _ => 0,
         }
     }
 
+    /// Gives the dense holder back to a copy whose sparse pieces could not be made: the sparse
+    /// holder's pieces go to the arena and the dense bytes become the reference.
+    fn demote_to_dense(&self, dense: *mut u8) {
+        if let Some(sparse) = self.sparse.get() {
+            sparse.clear();
+        }
+        self.dense.store(dense, Ordering::Release);
+    }
+
     /// The bytes at offsets `[at, at + n)` of the copy, when the holder has them.
     #[allow(dead_code)] // (the tests' reader)
     fn bytes(&self, at: usize, n: usize) -> Option<&[u8]> {
         debug_assert!(at.saturating_add(n) <= self.len, "pre-state {at}+{n} of {}", self.len);
-        match self.sparse.get() {
-            Some(sparse) => sparse.bytes(at, n),
-            None => {
-                let dense = self.base();
-                if dense.is_null() {
-                    return None;
-                }
-                // SAFETY: inside the dense reference (the caller's bounds, debug-checked above).
-                Some(unsafe { std::slice::from_raw_parts(dense.add(at).cast_const(), n) })
-            }
+        let dense = self.base();
+        if !dense.is_null() {
+            // SAFETY: inside the dense reference (the caller's bounds, debug-checked above).
+            return Some(unsafe { std::slice::from_raw_parts(dense.add(at).cast_const(), n) });
         }
+        self.sparse.get().and_then(|sparse| sparse.bytes(at, n))
     }
 
     /// The same, writable, when the holder has it: the merge's fetched piece must be one piece of
@@ -968,50 +1009,39 @@ impl PreState {
     /// and the caller must not take the card's bytes.
     fn bytes_mut(&self, at: usize, n: usize) -> Option<&mut [u8]> {
         debug_assert!(at.saturating_add(n) <= self.len, "pre-state {at}+{n} of {}", self.len);
-        match self.sparse.get() {
-            Some(sparse) => sparse.bytes_mut(at, n),
-            None => {
-                let dense = self.base();
-                if dense.is_null() {
-                    return None;
-                }
-                // SAFETY: inside the dense reference (the caller's bounds, debug-checked above);
-                // the caller's locks keep what else writes it out (the merge code's arguments).
-                Some(unsafe { std::slice::from_raw_parts_mut(dense.add(at), n) })
-            }
+        let dense = self.base();
+        if !dense.is_null() {
+            // SAFETY: inside the dense reference (the caller's bounds, debug-checked above); the
+            // caller's locks keep what else writes it out (the merge code's arguments).
+            return Some(unsafe { std::slice::from_raw_parts_mut(dense.add(at), n) });
         }
+        self.sparse.get().and_then(|sparse| sparse.bytes_mut(at, n))
     }
 
     /// The pointer the landing writes the merged bytes through, when the holder has the piece.
     fn ptr(&self, at: usize) -> Option<*mut u8> {
         debug_assert!(at <= self.len, "pre-state offset {at} of {}", self.len);
-        match self.sparse.get() {
-            Some(sparse) => sparse.ptr(at),
-            None => {
-                let dense = self.base();
-                (!dense.is_null()).then(|| unsafe {
-                    // SAFETY: inside the dense reference (debug-checked above).
-                    dense.add(at)
-                })
-            }
+        let dense = self.base();
+        if !dense.is_null() {
+            // SAFETY: inside the dense reference (debug-checked above).
+            return Some(unsafe { dense.add(at) });
         }
+        self.sparse.get().and_then(|sparse| sparse.ptr(at))
     }
 
     /// Puts `bytes` at `at` (inside the reference), making sparse pieces if their range is not
     /// declared yet. False when the holder cannot take them.
     fn write(&self, at: usize, bytes: &[u8]) -> bool {
         debug_assert!(at.saturating_add(bytes.len()) <= self.len, "pre-state write {at}+{} of {}", bytes.len(), self.len);
+        let dense = self.base();
+        if !dense.is_null() {
+            // SAFETY: inside the dense reference (debug-checked above).
+            unsafe { std::ptr::copy_nonoverlapping(bytes.as_ptr(), dense.add(at), bytes.len()) };
+            return true;
+        }
         match self.sparse.get() {
             Some(sparse) => sparse.write(at, bytes),
-            None => {
-                let dense = self.base();
-                if dense.is_null() {
-                    return false;
-                }
-                // SAFETY: inside the dense reference (debug-checked above).
-                unsafe { std::ptr::copy_nonoverlapping(bytes.as_ptr(), dense.add(at), bytes.len()) };
-                true
-            }
+            None => false,
         }
     }
 
@@ -4525,13 +4555,14 @@ fn note_stale(why: usize) {
 /// [`STALE_WHY`] in words (diagnostics).
 #[cfg(feature = "diagnostics")]
 pub(crate) fn stale_why() -> &'static str {
-    const WHY: [&str; 4] = [
+    const WHY: [&str; 5] = [
         "the memory is not watched",
         "the journal does not say what was written",
         "more changed runs than a submission sends up",
         "no snapshot",
+        "the pre-state holder has no bytes for the page",
     ];
-    WHY[STALE_WHY.load(Ordering::Relaxed).min(3)]
+    WHY[STALE_WHY.load(Ordering::Relaxed).min(4)]
 }
 
 /// [`MERGED`], taken.
@@ -6406,6 +6437,7 @@ impl Shadow {
             place: None,
             place_keep: None,
             place_charge: None,
+            class_no_mirror: false,
             fallback: (0, crate::residency::Fallback::ViewCopy),
             before_me: Mutex::default(),
             taken_over: Default::default(),
@@ -7121,12 +7153,16 @@ impl Shadow {
             // bytes for the title's.
             let merging = self.merging.write().unwrap_or_else(|e| e.into_inner());
             let mut before = self.before.lock().unwrap_or_else(|e| e.into_inner());
-            let held = if self.card.is_some() {
-                self.pre_state.base() as usize
-            } else {
-                before.as_mut().map_or(0, |snapshot| snapshot.as_mut_ptr() as usize)
-            };
-            if held == 0 {
+            // A copy in the card's memory reads its page's bytes through the pre-state holder: the
+            // dense holder's whole copy, or the sparse holder's piece that page is in. A page
+            // without a piece (a write no declaration covered) is settled, not compared.
+            let carded = self.card.is_some();
+            if carded && self.pre_state.is_none() {
+                note_stale(3);
+                return true;
+            }
+            let snapshot = (!carded).then(|| before.as_mut().map_or(0, |snapshot| snapshot.as_mut_ptr() as usize));
+            if snapshot == Some(0) {
                 note_stale(3);
                 return true;
             }
@@ -7154,11 +7190,23 @@ impl Shadow {
             let one = |i: usize| {
                 let (lo, hi) = page_of(i);
                 if lo < hi && !over.load(Ordering::Relaxed) {
+                    let held = if carded {
+                        match self.pre_state.ptr(lo - self.start as usize) {
+                            Some(ptr) => ptr,
+                            None => {
+                                note_stale(4);
+                                return;
+                            }
+                        }
+                    } else {
+                        // SAFETY: inside the snapshot, at the page's offset in the copy.
+                        unsafe { (snapshot.expect("a snapshot") as *mut u8).add(lo - self.start as usize) }
+                    };
                     // SAFETY: the reference holds the copy's bytes at the
                     // copy's offsets, and these are in a declared range; the
                     // locks held above keep out what else writes them, and
                     // no two pages are the same.
-                    let outcome = match unsafe { self.merge_page_under_writes(lo, hi - lo, held as *mut u8, &left) } {
+                    let outcome = match unsafe { self.merge_page_under_writes(lo, hi - lo, held, &left) } {
                         Ok(Some((runs, bytes))) => PageMerge::Merged(runs, bytes),
                         Ok(None) => PageMerge::Unread,
                         Err(()) => {
@@ -7283,8 +7331,9 @@ impl Shadow {
                 return Ok(None);
             }
             let at = lo - self.start as usize;
-            // SAFETY: the caller's.
-            let held = unsafe { std::slice::from_raw_parts_mut(held.add(at), n) };
+            // SAFETY: the caller's: the page's bytes in the holder (the dense holder's copy, the
+            // sparse holder's piece, or the snapshot), `n` bytes of it.
+            let held = unsafe { std::slice::from_raw_parts_mut(held, n) };
             if self.card.is_some() {
                 // Whole words go up as pairs, all of them in one
                 // dispatch: only what is a copy of its own counts.
@@ -7769,6 +7818,9 @@ impl Shadow {
     /// 4 KiB that title memory and the CPU's side have alike are left as they
     /// are, and nothing of them is sent ([`land_echo`]).
     fn take_landed(&self, from: usize, to: usize) -> usize {
+        if self.class_no_mirror {
+            return self.copy(from, to);
+        }
         thread_local! {
             static TITLE: std::cell::RefCell<Vec<u8>> = const { std::cell::RefCell::new(Vec::new()) };
         }
@@ -7830,6 +7882,11 @@ impl Shadow {
     /// Copies title memory `[from, to)` (inside the buffer) into the copy;
     /// `known`: the copy held it before ([`send_changed`]).
     fn take(&self, from: usize, to: usize, known: bool) -> usize {
+        if self.class_no_mirror {
+            // A class copy has no CPU side to compare against: its refresh notes the range and its
+            // send reads title memory for it (`copy`'s class branch), as before its promotion.
+            return self.copy(from, to);
+        }
         thread_local! {
             /// A page of title memory, as read.
             static TITLE: std::cell::RefCell<Vec<u8>> = const { std::cell::RefCell::new(Vec::new()) };
@@ -7897,9 +7954,10 @@ impl Shadow {
     fn copy(&self, from: usize, to: usize) -> usize {
         let (start, end) = (self.start as usize, (self.start + self.len) as usize);
         let (from, to) = (from.max(start), to.min(end));
-        if self.no_mirror() {
-            // No CPU side yet (VICTORY_NO_MIRROR): the refresh only notes what must go up,
-            // and the send reads title memory for it before this submission's lists run.
+        if self.class_no_mirror {
+            // A copy of the no-mirror class: the refresh only notes what must go up, and the send
+            // reads title memory for it before this submission's lists run - promoted or not (the
+            // holder is the reference, not a mirror the refresh writes).
             self.changed(from - start, to - start);
             self.card_changed(from - start, to - start);
             return to - from;
@@ -7993,7 +8051,7 @@ impl Shadow {
             // The copy is in the no-mirror class and has no declared writes this submission (a
             // copy with them was promoted at the card work): the bytes of a buffer copy at its
             // place still need a reference for the compare. Promote it now, before the lock.
-            if !self.promote() {
+            if !self.promote(&[(address + from, address + to)]) {
                 crate::host::fail(format_args!(
                     "the CPU side of a copy with no mirror could not be made for a buffer copy at its place"
                 ));
@@ -8022,7 +8080,7 @@ impl Shadow {
     /// card side's pre-state as it is for a copy made with one.
     ///
     /// Whether the copy has a CPU side now; false when the mirror could not be made.
-    pub(crate) fn promote(&self) -> bool {
+    pub(crate) fn promote(&self, declared: &[(usize, usize)]) -> bool {
         let Some(card) = &self.card else {
             return true;
         };
@@ -8031,13 +8089,44 @@ impl Shadow {
         }
         // Serialized with the merges and landings that read this copy's reference: two of the
         // title's submitting threads may declare the copy's first write at the same time, and the
-        // second must find the mirror the first made - not make a second one, free the first with
+        // second must find the holder the first made - not make a second one, free the first with
         // its staging slot, and leave the published pointer to freed bytes.
         let _merging = self.merging.write().unwrap_or_else(|e| e.into_inner());
         if !self.pre_state.is_none() {
             return true;
         }
         let size = card.size;
+        if pre_state_sparse() && self.pre_state.install_sparse(self.start) {
+            NO_MIRROR_BYTES.fetch_sub(size, Ordering::Relaxed);
+            NO_MIRROR_COPIES.fetch_sub(1, Ordering::Relaxed);
+            PROMOTIONS.fetch_add(1, Ordering::Relaxed);
+            PROMOTED_BYTES.fetch_add(size, Ordering::Relaxed);
+            if self.ensure_declared(declared) {
+                tracing::debug!(
+                    copy = self.id,
+                    bytes = size,
+                    "a copy with no CPU side was given a sparse pre-state at its first declared shader write"
+                );
+                return true;
+            }
+            // The pieces could not be made: the dense holder instead, filled whole as before.
+            if let Some((staging, data)) = CardCpu::allocate(size) {
+                let start = self.start as usize;
+                let len = self.len as usize;
+                // SAFETY: the mirror maps `size` bytes, and the copy's `len` are inside it; title
+                // memory's pages are read fault-safe, as the refresh reads them.
+                crate::host::copy_mapped(unsafe { data.add(0) }, start as *const u8, len, false);
+                self.pre_state.demote_to_dense(data);
+                let _ = card.staging.set(staging);
+                tracing::warn!(
+                    copy = self.id,
+                    bytes = size,
+                    "the sparse pre-state's pieces were refused: a dense mirror instead"
+                );
+                return true;
+            }
+            return false;
+        }
         let Some((staging, data)) = CardCpu::allocate(size) else {
             return false;
         };
@@ -8076,6 +8165,60 @@ impl Shadow {
             bytes = size,
             "a copy with no CPU side was promoted at its first declared shader write"
         );
+    }
+
+    /// Makes the CPU-side reference for a class copy's declared shader writes: the first call
+    /// installs the holder (sparse under `VICTORY_PRE_STATE=sparse`, dense otherwise), and every
+    /// call ensures the pieces the declared title ranges cover and fills them from title memory.
+    pub(crate) fn declare_pre_state(&self, declared: &[(usize, usize)]) -> bool {
+        if self.card.is_none() {
+            return true;
+        }
+        if self.pre_state.is_none() && !self.promote(declared) {
+            return false;
+        }
+        self.ensure_declared(declared)
+    }
+
+    /// The sparse holder's pieces that the declared title ranges cover, made and filled from title
+    /// memory: the refresh before a declaration has taken title memory as the copy's bytes, and the
+    /// sends that follow fill the same pieces with the bytes the card receives.
+    fn ensure_declared(&self, declared: &[(usize, usize)]) -> bool {
+        if !self.pre_state.is_sparse() {
+            return true;
+        }
+        let (start, end) = (self.start as usize, (self.start + self.len) as usize);
+        for &(a, b) in declared {
+            let (from, to) = (a.max(start), b.min(end));
+            if from >= to {
+                continue;
+            }
+            let (at, n) = (from - start, to - from);
+            if !self.pre_state.ensure(at, n) {
+                return false;
+            }
+            for index in pieces_of(start, at, at + n) {
+                let (lo, hi) = piece_at(start, self.len as usize, index);
+                let Some(ptr) = self.pre_state.ptr(lo) else {
+                    return false;
+                };
+                // SAFETY: the piece's mapping is `hi - lo` bytes, and title memory is read
+                // fault-safe; the copy's lines are inside its buffer.
+                crate::host::copy_mapped(ptr, (start + lo) as *const u8, hi - lo, false);
+            }
+        }
+        true
+    }
+
+    /// The holder takes the bytes a send made: the dense holder's own bytes, or the sparse holder's
+    /// pieces that exist. Returns the bytes taken (the pre-state line counts the difference).
+    pub(crate) fn fill_pre_state(&self, src: *const u8, at: usize, n: usize) -> usize {
+        self.pre_state.fill(src, at, n)
+    }
+
+    /// Whether this copy was made in the no-mirror class.
+    pub(crate) fn class_no_mirror(&self) -> bool {
+        self.class_no_mirror
     }
 
     /// The copy's CPU side: null while a copy in the no-mirror class has none
@@ -8419,6 +8562,7 @@ impl Shadow {
         // SAFETY: an interface pointer nothing calls.
         let none = || unsafe { std::mem::transmute::<usize, ID3D12Resource>(8) };
         let mut shadow = Shadow::new(none(), std::ptr::null_mut(), 0, start, len);
+        shadow.class_no_mirror = true;
         shadow.card = Some(Card {
             staging: std::sync::OnceLock::new(),
             before: std::sync::OnceLock::new(),
@@ -9297,6 +9441,7 @@ fn lookup(address: u64, len: u64, any: bool) -> Option<Arc<Shadow>> {
         }
         let mut shadow = Shadow::new(buffer, data, gpu, key.0, len);
         shadow.card = card;
+        shadow.class_no_mirror = card_only;
         if crate::residency::class_of(&shadow.buffer) != crate::residency::HeapClass::DeviceLocal {
             shadow.fallback = (size, admission.err().unwrap_or(crate::residency::Fallback::AllocationFailed));
             crate::residency::fallback_add(shadow.fallback.0, shadow.fallback.1);
@@ -9844,6 +9989,7 @@ fn made_window(start: u64, len: u64) -> Option<Arc<Shadow>> {
     let mut shadow = Shadow::new(buffer, data, gpu, start, len);
     shadow.window = true;
     shadow.card = card;
+    shadow.class_no_mirror = card_only;
     if let Some(admission) = admission
         && crate::residency::class_of(&shadow.buffer) != crate::residency::HeapClass::DeviceLocal
     {
@@ -11530,6 +11676,55 @@ mod no_mirror_tests {
         assert_eq!(mirror, &title[..], "the declared range holds title memory's bytes");
         assert!(shadow.card.as_ref().unwrap().staging.get().is_some(), "the mirror is installed");
         assert!(!PRIVATE_CPU_BYTES.load(Ordering::Relaxed).eq(&0) || true);
+    }
+
+    /// The sparse promotion (VICTORY_PRE_STATE=sparse): the declared range's piece is made and
+    /// filled from title memory, the refresh still copies nothing, a later declaration adds its
+    /// piece only, and the holder is the copy's reference.
+    #[test]
+    fn a_sparse_promotion_keeps_only_the_declared_pieces_as_the_reference() {
+        super::sparse_pre_state_for_test();
+        let piece = super::PIECE;
+        let mut title = vec![0u8; 3 * piece];
+        for (i, byte) in title.iter_mut().enumerate() {
+            *byte = (i % 251) as u8;
+        }
+        let start = title.as_ptr() as u64;
+        let shadow = Shadow::unbacked_lazy(start, title.len() as u64);
+        assert!(shadow.class_no_mirror());
+        let before = super::pre_state_stats();
+        let (a, b) = (start as usize + piece + 100, start as usize + piece + 400);
+        assert!(shadow.declare_pre_state(&[(a, b)]));
+        assert!(shadow.pre_state.is_sparse());
+        // The declared piece holds title memory's bytes, and no other piece was made.
+        assert_eq!(
+            shadow.pre_state.bytes_mut(piece + 100, 16).expect("the declared piece exists"),
+            &title[piece + 100..piece + 116]
+        );
+        assert!(shadow.pre_state.bytes_mut(0, 16).is_none(), "no piece before its declaration");
+        let after = super::pre_state_stats();
+        assert_eq!(after[0], before[0] + 1, "one piece");
+        assert_eq!(after[2], before[2] + 1, "one copy holding a sparse pre-state");
+        // The refresh copies nothing: the class's sends read title memory, not a mirror.
+        shadow.copy(a, b);
+        assert!(shadow.data().is_null());
+        assert_eq!(
+            shadow.card.as_ref().unwrap().dirty.lock().unwrap_or_else(|e| e.into_inner()).as_slice(),
+            &[(piece + 100, piece + 400)]
+        );
+        // A later declaration adds its piece; the first keeps its bytes.
+        let (c, d) = (start as usize + 2 * piece + 10, start as usize + 2 * piece + 20);
+        assert!(shadow.declare_pre_state(&[(c, d)]));
+        let end = super::pre_state_stats();
+        assert_eq!(end[0], before[0] + 2, "two pieces");
+        assert_eq!(
+            shadow.pre_state.bytes_mut(piece + 100, 16).expect("the first piece stays"),
+            &title[piece + 100..piece + 116]
+        );
+        assert_eq!(
+            shadow.pre_state.bytes_mut(2 * piece + 10, 10).expect("the second piece exists"),
+            &title[2 * piece + 10..2 * piece + 20]
+        );
     }
 }
 

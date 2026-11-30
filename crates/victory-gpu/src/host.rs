@@ -7055,8 +7055,8 @@ impl Host {
         // (VICTORY_NO_MIRROR): make the mirror now, filled from title memory for the declared
         // ranges and for what the send is about to take; the send, the merge and the landings
         // then find the copy as if it had been made with one.
-        for (shadow, _ranges) in &declared {
-            if shadow.no_mirror() && !shadow.promote() {
+        for (shadow, ranges) in &declared {
+            if shadow.class_no_mirror() && !shadow.declare_pre_state(ranges) {
                 fail(format_args!("the CPU side of a copy with no mirror could not be made at its first declared shader write"));
             }
         }
@@ -7182,7 +7182,7 @@ impl Host {
                                 for &(a, b) in ranges.iter() {
                                     list.CopyBufferRegion(&shadow.buffer, a as u64, staging, a as u64, (b - a) as u64);
                                 }
-                            } else if shadow.no_mirror() {
+                            } else if shadow.class_no_mirror() {
                                 let upload = self.snapshot_title_ranges(list, &shadow.buffer, shadow, ranges);
                                 fallback_uploads.push(upload);
                             } else {
@@ -14558,15 +14558,20 @@ impl Meter {
                 // The copies in the PC's memory and the direct placements beside them, in one
                 // figure: what the direct class removes must show as copies not made.
                 let direct = crate::residency::direct_live();
+                let pre = crate::shadow::pre_state_stats();
                 tracing::info!(
-                    "copies in the PC's memory (system-memory GPU sides, refresh machinery) alive: {} MB, direct placements alive: {} MB ({} windows {} MB, {} title buffers {} MB), their region heaps charge {} MB",
+                    "copies in the PC's memory (system-memory GPU sides, refresh machinery) alive: {} MB, direct placements alive: {} MB ({} windows {} MB, {} title buffers {} MB), their region heaps charge {} MB, pre-state holders (VICTORY_PRE_STATE): {} pieces {} MB in {} copies, {} misses",
                     crate::residency::fallback_live_bytes() >> 20,
                     crate::residency::direct_live_bytes() >> 20,
                     direct[0].0,
                     direct[0].1 >> 20,
                     direct[1].0,
                     direct[1].1 >> 20,
-                    crate::inplace::heap_charge() >> 20
+                    crate::inplace::heap_charge() >> 20,
+                    pre[0],
+                    pre[1] >> 20,
+                    pre[2],
+                    pre[3]
                 );
                 let no_mirror = crate::shadow::no_mirror_stats();
                 if no_mirror[0] > 0 || no_mirror[2] > 0 {

@@ -1823,3 +1823,31 @@ no piece; a piece the arena refuses falls back to the dense holder for that copy
 holder bytes and sparse piece bytes in one line, the same stage, the same failure counting; the target
 is the census's 206 MB of pieces over the run against the 442 MB of dense mirrors alive at the world
 here.
+
+**The migration, in and reviewed (`VICTORY_PRE_STATE=sparse`, opt-in).** The class's promotion now
+installs the sparse holder instead of a dense mirror: `Shadow::declare_pre_state` runs at every
+declared write (not only the first), ensures the 64 KiB pieces the declared title ranges cover and
+fills them from title memory; the class's sends read title memory and fill the pieces they send, so
+the pieces are the bytes the card receives exactly as the dense mirror was; the class's refresh
+copies nothing (a new `class_no_mirror` flag on the copy); `merge_under_writes` resolves each page's
+pointer through the holder and settles a page with no piece; `card_merge`, `card_merge_relay` and
+`land_card` take a fetched piece only where the holder has it (the audit's I7, now enforced by an
+`Option` seam); a piece the arena refuses falls back to the dense holder for that copy. The first
+sparse runs found a real defect: the changes-only window sends (`Shadow::take`) wrote the copy's
+CPU side directly, which a class copy no longer has - a null read in `memcpy` took the title down at
+the start screen. `take`/`take_landed` now route a class copy through `copy()` (the range is noted,
+the send reads title memory). Then, same build and stage (60 s of world each):
+
+| arm | world | failures | pre-state pieces | dense mirrors | copies in the PC's memory | last five frames |
+|---|---|---|---|---|---|---|
+| dense (`VICTORY_PRE_STATE=full`) | reached | 0 | 0 | 328 MB at loading | 3,798 MB | 2.08 fps, copies 10.8-30.5 ms / 51-161 MB |
+| sparse | reached | 0, **0 misses** | 4,766 pieces, 297 MB, in 1,633 copies | 262 MB at loading | 4,098 MB | 3.42 fps, copies 8.5-18.7 ms / 38-66 MB |
+
+The sparse holder is functionally verified (world, no failure, no piece ever missing, no regression
+in the frame figures). The memory question is **not yet answered**: the dense arm's mirror figure was
+taken only at loading (328 MB, before the class's promotions grow it), while the sparse pieces at the
+end are 297 MB; the two cannot be compared at one stage. The switch therefore stays **opt-in**
+(`VICTORY_PRE_STATE=sparse`) until the same-stage comparison is made - the frame line now prints the
+pre-state figures every time, and the next round's first step is to print the dense mirrors there
+too and repeat the pair. The default is a build decision made on measured bytes, not on the number
+of pieces.

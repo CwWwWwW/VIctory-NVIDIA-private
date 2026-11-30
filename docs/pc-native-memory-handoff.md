@@ -400,14 +400,27 @@ has its fallback (design section 22), and the decisions replay in unit tests wit
   private pages of ours. Two new tests drive the holder (stores only what it is given; the merge
   through a sparse piece is the same three-way rule). Suite 960/0/59; no default changed.
   The design sections were also put back in order (43 before 44).
-- Next, in order: (1) the sparse pre-state's migration behind VICTORY_PRE_STATE=sparse: the
-  no-mirror class's promotion installs the holder and ensures the declared pieces from title memory;
-  the class's sends read title and fill the pieces they send; the class's refresh copies nothing;
-  merge_under_writes resolves each page's pointer through the holder and settles where there is no
-  piece; a refused piece falls back to the dense holder for that copy. Then the same-stage A/B: dense
-  mirror bytes against sparse piece bytes in one line, failure counting, the census's 206 MB of
-  pieces over the run against the 442 MB of dense mirrors alive here, then the default; (2) composed
-  placement for holed windows (a shadow's coverage becomes parts, one buffer per openable stretch,
-  the draw/binding sites using the part that holds the address, remaining ranges kept as copies) and
-  its same-stage A/B; (3) the repeated A/B of the net-memory claim; (4) same-stage comparisons,
-  failure counting and small revertible commits; no default is left on this laptop's numbers alone.
+- Round 42 (2026-12-01): the sparse pre-state migration is in behind VICTORY_PRE_STATE=sparse
+  (opt-in; design section 45). declare_pre_state runs at every declared write: promotion installs the
+  holder (sparse, or dense if the pieces are refused), every declaration ensures the 64 KiB pieces
+  its title range covers and fills them from title memory; the class's sends read title memory and
+  fill the pieces they send; the class's refresh copies nothing (a new class_no_mirror flag);
+  merge_under_writes resolves each page's pointer through the holder and settles a page with no
+  piece; card_merge/card_merge_relay/land_card take a fetched piece only where the holder has it
+  (the Option seam, I7 enforced); a refused piece falls back to dense for that copy. The first
+  sparse runs found a real defect and it is fixed: the changes-only window sends (Shadow::take) wrote
+  the copy's CPU side directly, a class copy no longer has one, and a null read in memcpy took the
+  title down at the start screen; take/take_landed now route class copies through copy(). Same build
+  and stage A/B (60 s of world): dense - world, 0 failures, mirrors 328 MB at loading, copies in the
+  PC's memory 3,798 MB, max shared 6,079, last five frames 2.08 fps; sparse - world, 0 failures,
+  0 pre-state misses, 4,766 pieces 297 MB in 1,633 copies at the end, mirrors 262 MB at loading,
+  copies in the PC's memory 4,098 MB, max shared 6,689, last five frames 3.42 fps, copies 38-66 MB a
+  frame against 51-161 MB. The sparse holder is functionally verified; the memory gain is not yet
+  shown at one stage (the dense arm's mirror figure was taken at loading only), so the switch stays
+  opt-in and the frame line now prints the pre-state figures every time. Suite 961/0/59.
+- Next, in order: (1) put the dense mirror bytes into the frame line and repeat the pair at one stage
+  (world +20 s and +55 s), then decide the default; (2) composed placement for holed windows (a
+  shadow's coverage becomes parts, one buffer per openable stretch, the draw/binding sites using the
+  part that holds the address, remaining ranges kept as copies) and its same-stage A/B; (3) the
+  repeated A/B of the net-memory claim; (4) same-stage comparisons, failure counting and small
+  revertible commits; no default is left on this laptop's numbers alone.
