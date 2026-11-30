@@ -568,6 +568,7 @@ fn view_stretch(start: u64, end: u64, clamp: (u64, u64)) -> Option<(u64, u64)> {
 /// range is holed or scattered across sections cannot be one placed buffer; the stretch that
 /// holds what a draw asked for can be, which is what this is for. `None` leaves the caller to
 /// make a copy. Returns the placement and the title range it covers.
+#[allow(dead_code)] // Not wired: ask-level stretches duplicate a window's coverage (docs section 30); kept for a whole-window multi-run design.
 pub(crate) fn place_stretch(start: u64, end: u64, clamp: (u64, u64), window: bool) -> Option<(Placed, u64, u64)> {
     let made = place_stretch_paths(start, end, clamp, window, fallback_paths(level(), view_on(), window));
     if let Some((_, from, to)) = &made {
@@ -2654,5 +2655,125 @@ mod stretch_tests {
         drop(placed);
         // SAFETY: our allocation.
         unsafe { windows_sys::Win32::System::Memory::VirtualFree(base as *mut c_void, 0, windows_sys::Win32::System::Memory::MEM_RELEASE) };
+    }
+}
+
+#[cfg(test)]
+mod budget_tests {
+    use std::ffi::c_void;
+
+    /// What the shared (non-local) and local budgets say, (budget, usage) each, on the real card.
+    fn budget(adapter: &windows::Win32::Graphics::Dxgi::IDXGIAdapter3) -> Option<[(u64, u64); 2]> {
+        use windows::Win32::Graphics::Dxgi::*;
+        let mut local = DXGI_QUERY_VIDEO_MEMORY_INFO::default();
+        let mut shared = DXGI_QUERY_VIDEO_MEMORY_INFO::default();
+        // SAFETY: plain queries that fill our structures.
+        unsafe {
+            adapter.QueryVideoMemoryInfo(0, DXGI_MEMORY_SEGMENT_GROUP_LOCAL, &mut local).ok()?;
+            adapter.QueryVideoMemoryInfo(0, DXGI_MEMORY_SEGMENT_GROUP_NON_LOCAL, &mut shared).ok()?;
+        }
+        Some([(local.Budget, local.CurrentUsage), (shared.Budget, shared.CurrentUsage)])
+    }
+
+    /// The first real adapter with 2 GiB or more of its own memory, its device, and its adapter for
+    /// the budget queries.
+    fn card() -> Option<(windows::Win32::Graphics::Direct3D12::ID3D12Device, windows::Win32::Graphics::Dxgi::IDXGIAdapter3, String)> {
+        use windows::Win32::Graphics::Direct3D::D3D_FEATURE_LEVEL_12_0;
+        use windows::Win32::Graphics::Direct3D12::*;
+        use windows::Win32::Graphics::Dxgi::*;
+        use windows::core::Interface;
+        // SAFETY: plain DXGI enumeration and device creation; the card is opened and released here.
+        unsafe {
+            let factory: IDXGIFactory4 = CreateDXGIFactory2(DXGI_CREATE_FACTORY_FLAGS(0)).ok()?;
+            let mut i = 0;
+            while let Ok(adapter) = factory.EnumAdapters1(i) {
+                i += 1;
+                let Ok(desc) = adapter.GetDesc1() else { continue };
+                if desc.Flags & DXGI_ADAPTER_FLAG_SOFTWARE.0 as u32 != 0 || (desc.DedicatedVideoMemory as u64) < (2 << 30) {
+                    continue;
+                }
+                let name = String::from_utf16_lossy(&desc.Description).trim_end_matches(char::from(0)).to_string();
+                let mut device: Option<ID3D12Device> = None;
+                if D3D12CreateDevice(&adapter.cast::<IDXGIAdapter>().ok()?, D3D_FEATURE_LEVEL_12_0, &mut device).is_err() {
+                    continue;
+                }
+                if let (Some(device), Ok(adapter3)) = (device, adapter.cast::<IDXGIAdapter3>()) {
+                    return Some((device, adapter3, name));
+                }
+            }
+            None
+        }
+    }
+
+    /// A buffer the way the copy machinery's system side is made: a CUSTOM heap, write-back pages,
+    /// pool L0 (host::shared_buffer_own), and its cost against the budgets.
+    fn system_buffer(device: &windows::Win32::Graphics::Direct3D12::ID3D12Device, bytes: u64) -> Option<windows::Win32::Graphics::Direct3D12::ID3D12Resource> {
+        use windows::Win32::Graphics::Direct3D12::*;
+        use windows::Win32::Graphics::Dxgi::Common::DXGI_SAMPLE_DESC;
+        let heap = D3D12_HEAP_PROPERTIES {
+            Type: D3D12_HEAP_TYPE_CUSTOM,
+            CPUPageProperty: D3D12_CPU_PAGE_PROPERTY_WRITE_BACK,
+            MemoryPoolPreference: D3D12_MEMORY_POOL_L0,
+            ..Default::default()
+        };
+        let desc = D3D12_RESOURCE_DESC {
+            Dimension: D3D12_RESOURCE_DIMENSION_BUFFER,
+            Width: bytes.max(1),
+            Height: 1,
+            DepthOrArraySize: 1,
+            MipLevels: 1,
+            SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+            Layout: D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
+            ..Default::default()
+        };
+        let mut out: Option<windows::Win32::Graphics::Direct3D12::ID3D12Resource> = None;
+        // SAFETY: a plain upload buffer; the resource is released by the caller.
+        unsafe { device.CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &desc, D3D12_RESOURCE_STATE_GENERIC_READ, None, &mut out) }.ok()?;
+        out
+    }
+
+    /// The measured question of section 28: what a placed heap over the title's own private memory
+    /// costs against the GPU's memory budgets, next to a plain system-memory buffer of the same size.
+    /// Run with --ignored --nocapture on the card.
+    #[test]
+    #[ignore = "needs the real card: measures the shared budget of placed heaps"]
+    fn a_placed_heap_spends_the_shared_budget_like_a_system_buffer() {
+        let Some((device, adapter, name)) = card() else {
+            eprintln!("no real card here");
+            return;
+        };
+        if windows::core::Interface::cast::<windows::Win32::Graphics::Direct3D12::ID3D12Device13>(&device).is_err() {
+            eprintln!("the card has no part opening (ID3D12Device13)");
+            return;
+        }
+        eprintln!("card: {name}");
+        let before = budget(&adapter).expect("the card answers the budget question");
+        eprintln!("budget before: local {}/{} MB, shared {}/{} MB", before[0].0 >> 20, before[0].1 >> 20, before[1].0 >> 20, before[1].1 >> 20);
+        for mb in [4u64, 16, 64] {
+            let bytes = mb << 20;
+            let plain = system_buffer(&device, bytes);
+            let after_plain = budget(&adapter).expect("budget");
+            let plain_local = after_plain[0].1.saturating_sub(before[0].1) >> 20;
+            let plain_shared = after_plain[1].1.saturating_sub(before[1].1) >> 20;
+            drop(plain);
+            std::thread::sleep(std::time::Duration::from_millis(100));
+            let after_drop = budget(&adapter).expect("budget");
+            // SAFETY: memory of this test's own.
+            let base = unsafe { windows_sys::Win32::System::Memory::VirtualAlloc(std::ptr::null(), bytes as usize, windows_sys::Win32::System::Memory::MEM_RESERVE | windows_sys::Win32::System::Memory::MEM_COMMIT, windows_sys::Win32::System::Memory::PAGE_READWRITE) } as u64;
+            assert!(base != 0);
+            // SAFETY: the allocation, touched so it is resident.
+            unsafe { std::ptr::write_bytes(base as *mut u8, 0x5A, bytes as usize) };
+            let placed = super::place_part(&device, base, bytes).expect("the part opening takes a committed private allocation");
+            let after_placed = budget(&adapter).expect("budget");
+            let placed_local = after_placed[0].1.saturating_sub(after_drop[0].1) >> 20;
+            let placed_shared = after_placed[1].1.saturating_sub(after_drop[1].1) >> 20;
+            eprintln!("{mb} MB: plain system buffer: shared +{plain_shared} MB, local +{plain_local} MB; placed heap over private memory: shared +{placed_shared} MB, local +{placed_local} MB");
+            drop(placed);
+            std::thread::sleep(std::time::Duration::from_millis(100));
+            // SAFETY: our allocation.
+            unsafe { windows_sys::Win32::System::Memory::VirtualFree(base as *mut c_void, 0, windows_sys::Win32::System::Memory::MEM_RELEASE) };
+        }
+        let after = budget(&adapter).expect("budget");
+        eprintln!("budget after: local {}/{} MB, shared {}/{} MB", after[0].0 >> 20, after[0].1 >> 20, after[1].0 >> 20, after[1].1 >> 20);
     }
 }
