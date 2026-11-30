@@ -559,9 +559,12 @@ fn view_stretch(start: u64, end: u64, clamp: (u64, u64)) -> Option<(u64, u64)> {
 /// range is holed or scattered across sections cannot be one placed buffer; the stretch that
 /// holds what a draw asked for can be, which is what this is for. `None` leaves the caller to
 /// make a copy. Returns the placement and the title range it covers.
-#[allow(dead_code)] // The window-stretch route is not wired yet: its accounting showed one bad window in a run (docs section 26).
 pub(crate) fn place_stretch(start: u64, end: u64, clamp: (u64, u64), window: bool) -> Option<(Placed, u64, u64)> {
-    place_stretch_paths(start, end, clamp, window, fallback_paths(level(), view_on(), window))
+    let made = place_stretch_paths(start, end, clamp, window, fallback_paths(level(), view_on(), window));
+    if let Some((_, from, to)) = &made {
+        tracing::info!(start = format_args!("{start:#x}"), end = format_args!("{end:#x}"), from = format_args!("{from:#x}"), to = format_args!("{to:#x}"), "a window's openable stretch placed");
+    }
+    made
 }
 
 /// [`place_stretch`] with the paths given, for the tests: `(view memory, private memory)`.
@@ -617,12 +620,24 @@ pub(crate) fn place_fallback(start: u64, len: u64, window: bool) -> Option<Place
     None
 }
 
+/// `VICTORY_INPLACE_TRACE=1`: every count and every drop of a placed body is logged with its
+/// bytes, so a place/drop pairing that does not balance (the live figure went negative once,
+/// docs section 26) can be found in a run.
+fn trace() -> bool {
+    static ON: std::sync::LazyLock<bool> =
+        std::sync::LazyLock::new(|| std::env::var_os("VICTORY_INPLACE_TRACE").is_some_and(|v| v == "1"));
+    *ON
+}
+
 /// Something placed elsewhere (`crate::port`) in the same form: counted as
 /// [`place_for`] counts, so that [`gone`] takes it off again.
 pub(crate) fn counted(window: bool, bytes: u64) {
     let at = if window { 0 } else { 2 };
     STATS[at].fetch_add(1, Ordering::Relaxed);
     STATS[at + 1].fetch_add(bytes, Ordering::Relaxed);
+    if trace() {
+        tracing::info!(window, bytes, live = STATS[at + 1].load(Ordering::Relaxed), "in place: counted");
+    }
 }
 
 /// What [`place_for`] gave is gone.
@@ -630,6 +645,9 @@ pub(crate) fn gone(window: bool, bytes: u64) {
     let at = if window { 0 } else { 2 };
     STATS[at].fetch_sub(1, Ordering::Relaxed);
     STATS[at + 1].fetch_sub(bytes, Ordering::Relaxed);
+    if trace() {
+        tracing::info!(window, bytes, live = STATS[at + 1].load(Ordering::Relaxed), "in place: gone");
+    }
 }
 
 /// Whether anything is in place at all (a quick look, for callers that

@@ -1071,3 +1071,39 @@ Next: find the accounting bug before trusting the route - the place/drop pairing
 under `loose`, `in_place_let_go` and `let_go_idle` (a stretch is inserted under its own range, not
 the window's key, so a drop must remove exactly one entry) - with a unit test or a debug run that
 logs every `inplace::counted`/`gone` with its range; then wire it again and measure.
+
+## 27. The openable-stretch route works; its limit is one heap per stretch
+
+Section 26's accounting figure was a bug with a plain cause: the window creation passed the stretch's
+**end address where a length goes** (`Shadow::placed(placed, from, to, true)`). A placed shadow of
+len 0x511890000 bytes then inflated the live figure on creation and underflowed it on drop - the
+trace added for this (`VICTORY_INPLACE_TRACE=1`; every `counted`/`gone` with its bytes and the live
+figure) shows it exactly: `counted ... bytes=65536 live=27394048`, then
+`gone ... bytes=21769027584 live=18446744051967918080`, and 21,769,027,584 is the stretch's end
+address. Fixed to `to - from`.
+
+With the fix, the route runs and the ledger is coherent (same switches as section 25, the stretch
+route on, `VICTORY_INPLACE_MB` setting the cap):
+
+| cap | directly backed, a loading frame | turned down |
+|---|---|---|
+| 1,536 MB | 4,758 windows, 1,536 MB (exactly the cap) | 24,304 not openable, 10,302 over the cap |
+| 2,048 MB | 5,934 windows, 2,048 MB (exactly the cap) | 28,831 not openable, 10,445 over the cap |
+| 4,096 MB | 11,645 windows, 4,096 MB (exactly the cap) | 51,990 not openable, 10,485 over the cap |
+
+The live figures follow the counts and the cap exactly, no underflow, no `not a sensible range`
+refusal, no device removal. The yield rose from section 25's 216-246 MB (whole windows only) to the
+cap: the asks a draw names lie inside openable runs far more often than whole cells do.
+
+What the runs also showed is the route's limit. All three runs died in the loading frame, not at the
+world: `no shared buffer ... 0x8007000E` for 6 MiB requests with "the PC's shared with the card
+7,435 MB in use" and the card's own 5,721 of 7,033 MB - the GPU's shared-memory budget, not the
+process commit. Each private-memory stretch placement opens **a heap of its own** (the private route
+has no shared region: `place_part` asks `OpenExistingHeapFromAddress1` per placement, unlike the
+page pool's `REGIONS`), so thousands of placed stretches mean thousands of D3D12 heaps and their
+pinned ranges against the shared budget; section 25's 216 MB was 33 of them and the run reached the
+world. The fix is the one the section path already has: a shared heap per private committed region
+(open once per allocation or run, place each stretch's buffer in it at its offset), with the region
+size bounded as `REGION_MOST` bounds a section run, and a placement-count figure in the ledger. Until
+that lands the route stays behind its switches (`VICTORY_INPLACE=3` and/or `VICTORY_INPLACE_VIEW`),
+as the legacy in-place levels do.

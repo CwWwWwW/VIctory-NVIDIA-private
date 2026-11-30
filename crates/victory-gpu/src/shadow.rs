@@ -9074,15 +9074,19 @@ fn loose(address: u64, end: u64, unsized_ask: bool, any: bool) -> Option<Arc<Sha
         note(shadow);
         return Some(shadow.clone());
     }
-    let shadow = made_window(start, len)?;
+    let sized = end > address.saturating_add(1);
+    let shadow = made_window(start, len, sized.then_some((address, end)))?;
     note(&shadow);
-    map.insert((start, len), shadow.clone());
+    // (A placed stretch covers its own range, not the window's.)
+    map.insert((shadow.start, shadow.len), shadow.clone());
     Some(shadow)
 }
 
 /// A new copy of the window `[start, start + len)` of title memory outside
-/// buffers (not yet in [`LOOSE`]).
-fn made_window(start: u64, len: u64) -> Option<Arc<Shadow>> {
+/// buffers (not yet in [`LOOSE`]). `ask` is the range a sized ask named, when it named one:
+/// a window whose whole range cannot be opened in place may still place the openable stretch
+/// that holds the ask ([`crate::inplace::place_stretch`]).
+fn made_window(start: u64, len: u64, ask: Option<(u64, u64)>) -> Option<Arc<Shadow>> {
     // In place, if asked for and the window's memory can be opened: the
     // window is the title's own memory, with nothing to copy.
     if let Some(placed) = crate::port::place_for(start, len, true).or_else(|| crate::inplace::place_for(start, len, true)) {
@@ -9106,12 +9110,22 @@ fn made_window(start: u64, len: u64) -> Option<Arc<Shadow>> {
     let admission = if card_late_blocked { None } else { Some(window_admission(len)) };
     // The windows the policy refuses a device-local side would stay in system memory: place them
     // over the title's own backing when it can be opened (`crate::inplace::place_fallback`).
-    if admission.as_ref().is_some_and(|a| a.is_err())
-        && let Some(placed) = crate::inplace::place_fallback(start, len, true)
-    {
-        let shadow = Arc::new(Shadow::placed(placed, start, len, true));
-        remember_placed(&shadow);
-        return Some(shadow);
+    if admission.as_ref().is_some_and(|a| a.is_err()) {
+        if let Some(placed) = crate::inplace::place_fallback(start, len, true) {
+            let shadow = Arc::new(Shadow::placed(placed, start, len, true));
+            remember_placed(&shadow);
+            return Some(shadow);
+        }
+        // The window's range is holed or scattered across sections; the stretch that holds
+        // what the ask named may still be one openable run.
+        if let Some((ask_start, ask_end)) = ask
+            && let Some((placed, from, to)) = crate::inplace::place_stretch(ask_start, ask_end, (start, start + 2 * WINDOW), true)
+        {
+            tracing::info!(start = format_args!("{from:#x}"), bytes = to - from, ask = format_args!("{ask_start:#x}+{}", ask_end - ask_start), "a window placed over the openable stretch of its ask");
+            let shadow = Arc::new(Shadow::placed(placed, from, to - from, true));
+            remember_placed(&shadow);
+            return Some(shadow);
+        }
     }
     let card_side: fn(u64) -> Option<ID3D12Resource> =
         |len| if card_late() > 0 && !windows_own() { None } else { window_card_for(len) };
@@ -9216,7 +9230,7 @@ fn grown(address: u64, end: u64, unsized_ask: bool, note: &dyn Fn(&Shadow)) -> O
     // one takes in.
     let now = map.range((cell, 0)..(cell + WINDOW, 0)).next().map(|(&key, shadow)| (key, shadow.clone()));
     let (from, to) = grown_extent(address, reach, now.as_ref().map(|(key, _)| *key));
-    let shadow = made_window(from, to - from)?;
+    let shadow = made_window(from, to - from, None)?;
     if let Some((key, old)) = now {
         use windows::core::Interface;
         map.remove(&key);

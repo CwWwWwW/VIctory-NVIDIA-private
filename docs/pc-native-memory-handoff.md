@@ -150,3 +150,12 @@ has its fallback (design section 22), and the decisions replay in unit tests wit
   debug the place/drop pairing of a placed window (inserted under its own range, not the window key)
   with counted/gone logging; then rewire and measure. Also: windows are the whole system-memory
   population on this host because `window_card_most` is 0 under an 8 GiB card budget.
+
+- Section 27 (docs/pc-native-memory.md): the stretch route's accounting bug was a length/address
+  mix-up (`Shadow::placed(placed, from, to, true)`), found with VICTORY_INPLACE_TRACE=1; fixed. With
+  the fix the route places 4,758 / 5,934 / 11,645 windows (1,536 / 2,048 / 4,096 MB - exactly the
+  cap) with coherent live figures. New limit found: each private stretch opens its own heap, and
+  thousands of heaps exhaust the GPU's **shared memory** at loading (E_OUTOFMEMORY, shared 7.4 GB
+  of 7.2 GB), where section 25's 33 whole-window heaps reached the world. Next: a shared heap per
+  private committed region (as `REGIONS` does for section runs) and a placement-count ledger figure;
+  the route stays behind its switches until then. `VICTORY_INPLACE_TRACE=1` stays as the tool.
