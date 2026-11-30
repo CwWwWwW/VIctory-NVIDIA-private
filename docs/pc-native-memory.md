@@ -1542,3 +1542,18 @@ raised safely, a larger arena costing disk only as it is used. The change was pr
 default's backing behaviour and had not been measured with the flag in a title run, and the
 migration's rule is that no default changes on an unmeasured trade. It is one small step for the
 next round: flag, run, compare the line's allocation against the handed-out bytes, then decide.
+
+### 40.1 The sparse flag, validated and kept
+
+The FSCTL_SET_SPARSE prototype was re-applied (before set_len in mirror_arena_make) and measured in
+the same launcher configuration at the same stage:
+
+- file-backed mirrors alive: 994 MB;
+- arena reserve: 6144 MB; handed out: 994 MB;
+- **file allocation: 294 MB** - against 6144 MB without the flag (section 40).
+
+Sparse clusters follow the pages actually written (294 MB at that moment, growing with the mirrors)
+rather than the handed-out bytes or the reserve, so the file backing is now genuinely sparse: the
+reserve of 6 GB costs disk only as it is written, and a larger reserve is safe on that dimension.
+The flag is part of the mirror arena from this commit; the mirror line is the measurement. Suite on
+the final tree: 956 passed, 0 failed, 59 ignored.

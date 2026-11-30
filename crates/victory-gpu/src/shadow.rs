@@ -269,6 +269,30 @@ mod mirror_budget_tests {
     }
 }
 
+/// Marks the mirror file sparse (`FSCTL_SET_SPARSE`): the arena's clusters then follow the written
+/// mirrors, not the virtual reserve (measured without the flag: 6144 MB allocated against 995 MB
+/// handed out, section 40). Filesystems without sparse support ignore it; the allocation line in
+/// [`mirror_line`] shows the result.
+fn set_sparse(file: &std::fs::File) {
+    use std::os::windows::io::AsRawHandle;
+    use windows_sys::Win32::System::IO::DeviceIoControl;
+    const FSCTL_SET_SPARSE: u32 = 0x0009_00C4;
+    let mut returned = 0u32;
+    // SAFETY: a plain ioctl on the file's handle, no buffers, its return ignored on purpose.
+    unsafe {
+        DeviceIoControl(
+            file.as_raw_handle() as _,
+            FSCTL_SET_SPARSE,
+            std::ptr::null(),
+            0,
+            std::ptr::null_mut(),
+            0,
+            &mut returned,
+            std::ptr::null_mut(),
+        );
+    }
+}
+
 fn mirror_arena_make(size: u64) -> Option<MirrorArena> {
     use std::os::windows::fs::OpenOptionsExt;
     use std::os::windows::io::AsRawHandle;
@@ -286,6 +310,7 @@ fn mirror_arena_make(size: u64) -> Option<MirrorArena> {
         .custom_flags(FILE_FLAG_DELETE_ON_CLOSE)
         .open(&path)
         .ok()?;
+    set_sparse(&file);
     file.set_len(size).ok()?;
     // SAFETY: a writable file of at least size bytes, kept open by the arena; the section is unnamed.
     let mapping: HANDLE = unsafe {
