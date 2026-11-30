@@ -500,6 +500,96 @@ fn place_view_checked(start: u64, len: u64, window: bool) -> Option<Placed> {
     }
 }
 
+/// The largest stretch of private memory committed read-write, in one allocation, that holds
+/// `[start, end)` and lies inside `clamp` (on 64 KiB lines).
+fn private_stretch(start: u64, end: u64, clamp: (u64, u64)) -> Option<(u64, u64)> {
+    const K: u64 = K64 as u64;
+    let mut from = (start & !(K - 1)).max(clamp.0);
+    let mut to = end.max(start + 1).next_multiple_of(K).min(clamp.1);
+    if from > start || to < end {
+        return None;
+    }
+    let page = |at: u64| -> Option<mem::MEMORY_BASIC_INFORMATION> {
+        // SAFETY: plain data filled in by the query.
+        let mut info: mem::MEMORY_BASIC_INFORMATION = unsafe { std::mem::zeroed() };
+        // SAFETY: a valid out pointer of the right size.
+        (unsafe { mem::VirtualQuery(at as *const c_void, &mut info, size_of_val(&info)) } != 0).then_some(info)
+    };
+    let first = page(from)?;
+    if first.State != mem::MEM_COMMIT || first.Type != mem::MEM_PRIVATE || first.Protect != mem::PAGE_READWRITE {
+        return None;
+    }
+    let allocation = first.AllocationBase as u64;
+    let whole = |q: &mem::MEMORY_BASIC_INFORMATION| {
+        q.AllocationBase as u64 == allocation
+            && q.State == mem::MEM_COMMIT
+            && q.Type == mem::MEM_PRIVATE
+            && q.Protect == mem::PAGE_READWRITE
+    };
+    while from > clamp.0 {
+        let Some(q) = page(from - K) else { break };
+        if !whole(&q) {
+            break;
+        }
+        from -= K;
+    }
+    while to < clamp.1 {
+        let Some(q) = page(to) else { break };
+        if !whole(&q) {
+            break;
+        }
+        to += K;
+    }
+    (from <= start && to >= end && private_whole(from as usize, (to - from) as usize)).then_some((from, to))
+}
+
+/// The largest stretch of title view memory that is one run of one section and holds
+/// `[start, end)`, clamped to `clamp` on 64 KiB lines.
+fn view_stretch(start: u64, end: u64, clamp: (u64, u64)) -> Option<(u64, u64)> {
+    let len = end.saturating_sub(start).max(1);
+    let (first, bytes, _, _) = stretch_in(&views().views, start as usize, len as usize)?;
+    let from = (first as u64).max(clamp.0);
+    let to = (first as u64 + bytes as u64).min(clamp.1);
+    (from <= start && to >= end).then_some((from, to))
+}
+
+/// A placed window over the largest openable stretch that holds the ask `[start, end)` and lies
+/// inside `clamp`: the page pool's view memory first (`VICTORY_INPLACE_VIEW`), then private
+/// memory (`VICTORY_INPLACE=3`), on the same terms as [`place_fallback`]. A window whose own
+/// range is holed or scattered across sections cannot be one placed buffer; the stretch that
+/// holds what a draw asked for can be, which is what this is for. `None` leaves the caller to
+/// make a copy. Returns the placement and the title range it covers.
+#[allow(dead_code)] // The window-stretch route is not wired yet: its accounting showed one bad window in a run (docs section 26).
+pub(crate) fn place_stretch(start: u64, end: u64, clamp: (u64, u64), window: bool) -> Option<(Placed, u64, u64)> {
+    place_stretch_paths(start, end, clamp, window, fallback_paths(level(), view_on(), window))
+}
+
+/// [`place_stretch`] with the paths given, for the tests: `(view memory, private memory)`.
+fn place_stretch_paths(start: u64, end: u64, clamp: (u64, u64), window: bool, (view, private): (bool, bool)) -> Option<(Placed, u64, u64)> {
+    let sensible = |from: u64, to: u64| -> bool {
+        if to <= from || to - from > 16 << 20 || from > start || to < end {
+            tracing::error!(start = format_args!("{start:#x}"), end = format_args!("{end:#x}"), from = format_args!("{from:#x}"), to = format_args!("{to:#x}"), "in place stretch refused: not a sensible range for the ask");
+            return false;
+        }
+        true
+    };
+    if view
+        && let Some((from, to)) = view_stretch(start, end, clamp)
+        && sensible(from, to)
+        && let Some(placed) = place_view_checked(from, to - from, window)
+    {
+        return Some((placed, from, to));
+    }
+    if private
+        && let Some((from, to)) = private_stretch(start, end, clamp)
+        && sensible(from, to)
+        && let Some(placed) = place_private(from, to - from, window)
+    {
+        return Some((placed, from, to));
+    }
+    None
+}
+
 /// Which direct-placement paths a copy that was refused a device-local side may take, in order:
 /// the page pool's view memory (`VICTORY_INPLACE_VIEW`), then private memory
 /// (`VICTORY_INPLACE=3` and more, the fallback substitution). Pure, so the policy can be tested
@@ -2483,5 +2573,59 @@ pub(crate) mod tests {
         assert_eq!(fallback_paths(0, 1, false), (false, false));
         assert_eq!(fallback_paths(0, 2, false), (true, false));
         assert_eq!(fallback_paths(3, 2, false), (true, true));
+    }
+}
+
+
+#[cfg(test)]
+mod stretch_tests {
+    use super::{place_stretch_paths, private_stretch};
+    use std::ffi::c_void;
+
+    const K: u64 = 64 << 10;
+
+    /// The committed private allocation around an ask is the stretch; a range beyond it is not.
+    #[test]
+    fn private_stretch_is_the_committed_allocation_around_the_ask() {
+        // SAFETY: memory of this test's own.
+        let base = unsafe { windows_sys::Win32::System::Memory::VirtualAlloc(std::ptr::null(), 3 * K as usize, windows_sys::Win32::System::Memory::MEM_RESERVE | windows_sys::Win32::System::Memory::MEM_COMMIT, windows_sys::Win32::System::Memory::PAGE_READWRITE) } as u64;
+        assert!(base != 0);
+        // SAFETY: the allocation; three pages.
+        unsafe { std::ptr::write_bytes(base as *mut u8, 0x5A, 3 * K as usize) };
+        let (from, to) = private_stretch(base + 100, base + 400, (base, base + 3 * K)).expect("the allocation is one committed private stretch");
+        assert_eq!((from, to), (base, base + 3 * K), "the whole allocation, 64 KiB lines");
+        // A clamp inside the allocation cuts it: the ask still fits.
+        let (from, to) = private_stretch(base + 100, base + 400, (base, base + K)).expect("the first page holds the ask");
+        assert_eq!((from, to), (base, base + K));
+        // An ask that reaches past the clamp cannot be covered: no placement.
+        assert!(private_stretch(base + K + 100, base + 2 * K + 100, (base, base + K)).is_none());
+        // SAFETY: our allocation.
+        unsafe { windows_sys::Win32::System::Memory::VirtualFree(base as *mut c_void, 0, windows_sys::Win32::System::Memory::MEM_RELEASE) };
+    }
+
+    /// The stretch the decision picks is one the part opening takes, and the GPU reads its bytes.
+    #[test]
+    fn warp_a_private_stretch_opens_as_a_heap_and_the_gpu_reads_its_bytes() {
+        let _turn = crate::indirect::tests::warp_turn();
+        let Some(device) = crate::inplace::tests::warp() else { return; };
+        if windows::core::Interface::cast::<windows::Win32::Graphics::Direct3D12::ID3D12Device13>(&device).is_err() {
+            return;
+        }
+        // SAFETY: memory of this test's own.
+        let base = unsafe { windows_sys::Win32::System::Memory::VirtualAlloc(std::ptr::null(), 4 * K as usize, windows_sys::Win32::System::Memory::MEM_RESERVE | windows_sys::Win32::System::Memory::MEM_COMMIT, windows_sys::Win32::System::Memory::PAGE_READWRITE) } as u64;
+        assert!(base != 0);
+        let pattern: Vec<u8> = (0..4 * K as usize).map(|i| (i * 37 % 251) as u8).collect();
+        // SAFETY: the allocation, four pages.
+        unsafe { std::ptr::copy_nonoverlapping(pattern.as_ptr(), base as *mut u8, pattern.len()) };
+        let (from, to) = private_stretch(base + 0x1000, base + 0x1000 + 256, (base, base + 4 * K)).expect("the allocation is one committed private stretch");
+        assert_eq!((from, to), (base, base + 4 * K));
+        // place_private asks the process's own device; the opening is the primitive, on the test's.
+        let placed = super::place_part(&device, from, to - from).expect("the part opening takes the stretch");
+        let mut rig = super::Rig::new(&device).expect("a rig on the software adapter");
+        let got = rig.fetch(&placed.buffer, placed.bias + 0x1000, 256).expect("the GPU reads the placed bytes");
+        assert!(got == &pattern[0x1000..0x1000 + 256], "the GPU reads what the title's memory holds");
+        drop(placed);
+        // SAFETY: our allocation.
+        unsafe { windows_sys::Win32::System::Memory::VirtualFree(base as *mut c_void, 0, windows_sys::Win32::System::Memory::MEM_RELEASE) };
     }
 }

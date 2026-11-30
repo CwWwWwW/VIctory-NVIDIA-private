@@ -1033,3 +1033,41 @@ The measurement that decides whether either is worth it is the PCIe cost of GPU 
 windows against the copies they replaced (copy-bridges section 9's block), which needs a matched A/B
 (one control run of this configuration died before the world at the commit wall, so it is not yet
 taken).
+
+## 26. A window of holes in parts: the openable stretch, and the accounting it broke
+
+Windows are where the system-memory copies are on this host: `window_card_most` is 0 below an 8 GiB
+card budget (`default_window_card_mb`), so every title window on the RTX 5050's 6.9 GiB budget stays
+in system memory with its CPU mirror, refresh, send and copy-back. Section 25 placed 216-246 MB of
+them by the private-memory route; the rest are refused because a 6 MiB window's range is holed or
+scattered across page-pool sections, and one placed buffer is one heap over one contiguous committed
+run.
+
+The step tried here: a window that cannot be placed whole may still place *the openable stretch that
+holds the ask* - the range a draw named, rather than the whole 4 MiB cell the window was cut on. The
+primitive is `inplace::place_stretch` (with `private_stretch` and `view_stretch`, clamped to the
+window's cell so the tables find it again), and the wiring was `made_window`/`loose`: after the
+whole window is refused, the stretch holding the ask is placed and the window is inserted under its
+own range; a later ask that a placed stretch holds is found by `holder`, and one that spans two
+stretches still makes an ordinary copy, as today.
+
+The primitive is tested and green: `inplace::stretch_tests` (the committed private allocation around
+an ask is the stretch; the stretch the decision picks opens as a heap on the part opening and the
+software adapter's GPU reads its bytes, 2 tests). The wiring was tried on the title and **reverted in
+the same round**: the run reported one placed window of 17,592,186,023,009 MB and 26,649 refusals
+"over VICTORY_INPLACE_MB" - a live-bytes figure that can only be an underflow - and the run died of
+its usual commit wall before the world (run-stretch, logs kept). No wrong rendering was seen, but a
+counter that can underflow means the place/drop pairing of the new path is not right yet, and a copy
+machinery accounting figure is not something to leave wrong behind a switch.
+
+What the same round's runs did show: the direct class does not make the copies phase more expensive
+per byte. Control (placements off): 504 copies / 3,060 MB in system memory, copies 14.3-33.6 ms for
+42.4-112.5 MB read (0.25-0.38 ms a MB); placed (section 25's configuration): 403 copies / 2,434 MB
+beside 216-246 MB placed, copies 18.5-47.1 ms for 46.8-188.1 MB (0.25-0.50 ms a MB, no regression
+visible). The scenes differ, so this is not the PCIe measurement section 25 asked for; it is a
+non-regression check.
+
+Next: find the accounting bug before trusting the route - the place/drop pairing of a placed window
+under `loose`, `in_place_let_go` and `let_go_idle` (a stretch is inserted under its own range, not
+the window's key, so a drop must remove exactly one entry) - with a unit test or a debug run that
+logs every `inplace::counted`/`gone` with its range; then wire it again and measure.

@@ -142,3 +142,11 @@ has its fallback (design section 22), and the decisions replay in unit tests wit
   cover unmapped title addresses). Two candidate directions: split a window at its openable runs
   (composed parts) or map zero pages for the holes. Next: a matched A/B of the PCIe cost of the
   placed windows (a control run died before the world at the commit wall), then pick the direction.
+
+- Section 26 (docs/pc-native-memory.md): the openable-stretch route for holed windows
+  (`inplace::place_stretch`, tested: `inplace::stretch_tests`) was wired into window creation and
+  **reverted**: the title run reported one placed window of 17,592,186,023,009 MB and 26,649 cap
+  refusals - a live-bytes underflow. The primitive is in the tree, the wiring is not. Next: test or
+  debug the place/drop pairing of a placed window (inserted under its own range, not the window key)
+  with counted/gone logging; then rewire and measure. Also: windows are the whole system-memory
+  population on this host because `window_card_most` is 0 under an 8 GiB card budget.
