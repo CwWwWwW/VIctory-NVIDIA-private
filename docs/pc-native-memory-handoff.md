@@ -191,3 +191,12 @@ has its fallback (design section 22), and the decisions replay in unit tests wit
   version could not place a 6 MiB window (span clamped to half the bound); fixed to span = max(bound,
   ask). Next: the PCIe-cost A/B of placed windows against the copies they replace, then decide the
   default for SECTION_COMMIT + the route (the user's plan).
+
+- Section 31 (docs/pc-native-memory.md): the A/B the default hinged on. Default vs package
+  (SECTION_COMMIT + INPLACE_SECTION + VIEW=2 + INPLACE=3, cap 4096), back to back: default reached the
+  world; one package arm reached it (34 windows / 220 MB direct), the other died in loading with
+  7,045 failed shared-buffer allocations at 7,437 MB of 7,183 shared. The placed arm reported MORE
+  system-memory copies (816 / 4,950 MB vs 474 / 2,870), shared 6,776/7,183 and local 6,517/7,142 at
+  the world. **Decision: not made the default** - its cost lands on the budget the machine runs out
+  of, and the copies phase does not improve. The class stays opt-in; next project is phase 4 (sparse
+  pre-state), which spends neither GPU budget.

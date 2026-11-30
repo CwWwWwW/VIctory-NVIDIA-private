@@ -1229,3 +1229,44 @@ took the feature's correctness and yield, not the frame-time comparison.
 The bound is the trade: a bigger region means fewer heaps but pins more pages into the working set
 (the 64 MiB run's ~570 MB for 116 MB placed); a smaller one pins less and shares less. 16 MiB is
 what keeps the class's current 220 MB placed in ten heaps.
+
+## 31. The A/B asked for: the package against the default, and why it is not made the default
+
+Section 30's checklist needed one more thing before a default: the PCIe-cost comparison of the
+placed windows against the copies they replace (section 25's requirement). Two runs of each arm were
+made back to back on the RTX 5050 with the pipeline cache warm; what came out:
+
+| | default (no package) | package (SECTION_COMMIT, INPLACE_SECTION, VIEW=2, INPLACE=3, cap 4096) |
+|---|---|---|
+| world | reached | reached (one arm) / **loading death (the other arm, 7,045 failed shared buffers)** |
+| copies phase, world | 13.3-29.9 ms for 47.8-107.5 MB | 16.5-107.8 ms for 40.4-129.3 MB |
+| title reads, world | 393-1,750 MB a frame | 51.8-991 MB a frame |
+| direct | 0 | 34 windows / 220 MB |
+| copies whose GPU side is system memory | 474 / 2,870 MB | **816 / 4,950 MB** |
+| local budget in use | 5,983 / 6,935 MB | 6,517 / 7,142 MB |
+| shared budget in use | 5,315 / 7,183 MB | 6,776 / 7,183 MB |
+
+The arms' scenes differ (the placed run reached 9,945 draws a frame, the default one 2,229), so no
+frame number here is a controlled comparison; what is not scene-dependent is the shape:
+
+1. **The direct placements did not reduce the system-memory copies.** The arm with 220 MB placed
+   reported *more* of them (816 / 4,950 MB against 474 / 2,870 MB): the windows the class takes are
+   windows that would have had no host side anyway under the policy, and what it takes has to be
+   counted with the region heaps' pinned ranges, not subtracted from the copies. The placement is
+   not a replacement of the copy machinery on this host at this scale.
+2. **The package spends both budgets' headroom**: shared reaches 6,776 of 7,183 MB at the world and
+   7,437 MB in the arm that died, and local 6,517 of 7,142. On a 16 GB laptop whose every long run
+   ends at the commit/memory wall, that is the difference between reaching the world and dying in
+   the loading frame - the second placed arm died there with 7,045 failed shared-buffer allocations,
+   no scene of its own to compare.
+3. The copies phase is not better in the placed arm (its comparable frames 16.5-19.6 ms against
+   the default's 13.3-25.9 ms, with fewer draws in the placed ones), and the title-read volume is
+   lower in the placed arm for reasons the scene does not let us attribute to the class (its
+   direct bytes are 220 MB of a 2.9-5 GB population).
+
+**Decision: SECTION_COMMIT and the direct route are not made defaults.** The package's cost lands on
+the budget this machine runs out of first, its benefit does not show in the copies phase, and it
+makes the loading frame less reliable on the memory wall. The class stays behind its switches as
+the measured exception sections 25/30 describe; the next project on this machine remains phase 4
+(the sparse pre-state), which reduces host memory and copy machinery without spending either GPU
+budget. The two arms' logs are kept (run-ab-off, run-ab-on; run-region16b for the placed world).
