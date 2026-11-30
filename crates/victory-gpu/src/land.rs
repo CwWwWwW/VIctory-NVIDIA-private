@@ -62,17 +62,6 @@ fn beside_on() -> bool {
     *ON.get_or_init(|| std::env::var_os("VICTORY_LAND_BESIDE").is_none_or(|v| v != "0"))
 }
 
-/// Whether a landed piece takes the card's bytes as they are, with no reference to compare them to
-/// (`VICTORY_LAND_TAKE=1`, off until the A/B of docs/pc-native-memory.md section 21's phase 1 and the
-/// test migration are done). The A/B of 2026-11-30: the world's first frame at frames=1059 (compare)
-/// and frames=1160 (take), 13.0-13.3 fps against 11.0-17.3, the same copies (41-54 MB a frame), no
-/// device removal and the picture correct; the take path is a read of the title's bytes and a put of
-/// the dwords that differ, with no CPU side read. The land tests still expect the compare's byte
-/// bookkeeping, which phase 2 updates with the default.
-pub(crate) fn take_mode() -> bool {
-    static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("VICTORY_LAND_TAKE").is_some_and(|v| v == "1"))
-}
 
 /// Whether pieces an earlier fetch holds as they are now are left out
 /// ([`Had`]; `VICTORY_LAND_SKIP=1`, off by default: counted either way).
@@ -670,14 +659,8 @@ unsafe fn piece_at(
         }
         // SAFETY: the caller's; title memory, by an address that shows it
         // (`beside`) or the title's own.
-        let merge = |take| unsafe {
-            if take_mode() {
-                // The card's bytes are what goes in: no reference to compare them to.
-                crate::safecopy::take(into.wrapping_add(from) as *mut u8, now.add(from), held.add(from), n)
-            } else {
-                crate::safecopy::merge(into.wrapping_add(from) as *mut u8, now.add(from), held.add(from), n, take)
-            }
-        };
+        let merge =
+            |take| unsafe { crate::safecopy::merge(into.wrapping_add(from) as *mut u8, now.add(from), held.add(from), n, take) };
         let mut done = merge(take && beside.is_some());
         if !done.there && beside.is_none() {
             // Away only while the runtime changes a mapping beside it: the

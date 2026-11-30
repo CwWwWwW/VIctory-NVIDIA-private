@@ -701,7 +701,9 @@ not the implementation; the phases below are the implementation, and each one la
    `Shadow::data` maps). The mirror is written from title memory as the title writes, sent from at
    every submission, and is the byte-level reference the copy-back compares a shader's writes
    against.
-2. *Why undesirable*: the mirror is the last copy bridge in the layer's hot path. On the 16 GB
+2. *Why undesirable*: the mirror holds bytes the merge also needs as its pre-state (the negative
+   result below shows that part cannot simply go), but as a *copy* it is the layer's last bridge in the
+   hot path. On the 16 GB
    laptop's healthy default run the frame line reads "copies 14.7-20.2 ms, 40-42 MB" of a 69 ms
    frame - 21-29% of the frame is CPU copying between title memory, the mirrors and the merges -
    while the sends are 22.2 MB a frame in 19,667 ranges and the compare finds 5,569 pieces of which
@@ -743,71 +745,82 @@ not the implementation; the phases below are the implementation, and each one la
    with the auto-start harness and compares frames, the ledger and the screenshot against the
    commit before it, as sections 9-20 did.
 
-**Refinement found while reading the merge paths (2026-11-30).** The transient pre-state is not
-needed. The bytes the title's CPU wrote before a submission were sent to the card before its lists
-ran, and the layer already records which bytes the CPU wrote *after* that send (`Card::dirty` and
-`Card::sent`: the `skip` ranges `land_card` and `card_merge_relay` pass over). So for a piece the
-card's compare flagged, every fetched byte outside `skip` is what the card must show after the
-submission - a shader's write, or a byte the card already had, which equals the title's - and taking
-them is what today's byte-by-byte compare against the mirror produces. A *take-mode* merge (write
-the fetched bytes over the title's part, and into the CPU side, without comparing) is therefore
-equivalent: no buffer, no second fetch, and one compare-free copy where today the merge reads the
-mirror again. It is also the design that ports: the pre-state buffer would have needed several
-hundred MB of VRAM per submission on a small card, with a fallback for cards that lack it; take-mode
-needs nothing the card does not already have.
+**Negative result (2026-11-30): the reference is needed; the pre-state is not removable by a two-way
+merge.** The first draft of this plan (commits 5d412d2..6cb837b) argued the transient pre-state away:
+for a piece the card's compare flagged, every fetched byte outside `skip` is what the card must show
+after the submission - a shader's write, or a byte the card already had, which equals the title's - so
+a *take-mode* merge (read the title's bytes once, store only the dwords that differ from the card's,
+with nothing compared against) would equal the byte compare against the CPU side, with no pre-state at
+all. It was implemented (phase 1: `safecopy::take`, chosen by `land::piece` under `VICTORY_LAND_TAKE`)
+and A/B-tested in the title with the same copies, no device removal and a correct picture. Flipping it
+to the default then failed the suite, and reading the failures refuses the claim rather than migrating
+the tests:
+
+1. *What is changed*: the three-way rule of `safecopy::merge`. A fetched byte goes into title memory
+   only where it differs from the byte the copy *sent* (the CPU side is that reference); where the card
+   did not write, the title's current byte stays, whatever it is. A take has no reference and writes
+   every fetched byte that differs from the title's current byte.
+2. *Why the existing behaviour is necessary on a PC*: the title's CPU threads write their memory while
+   earlier frames are in flight. A byte the title wrote after a send is not in `Card::dirty`/`sent`
+   until the next prepare (`merge_under_writes` is what puts title bytes in under shader writes, and it
+   runs at prepare): the `skip` ranges a landing cuts out cannot see it yet, so a take writes the
+   older sent byte back over the title's write. Two independent cases, both already in the tree's own
+   tests: `safecopy::tests::a_merge_puts_what_the_card_changed_and_nothing_else` (the title's current
+   bytes where the card wrote nothing) and `safecopy::tests::merges_undo_no_write_of_other_threads` (a
+   thread's store beside the merge). And the layer lands two copies of the same title memory in one job
+   (`land.rs`: "two copies may hold the same title memory"): the copy that lands second fetched its
+   bytes before the first landed, so on the bytes the first wrote a take puts the older fetched byte
+   back over it. Only the reference can tell a shader's write from the title's newer byte; it is not a
+   copy bridge to be deleted but the ordering journal this merge is defined by.
+   `host::refresh_tests::landings_title_writes_and_light_refreshes_at_once` is the whole-system case and
+   fails under the default flip with exactly that loss (a dword the flight wrote comes back as the
+   older value), and `land::tests::landings_beside_the_title_and_its_refreshes_lose_nothing` reports
+   title dwords undone.
+3. *New invariant*: every fetched byte is merged against the state the copy sent. The CPU side is the
+   byte-level pre-state of the card's side. Any replacement must supply that pre-state; a two-way
+   compare cannot.
+4. *Dependents*: the take-mode code and its switch were removed in the same commit as this note (the
+   branch history has them at de84575..6cb837b), the two land tests are back to their unconditional
+   expectations, and a regression test
+   (`land::tests::a_landing_keeps_a_title_write_the_card_did_not_write`) pins the rule; phase 4 cannot
+   land as written.
+5. *Failure modes and trade-offs*: the A/B's visual cleanliness is not evidence - the loss needs a
+   particular interleaving (or overlapping copies), and the tests that model the world did report it.
+   The mirror's cost (14.7-20.2 ms of a 69 ms frame on the test host) is real, but it buys correctness.
+6. *Verification*: `safecopy::merge`'s contract tests, the new landing test above, the concurrency
+   tests, and the WARP refresh tests; each pins the rule the mirror exists for, so none of them can be
+   migrated to a take without losing the invariant they were written for.
+
+*What this means for the migration.* The mirror cannot be removed by deleting the pre-state; it can
+only be replaced by another holder of the byte-level pre-state, or its cost reduced. The options, to
+be decided with the audit's measurements:
+
+- a transient per-submission pre-state (item 3 above: the sent bytes of the declared ranges, kept until
+  that submission lands), which removes the persistent mirror and costs a buffer of the declared
+  ranges per submission in flight;
+- a sparse pre-state: keep the CPU side only for the ranges a submission declares its shaders write
+  (`writing()`/`pending`), and let bytes outside them be the title's. The merge needs the pre-state
+  exactly where the card may have changed a byte, and by contract that is only where shaders write;
+  `upcheck` already diagnoses the undeclared writes;
+- the file-backed mirror as it is (sections 11/18): the current state, kept as the reference and the
+  fallback.
 
 Phases, each a commit of its own:
 
-1. *Take-mode merge* - landed: `safecopy::take` (the stretch's title bytes read first into the
-   CPU side as scratch, only differing dwords stored, the card's bytes taken into the CPU side
-   whole, nothing compared) and `land::piece`'s choice of it under `VICTORY_LAND_TAKE` (off until
-   the A/B). The mirror stays for sends and for the old path, so nothing user-visible changes and
-   the ordering rules the audit lists are kept by `skip` (the parts outside it). Unit tests cover
-   the primitive against random titles and cards (the title ends as the card's bytes, the CPU side
-   takes them whole, the counts are of what changed, a second take is empty) and its failure case
-   (title memory not there: nothing stored, the card's bytes kept in the CPU side, `there` false).
-   The non-relay `card_merge` keeps its compare until phase 2: the relay landings are the default
-   path, and the A/B decides the rest.
-2. *Take-mode by default* - the A/B of 2026-11-30 (both runs with `VICTORY_WALLS_TRACE=1`, the
-   default configuration otherwise): the world's first frame at frames=1059 with the compare and
-   frames=1160 with take-mode; 13.0-13.3 fps against 11.0-17.3 (the same scene's rate varies that
-   much between runs); the copies the same 41-54 MB a frame (13-24 ms); the lands 115-120 against
-   134-138 blocks a frame; no device removal in either and the picture correct in the take run
-   (ab-mergeB.png). Next: flipping the default fails six tests, and their failure messages say what
-The tests were read in round 20 and their failure is now understood as the skip invariant, not a
-gap in the ordering rules: (a) `a_piece_lands_what_the_card_wrote_in_its_parts` and
-`pieces_land_as_the_merge_one_by_one_lands_them` give the title random bytes that the card never
-received, then expect the old per-byte merge; under take-mode a part's bytes are the card's, so the
-expectation is simply `now` for the whole part. (b) `a_piece_waits_for_a_change_of_mapping`
-expects the copy's CPU side to stay `0` when the old parameter said not to take; take-mode always
-takes, so both cases are `9`. (c) `landings_beside_the_title_and_its_refreshes_lose_nothing` is the
-real one: its title threads write dwords that the landing then overwrites, and today's merge could
-not do that because those dwords' card bytes equal what the copy already held (nothing was written)
-- take-mode has no reference to know that, and in production it does not need one: the dword a
-title thread writes after the send is in `dirty`/`sent`, so `land_card` passes it out of `parts`
-(the `skip` ranges). The test writes those dwords and still passes whole blocks as parts; the
-migration therefore re-derives it with parts cut around the writers' dwords, which is the invariant
-the default path has. That re-derivation, the two expectations above and the default flip are the
-next commit.
-   (rounds where the title's bytes and the card's differ outside `skip` - a state take-mode's
-   premise, title == the sent bytes outside `skip`, does not cover); `pieces_land_as_the_merge_one_by_one`
-   the same; `host::refresh_tests::landings_title_writes_and_light_refreshes_at_once` and
-   `land::tests::landings_beside_the_title_and_its_refreshes_lose_nothing` report a title write
-   undone - take-mode reads the title's bytes once into its scratch and stores over them later, so a
-   title thread's write between the read and the store of the same dword is lost, where the old
-   merge's store reads the title at each block; and `host::card_steps` is the tree's known flake.
-   So the default flip needs (a) the land tests re-derived from the new invariant, and (b) a safe
-   per-block read-before-store in take-mode for a title that writes the same dword meanwhile (or a
-   proof that `parts` excludes those writes, as `merge_under_writes`' lock does). Until then the
-   switch is opt-in and the compare path stays; this is the mandate's rule at work (tests validate
-   the new intended behaviour, and a phase that cannot keep the ordering rules does not land).
-3. *Sends from title memory*: refresh/`take` no longer write a mirror; what a submission sends is
-   read from title memory at prepare time (the write-watch ranges), with the ordering rules; the
-   mirror's byte source disappears from the send path.
-4. *One host buffer*: with sends and the merge off the mirror, `Card::staging` and the file arena of
-   sections 11/18 are removed, `Shadow::data` for a carded copy is null (the audit's list of places
-   that must handle it, above), the upcheck skips carded copies or reads them from the card, and the
-   ledger reports the class without the mirror line.
+1. *Take-mode merge* - **withdrawn (2026-11-30)**. It was implemented, A/B-tested, and removed with
+   the negative result above; the branch history has it at de84575..6cb837b.
+2. *Pre-state budget and decision* (next): measure the declared shader-write ranges a frame (their
+   union, their overlap, their share of the copies) and the fetched-piece footprint, decide between
+   the transient per-submission pre-state and the sparse one with a written decision record, and add
+   the unit/WARP tests for the chosen holder of the pre-state - no behaviour change.
+3. *Sends from title memory*: refresh/`take` no longer write a mirror; what a submission sends is read
+   from title memory at prepare time (the write-watch ranges), with the ordering rules; the mirror's
+   byte source disappears from the send path. (Unchanged by the negative result: the send path needs
+   the sent bytes, not the pre-state.)
+4. *One host buffer, re-scoped*: the CPU side becomes the chosen pre-state holder rather than null;
+   `Card::staging`, the file arena and the mirror accounting are replaced by it, and the audit's list of
+   sites is updated with what each one reads after the change. The ledger keeps the copy classes it
+   already counts, with the pre-state's bytes reported as its own line.
 
 ## 22. Universality: one host classification, adaptive defaults, and a fallback for every mechanism
 

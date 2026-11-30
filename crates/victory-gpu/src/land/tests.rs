@@ -194,14 +194,11 @@ fn a_piece_lands_what_the_card_wrote_in_its_parts() {
         // SAFETY: vectors of `len` bytes.
         let put = unsafe { piece(title.at + from, now.as_ptr(), held.as_mut_ptr(), &parts, true, &mut notes, std::ptr::null()) };
         notes.flush();
-        // Take-mode (`crate::land::take_mode`): a part's bytes are the card's, whole; the compare
-        // keeps the title's where the card did not write (docs/pc-native-memory.md section 21).
-        let taking = crate::land::take_mode();
         let mut expect_held = base.clone();
         let mut expect = there.clone();
         for &(a, b) in &parts {
             for i in a..b {
-                if taking || now[i] != base[i] {
+                if now[i] != base[i] {
                     expect[i] = now[i];
                     expect_held[i] = now[i];
                 }
@@ -231,9 +228,7 @@ fn a_piece_waits_for_a_change_of_mapping() {
         let mut held = [0u8; 100];
         // SAFETY: arrays of 100 bytes.
         let put = unsafe { piece(at, now.as_ptr(), held.as_mut_ptr(), &[(0, 100)], take, &mut Notes::default(), std::ptr::null()) };
-        // Take-mode always takes the card's bytes into the copy's CPU side, whatever the old
-        // parameter said (docs section 21).
-        assert_eq!((put, held), (0, [if take || crate::land::take_mode() { 9 } else { 0 }; 100]));
+        assert_eq!((put, held), (0, [if take { 9 } else { 0 }; 100]));
     }
     let (began, wait) = std::sync::mpsc::channel();
     let change = std::thread::spawn(move || {
@@ -253,6 +248,54 @@ fn a_piece_waits_for_a_change_of_mapping() {
     assert_eq!(unsafe { std::slice::from_raw_parts(at as *const u8, 100) }, now);
     // SAFETY: our reservation.
     unsafe { VirtualFree(at as _, 0, MEM_RELEASE) };
+}
+
+/// A landing is a three-way merge: what the copy sent is its reference. A byte the card did not
+/// write stays the title's, whatever the title wrote after the send, and a byte the card wrote is
+/// the card's. (The reference is not removable: a merge that only put the card's bytes where they
+/// differ from the title's, with nothing to compare against, would put the sent byte back over a
+/// title write; docs/pc-native-memory.md section 21 records the attempt and why it was withdrawn.)
+#[test]
+fn a_landing_keeps_a_title_write_the_card_did_not_write() {
+    assert!(crate::safecopy::on());
+    let title = Title::new(BLOCK);
+    let mut random = Random(31);
+    for round in 0..300usize {
+        let len = 1 + random.next() % BLOCK;
+        let at = random.next() % (BLOCK - len);
+        let sent: Vec<u8> = (0..len).map(|_| random.next() as u8).collect();
+        let mut card = sent.clone();
+        let mut title_now = sent.clone();
+        for _ in 0..random.next() % 12 {
+            card[random.next() % len] = random.next() as u8;
+        }
+        for _ in 0..random.next() % 12 {
+            title_now[random.next() % len] = random.next() as u8;
+        }
+        // The title's memory as the refresh of the send left it, then the title's own writes after
+        // that send: on dwords the card does not write, they are the ones that must stay.
+        // SAFETY: inside the view; own writes first, as `kernel_will_write` asks.
+        unsafe {
+            crate::watch::writing(title.at, BLOCK);
+            std::ptr::copy_nonoverlapping(sent.as_ptr(), (title.at + at) as *mut u8, len);
+            std::ptr::copy_nonoverlapping(title_now.as_ptr(), (title.at + at) as *mut u8, len);
+        }
+        assert!(crate::watch::writes(title.at, title.at + BLOCK, true).is_some());
+        assert_eq!(title.bytes()[at], title_now[0], "round {round}: the title's own write is in its memory (at {at})");
+        // What the copy sent, and what the card holds now.
+        let mut held = sent.clone();
+        let mut notes = Notes::default();
+        // SAFETY: vectors of len bytes; the title view.
+        let put = unsafe { piece(title.at + at, card.as_ptr(), held.as_mut_ptr(), &[(0, len)], true, &mut notes, std::ptr::null()) };
+        notes.flush();
+        let there = title.bytes();
+        for i in 0..len {
+            let expect = if card[i] != sent[i] { card[i] } else { title_now[i] };
+            assert_eq!(there[at + i], expect, "round {round}: byte {i} of {len} at {at} (card {:#x} sent {:#x} title_now {:#x})", card[i], sent[i], title_now[i]);
+        }
+        assert_eq!(held, card, "round {round}: the CPU side takes what the card holds");
+        assert_eq!(put == 0, card == sent, "round {round}: the counts are of what changed");
+    }
 }
 
 /// Landings on several threads beside title threads that write the same

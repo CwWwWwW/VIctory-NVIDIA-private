@@ -1,4 +1,4 @@
-# Handoff: the PC-native memory migration at `3c96528`
+# Handoff: the PC-native memory migration
 
 This file is written for whoever continues the work when this session ends. The design of record
 is `docs/pc-native-memory.md` (sections 1-22); this is the state, the next steps and how to verify
@@ -16,45 +16,55 @@ Done and measured (each with its decision record in the design doc):
   `VICTORY_INPLACE_SECTION`);
 - sections 17-20: allocator trim, adaptive compile commit floor and screen-pass wait, all from the
   host's own classification/figures;
-- sections 13/14/16: the failed experiments recorded (direct backing for system copies, a commit
-  reserve) and why they did not land;
-- section 21: the one-host-buffer design and its phases; take-mode is implemented
-  (`safecopy::take`, chosen by `land::piece` under `VICTORY_LAND_TAKE=1`, opt-in) and A/B-tested
-  in the title (both paths: no device removal, comparable frame times, correct picture).
+- sections 13/14/16: the failed experiments recorded (direct backing for system copies, a file-backed
+  System class, a commit reserve) and why they did not land;
+- section 21: the one-host-buffer design (D1) and its audit. **Its take-mode shortcut is a recorded
+  negative result (2026-11-30)**: the CPU side is the byte-level pre-state of a three-way merge, and
+  a two-way take cannot replace it, because a title write after a send (or another copy's landing) is
+  not in the `skip` ranges yet and the take puts the older sent/card byte back over it. `safecopy::take`,
+  `VICTORY_LAND_TAKE`, `land::take_mode` and their two tests were removed; the two land tests that
+  had been made mode-aware are back to their unconditional expectations;
+  `land::tests::a_landing_keeps_a_title_write_the_card_did_not_write` now pins the rule, and section
+  21 has the six-question record plus the three options for a replacement pre-state.
 
-Current test state: `cargo test -p victory-gpu --lib` = 948 passed / 0 failed / 57 ignored with the
-switch off (the GNU toolchain is the only one buildable on the test laptop:
-`RUSTUP_TOOLCHAIN=1.98.1-x86_64-pc-windows-gnu`, winlibs MinGW on PATH). `cargo xtask policy` has
-one pre-existing violation (`crates/victory-loader/src/heap_sites/frame_users.rs`), not this work's.
+Current test state: `cargo test -p victory-gpu --lib` = 947 passed / 0 failed / 57 ignored on the
+GNU toolchain. The only flake is the tree's known
+`host::card_steps::tests::places_written_after_sending_are_learned` (about one run in three under
+load; passes alone). Build:
+`$env:RUSTUP_TOOLCHAIN='1.98.1-x86_64-pc-windows-gnu'` and winlibs MinGW
+(`C:\dshtools\winlibs\mingw64\bin`) on PATH; the MSVC toolchain is not usable on the test laptop.
+`cargo xtask policy` has one pre-existing violation
+(`crates/victory-loader/src/heap_sites/frame_users.rs`), not this work's.
 
-## The next step: finish phase 2 (make take-mode the default)
+## The next step: pre-state budget and decision (section 21 phase 2)
 
-Flipping `land::take_mode()`'s default fails four tests (a fifth is the known
-`host::card_steps` flake). Two are already mode-aware (`land/tests.rs`'s
-`a_piece_lands_what_the_card_wrote_in_its_parts`, `a_piece_waits_for_a_change_of_mapping`). The rest:
+The negative result leaves one question: what holds the byte-level pre-state once the persistent
+mirror goes? Section 21 lists the three candidates (a transient per-submission pre-state of the
+declared ranges; a sparse pre-state only where shaders write; the file-backed mirror of sections
+11/18 as the fallback). The work:
 
-1. `land/tests.rs::landings_beside_the_title_and_its_refreshes_lose_nothing`: its title threads
-   write the dwords `(w..LEN/4).step_by(4*97)` in even blocks; pass them out of the parts (they are
-   the production `skip` set) and expect: `held == now` outside those dwords, the writers' values
-   kept, and the landing's dwords (`(3..LEN/4).step_by(4*61)`, minus the writers') equal to `now`.
-2. `shadow::land_tests::pieces_land_as_the_merge_one_by_one_lands_them`: it compares `land_card`
-   with `card_merge_relay`; under take-mode assert the expected directly: title and CPU side = the
-   card's bytes over the parts minus the dirty ranges and the sent-after-`after` ranges.
-3. `host::refresh_tests::landings_title_writes_and_light_refreshes_at_once` (host.rs ~16930-17100):
-   same re-derivation against `skip` (the title writes under flights are in the CPU side and dirty).
+1. measure a frame's declared shader-write ranges (union, overlap, bytes) and the fetched-piece
+   footprint (the ledger counts copies and bytes; `VICTORY_WALLS_TRACE=1` prints the frame line);
+2. write the decision record on the mandate's six questions for the chosen holder, including what
+   happens where the hardware/driver differs;
+3. implement the chosen holder behind a switch with unit tests that keep `safecopy::merge`'s
+   three-way contract, and the WARP refresh tests; no behaviour change with the switch off;
+4. A/B the title with it on, then start phase 3 (sends from title memory) and phase 4 (one host
+   buffer, re-scoped: the CPU side becomes the pre-state holder instead of null).
 
-Then: flip `take_mode()` (keep `VICTORY_LAND_TAKE=0` as the rollback for one commit), run the suite,
-delete `safecopy::merge` and its asm (`victory_safe_merge*` in safecopy.rs, the fault-map entry in
-`failing_exit`, and the tests of the compare), run the title A/B once more, commit and push.
+Two analyses are in progress for the later phases: `C:\work\analysis\phase3-sends.md` (every
+place a send reads the CPU side today, and the ordering rules it must keep) and
+`C:\work\analysis\phase4-one-buffer.md` (every use of `Card::staging`/`CardCpu`/the file arena
+and what replaces it). They are drafts; fold what stands into the repo docs when the phases start.
 
-## Phases 3 and 4 (after phase 2)
+## What not to redo
 
-3. Sends from title memory: `Shadow::take`/`copy`/`placed_copy`/`merge_under_writes` no longer
-   write the CPU side; what a submission sends is read from title memory at prepare time (the
-   write-watch ranges), keeping the ordering rules (`Card::dirty`/`sent`, the relay's flights).
-4. One host buffer: remove `Card::staging`, `CardCpu`, the file arena (sections 11/18), the mirror
-   accounting and the upcheck's use of it; `Shadow::data` is null for a carded copy; the audit in
-   design section 21 lists every site that must handle it.
+- The take-mode shortcut (rejected; see section 21). Do not re-land it without a byte-level
+  pre-state, whatever an A/B says: the loss needs a race that a short run will not show.
+- Direct backing for the copies that stay in system memory (section 13) and a file-backed System
+  class (section 14): the driver refused them; the evidence is in those sections.
+- A commit reserve (section 16): commit was already gone at startup; the lever is using less
+  commit, not reserving it.
 
 ## Running the title on this machine (for the A/B and any in-game verification)
 
