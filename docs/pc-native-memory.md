@@ -646,3 +646,47 @@ to hang on this machine - `memstat.ps1` (GlobalMemoryStatusEx), `perfinfo.ps1` (
 GetPerformanceInfo: commit total/limit/peak and the kernel's pools), `prepare-commit.ps1` (grows the
 system-managed pagefile by committing and releasing memory) and `commit-monitor2.ps1` (the 5-second
 samples). With them a run can be checked for commit headroom before it starts.
+
+## 20. Step M6: the memory guard's floors and the screen pass wait are set for the host
+
+Decision record on the mandate's six questions, for two admissions changed together.
+
+1. *Assumptions changed*: (a) a driver compile must leave 4096 MB of commit free, whatever the host;
+   (b) a pass over the screen waits up to 10 s (VICTORY_SCREEN_WAIT_MS) for its pipeline, whatever
+   the PC's memory is doing.
+2. *Why undesirable*: on this 16 GB laptop the title's own pages (some 15.4 GB) and the layer's
+   copies leave 0.3-2 GB free to commit once the world is loading, so a 4 GB floor means no compile
+   can ever start; the title's screen passes then waited their full 10 s on pipelines that would not
+   be made - measured: the world sat at 0 fps with 10,007-12,087 ms frames while 13-15 compiles were
+   refused (run-after-reboot.log). Waiting for a refused compile is pure latency: nothing frees memory
+   while the wait runs.
+3. *New invariants*: the default commit floor is 1024 MB on a host of 20 GB of RAM or less and
+   4096 MB otherwise (VICTORY_COMMIT_FLOOR_MB unchanged as the override; the log prints the host's
+   resolved floors). A screen pass's wait is the configured budget only while the PC is not under
+   `crate::residency`'s host-memory pressure; under pressure it is the ordinary pipeline wait
+   (VICTORY_PIPELINE_WAIT_MS, 500 ms), so the pass is dropped for that frame like any other draw and
+   the frame goes on, and the pass is made once commit allows. `VICTORY_SCREEN_WAIT_MS=0` keeps its
+   meaning (like the other passes) and a comfortable host keeps 10 s.
+4. *Dependents*: `memguard::floors_of` takes the host's RAM (its one caller and the tests updated),
+   `floors()` reads it; `pipeline::make`'s screen budget is resolved per ask from the pressure switch
+   (its callers, `screens_first` and the waits, unchanged); unit tests in both modules; this record.
+5. *Failure modes and trade-offs*: with a 1 GB floor a compile starts with less reserve than the old
+   4 GB, and the driver's compiler is the allocation that cannot be caught. Measured on this laptop:
+   one run at the new defaults reached the world and ran at 3-12 fps for 6.5 minutes (stopped by
+   hand); another run of the same defaults ended after about 1.5 minutes in a GPU device removal
+   (0x887A0005, the relay's fence lost) - and a third, after a restart, ran 5.5 minutes at 12.8-17
+   fps and 4,346 draws a frame with no device removal (shot9.png). The small-host default therefore
+   trades a fixed reserve for progress and accepts an intermittent device-removal risk on this
+   machine; an operator who needs the old margin sets VICTORY_COMMIT_FLOOR_MB=4096, at the cost that
+   compiles are refused while the title is loaded (the 10 s waits are gone either way). Dropping a
+   screen pass under pressure can leave that pass out of a frame; it is made and drawn later - a
+   picture with one pass late, not a frame that costs 10 s.
+6. *Verification*: unit tests cover the floor resolution (the switch, the 20 GB boundary, an unknown
+   host) and the screen budget resolution (pressure, no pressure, the 0 case); `cargo test -p
+   victory-gpu --lib` passes (946 tests, 57 ignored; the only intermittent failure is the pre-existing
+   `host::card_steps` test). The runs of 2026-11-30 after the restart used no tuning switches: the
+   world's first frame was frames=1087, the run held 12.8-17 fps with 4,346 draws a frame for 5.5
+   minutes, the file-mirror default of section 18 logged itself active in the same run ("a two-sided
+   copy's CPU mirror is file-backed"), and the screenshot kept (shot9.png) is the title's opening
+   scene rendering correctly. The earlier device removal of the same defaults is recorded above as an
+   open risk, not hidden.

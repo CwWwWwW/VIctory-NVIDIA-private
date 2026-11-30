@@ -75,12 +75,26 @@ impl Verdict {
     }
 }
 
-/// The floors the switches name; a value that is not a number is the default.
-pub(crate) fn floors_of(physical_mb: Option<&str>, commit_mb: Option<&str>) -> Floors {
+/// The commit a compile must leave free where no switch says: 4096 MB, but 1024 MB on a host of
+/// 20 GB of RAM or less. The title's own pages are some 15 GB there and the layer's copies several
+/// more, so a 4 GB reserve is more commit than the PC has left at all: every compile is refused and
+/// the title's frames wait their full screen budget on a pipeline that cannot be made (measured: the
+/// world sat at 0 fps with 10 s frames). A gigabyte still keeps the driver's compiler from the last
+/// few hundred megabytes; the rest of the safety is the driver's own error being handled
+/// (`crate::memguard`'s callers) and the machine's pagefile growing under the pressure.
+fn default_commit_floor_mb(ram: Option<u64>) -> u64 {
+    match ram {
+        Some(ram) if ram <= 20 << 30 => 1024,
+        _ => COMMIT_FLOOR_MB,
+    }
+}
+
+/// The floors the switches name; a value that is not a number is the default for this host's size.
+pub(crate) fn floors_of(physical_mb: Option<&str>, commit_mb: Option<&str>, ram: Option<u64>) -> Floors {
     let mb = |v: Option<&str>, default: u64| {
         v.and_then(|v| v.trim().parse::<u64>().ok()).unwrap_or(default).saturating_mul(1 << 20)
     };
-    Floors { physical: mb(physical_mb, PHYSICAL_FLOOR_MB), commit: mb(commit_mb, COMMIT_FLOOR_MB) }
+    Floors { physical: mb(physical_mb, PHYSICAL_FLOOR_MB), commit: mb(commit_mb, default_commit_floor_mb(ram)) }
 }
 
 /// Whether `size` more bytes may be taken. Unknown figures (the call failed)
@@ -108,9 +122,11 @@ pub(crate) fn figures_now() -> Option<Figures> {
 pub(crate) fn floors() -> Floors {
     static FLOORS: std::sync::OnceLock<Floors> = std::sync::OnceLock::new();
     *FLOORS.get_or_init(|| {
+        let ram = crate::residency::memory_status().map(|m| m.ullTotalPhys as u64);
         let floors = floors_of(
             std::env::var("VICTORY_MEMORY_FLOOR_MB").ok().as_deref(),
             std::env::var("VICTORY_COMMIT_FLOOR_MB").ok().as_deref(),
+            ram,
         );
         tracing::info!(
             physical_mb = floors.physical >> 20,
@@ -179,14 +195,20 @@ mod tests {
     }
 
     fn floors() -> Floors {
-        floors_of(None, None)
+        floors_of(None, None, None)
     }
 
     #[test]
     fn the_defaults_are_one_gb_of_memory_and_four_of_commit() {
         assert_eq!(floors(), Floors { physical: GB, commit: 4 * GB });
-        assert_eq!(floors_of(Some(" 1024 "), Some("0")), Floors { physical: GB, commit: 0 });
-        assert_eq!(floors_of(Some("many"), Some("")), floors(), "what is not a number is the default");
+        assert_eq!(floors_of(Some(" 1024 "), Some("0"), None), Floors { physical: GB, commit: 0 });
+        assert_eq!(floors_of(Some("many"), Some(""), None), floors(), "what is not a number is the default");
+        assert_eq!(floors_of(None, None, Some(16 << 30)).commit, 1024 << 20, "a small host's default");
+        assert_eq!(floors_of(None, None, Some(64 << 30)).commit, 4096 << 20, "a large host's default");
+        assert_eq!(floors_of(None, None, Some(20 << 30)).commit, 1024 << 20);
+        assert_eq!(floors_of(None, None, Some((20 << 30) + 1)).commit, 4096 << 20);
+        assert_eq!(floors_of(None, Some("3072"), Some(16 << 30)).commit, 3072 << 20, "the switch still wins");
+        assert_eq!(floors_of(None, Some("0"), Some(16 << 30)).commit, 0, "and 0 turns the check off");
     }
 
     #[test]
@@ -219,10 +241,10 @@ mod tests {
 
     #[test]
     fn a_floor_of_zero_is_not_checked_and_unknown_figures_let_it_through() {
-        let off = floors_of(Some("0"), Some("0"));
+        let off = floors_of(Some("0"), Some("0"), None);
         assert_eq!(decide(40 * GB, figures(0, 0), off), Verdict::Allow);
         assert_eq!(decide(40 * GB, None, floors()), Verdict::Allow);
-        let commit_only = floors_of(Some("0"), None);
+        let commit_only = floors_of(Some("0"), None, None);
         assert_eq!(decide(0, figures(0, 40 * GB), commit_only), Verdict::Allow);
         assert_eq!(decide(0, figures(40 * GB, 0), commit_only), Verdict::Commit);
     }

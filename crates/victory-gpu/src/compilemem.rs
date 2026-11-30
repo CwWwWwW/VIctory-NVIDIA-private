@@ -375,7 +375,7 @@ mod tests {
     }
 
     fn floors() -> Floors {
-        crate::memguard::floors_of(None, None)
+        crate::memguard::floors_of(None, None, None)
     }
 
     fn start(s: &mut State, name: &str, f: Option<Figures>, private: u64) -> Verdict {
@@ -439,7 +439,7 @@ mod tests {
     #[test]
     fn unknown_figures_and_off_floors_admit() {
         assert_eq!(admit(None, floors(), 12, 6 * GB, false), Verdict::Allow);
-        let off = crate::memguard::floors_of(Some("0"), Some("0"));
+        let off = crate::memguard::floors_of(Some("0"), Some("0"), None);
         assert_eq!(admit(figures(0, 0), off, 12, 6 * GB, false), Verdict::Allow);
     }
 

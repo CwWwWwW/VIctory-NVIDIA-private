@@ -516,12 +516,27 @@ fn wait_budget() -> Duration {
 
 /// As [`wait_budget`], for passes over the screen (`VICTORY_SCREEN_WAIT_MS`,
 /// 10 s; 0: like the others). Below the title's 30 s watchdog.
+///
+/// While the PC is under `crate::residency`'s host-memory pressure the long wait is pointless: the
+/// compile the pass waits for cannot start for memory, so the frame would take the whole budget for
+/// nothing (measured on the 16 GB laptop: the world sat at 0 fps with 10 s frames while the guard
+/// refused the compiles). Under pressure the pass waits the ordinary budget instead, its draw is
+/// dropped for this frame as any other, and the frame goes on; the pass is made once commit allows.
 fn screen_budget() -> Duration {
     static BUDGET: OnceLock<Duration> = OnceLock::new();
-    *BUDGET.get_or_init(|| {
+    let configured = *BUDGET.get_or_init(|| {
         let millis = std::env::var("VICTORY_SCREEN_WAIT_MS").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(10_000);
+        tracing::info!(millis, "host screen pass wait budget (the ordinary budget while the PC is under host memory pressure)");
         Duration::from_millis(millis)
-    })
+    });
+    screen_budget_of(configured, crate::residency::pressured(), wait_budget())
+}
+
+/// The screen pass wait resolved: `configured` (0: like the other passes, kept as it is), or the
+/// ordinary budget while the host is under memory pressure. Pure, so the policy can be tested
+/// without a host.
+fn screen_budget_of(configured: Duration, pressured: bool, normal: Duration) -> Duration {
+    if pressured && !configured.is_zero() { configured.min(normal) } else { configured }
 }
 
 /// Whether passes over the screen go before the others.
@@ -2480,5 +2495,16 @@ mod tests {
             default_off,
         );
         assert_eq!(rt_skin_default.left_out, None);
+    }
+
+    #[test]
+    fn a_screen_pass_waits_the_ordinary_budget_under_memory_pressure() {
+        let ten = Duration::from_secs(10);
+        let half = Duration::from_millis(500);
+        assert_eq!(screen_budget_of(ten, false, half), ten, "a comfortable host keeps the long wait");
+        assert_eq!(screen_budget_of(ten, true, half), half, "a pressed host does not wait for a compile it cannot start");
+        assert_eq!(screen_budget_of(half, true, half), half);
+        assert_eq!(screen_budget_of(Duration::ZERO, true, half), Duration::ZERO, "0 keeps meaning like the others");
+        assert_eq!(screen_budget_of(ten, true, ten), ten);
     }
 }
