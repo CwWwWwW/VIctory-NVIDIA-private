@@ -1443,3 +1443,24 @@ free bytes, the integer split (3 MiB free admits 2). The class stays opt-in and 
 on this host the shared budget at play is a few hundred MB free at the wall, so the runtime admission
 would admit a bounded population and fall back for the rest - which is exactly what section 33's runs
 needed and did not have.
+
+### 37.1 First run under the runtime admission
+
+A title run with `VICTORY_INPLACE=3` and the admission in (launcher configuration, this machine)
+placed more than any earlier run and did it without a failed allocation:
+
+- the admission line, as designed: "title memory placement budget: 4096 MB (the switch's ceiling
+  4096 MB; the PC's shared budget has 6423 MB free of 7183, 760 in use)" - the ceiling bound at
+  startup, when the budget was mostly free;
+- 67 windows / 434 MB placed (the earlier 402 MB run is section 33's), 1 turned down by the room,
+  0 refused by the host, **0 failed shared-buffer allocations** (the 402 MB run had 669);
+- the run then ended in the machine's wall nonetheless: "a host command list did not reset
+  (E_OUTOFMEMORY); available RAM 334 MiB, available commit 767 MiB; DXGI usage/budget: local
+  6695/7111, non-local 7183/7183". That is the process and system memory pressure this tree's long
+  runs have always ended at, not the direct class's allocation path - but it also means the run does
+  not prove the class is safe, only that its admission no longer fails allocations itself. A control
+  run without `VICTORY_INPLACE` on the same rested machine is the comparison that would say what the
+  class costs at the wall; it is the next step, together with the device-loss path.
+
+No device removal in this run (an earlier grep of "host GPU failure|device was lost" matched this
+E_OUTOFMEMORY line; the line above is the failure that actually happened).

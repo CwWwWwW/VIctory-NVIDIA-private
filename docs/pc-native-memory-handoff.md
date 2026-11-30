@@ -259,3 +259,10 @@ has its fallback (design section 22), and the decisions replay in unit tests wit
   `room_limit` has unit tests (admission_tests). Class still opt-in, no defaults changed. Not yet
   exercised with a title run: next round, with VICTORY_INPLACE=3 and the admission line checked
   against the memory line.
+
+- Section 37.1: first `VICTORY_INPLACE=3` run under the runtime admission placed 67 windows / 434 MB
+  with **0 failed shared buffers** (section 33's 402 MB run had 669) and 1 room refusal; the admission
+  line printed as designed. The run still ended at the machine's wall (command-list reset
+  E_OUTOFMEMORY; available RAM 334 MiB, commit 767 MiB, shared 7183/7183) - system pressure, not the
+  class's allocation path; no device removal. Next: a default-run control on the same rested machine
+  to price the class at the wall, and the device-loss path.
