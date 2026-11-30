@@ -185,6 +185,29 @@ pub(crate) struct Placed {
     /// held for as long as the placed buffer lives, and unmapped after it. The heap is the field
     /// above, so it is released before the view.
     pub(crate) keep: Option<std::sync::Arc<SectionView>>,
+    /// With the private route: the shared region heap this placement holds open. The last one out
+    /// closes the heap, so the title can free the pages again (the pinning test below holds the
+    /// rule).
+    pub(crate) track: Option<RegionTrack>,
+}
+
+/// One placement's hold on a shared private region heap ([`PrivateRegion`]). Dropping it takes the
+/// hold down; the last one out forgets the region, and its heap goes when the buffer's clone of it
+/// does - after that the title can decommit or free those pages again.
+pub(crate) struct RegionTrack {
+    start: u64,
+}
+
+impl Drop for RegionTrack {
+    fn drop(&mut self) {
+        let mut regions = PRIVATE_REGIONS.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(i) = regions.iter().position(|r| r.start as u64 == self.start) {
+            regions[i].live = regions[i].live.saturating_sub(1);
+            if regions[i].live == 0 {
+                regions.remove(i);
+            }
+        }
+    }
 }
 
 /// Our own mapping of one run of a title section, kept so that a heap opened on it outlives the
@@ -227,6 +250,85 @@ unsafe impl Send for SectionView {}
 // SAFETY: as above.
 unsafe impl Sync for SectionView {}
 
+/// The most private memory one region heap may pin, in bytes: a region is opened once and its
+/// buffers are placed in it at their offsets, so the heaps the whole-window route makes number
+/// dozens rather than one per window (section 27's thousands were one heap a stretch). Bounded so
+/// an opened heap never pins a whole large allocation: opening locks every page of its range into
+/// the PC's memory (docs section 10).
+const PRIVATE_REGION_MOST: usize = 16 << 20;
+
+/// A heap opened over one committed run of private title memory, shared by the placements whose
+/// ranges fall in it: one heap per run, not per placed window.
+struct PrivateRegion {
+    start: usize,
+    end: usize,
+    heap: ID3D12Heap,
+    /// Placements holding this heap open; the last dropping closes it.
+    live: usize,
+}
+
+static PRIVATE_REGIONS: std::sync::Mutex<Vec<PrivateRegion>> = std::sync::Mutex::new(Vec::new());
+
+static PRIVATE_HEAPS: AtomicU64 = AtomicU64::new(0);
+
+/// How many private region heaps are cached now (for the tests).
+#[cfg(test)]
+pub(crate) fn private_region_count() -> usize {
+    PRIVATE_REGIONS.lock().unwrap_or_else(|e| e.into_inner()).len()
+}
+
+/// The heap over the committed private run that holds `[at, end)` (64 KiB lines), opened if no
+/// cached region covers it; and the title address that run starts at. A region is bounded to
+/// [`PRIVATE_REGION_MOST`]; a range that needs more than that is opened as several. The cached
+/// vector only reuses heaps: dropping an entry is safe, the buffers placed in it keep the heap.
+fn private_region_for(device: &ID3D12Device, at: usize, end: usize) -> Result<(ID3D12Heap, usize), Option<windows::core::Error>> {
+    let mut regions = PRIVATE_REGIONS.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(i) = regions.iter().position(|r| r.start <= at && end <= r.end) {
+        regions[i].live += 1;
+        return Ok((regions[i].heap.clone(), regions[i].start));
+    }
+    // The committed private run around the ask, bounded: the pages are walked from the ask. The
+    // bound is the region's span, and it must hold the ask itself (a window is 6 MiB): a span
+    // narrower than the ask could never place one.
+    let ask = end.saturating_sub(at);
+    let span = PRIVATE_REGION_MOST.max(ask);
+    let low = at.saturating_sub(span.saturating_sub(ask));
+    let Some((from, to)) = private_stretch(at as u64, end as u64, (low as u64, at.saturating_add(span) as u64)) else {
+        return Err(None);
+    };
+    let (from, to) = (from as usize, to as usize);
+    if !private_whole(from, to - from) {
+        return Err(None);
+    }
+    let heap = match open(device, From::Part(from, to - from)) {
+        Ok(heap) => heap,
+        Err(e) => return Err(Some(e)),
+    };
+    let n = PRIVATE_HEAPS.fetch_add(1, Ordering::Relaxed) + 1;
+    if n <= 8 || n.is_power_of_two() {
+        tracing::info!(
+            start = format_args!("{from:#x}"),
+            bytes = to - from,
+            "a run of private memory opened as one heap for the windows placed in it"
+        );
+    }
+    // The cache only reuses heaps: dropping an entry never frees what a placed buffer holds, so
+    // it is kept short by forgetting the entries when it has grown (bounded pinning).
+    let full = regions.len() >= 64;
+    if full {
+        regions.clear();
+    }
+    regions.push(PrivateRegion { start: from, end: to, heap: heap.clone(), live: 1 });
+    Ok((heap, from))
+}
+
+/// Title memory `[at, at + len)` is about to show something else: the region heaps there are
+/// dropped from the cache (the buffers placed in them, if any, keep the heap until they go).
+fn forget_private_regions(at: usize, len: usize) {
+    let end = at.saturating_add(len);
+    let mut regions = PRIVATE_REGIONS.lock().unwrap_or_else(|e| e.into_inner());
+    regions.retain(|r| r.end <= at || r.start >= end);
+}
 /// Opens the 64 KiB pages that hold title memory `[start, start + len)`
 /// as a heap of their own and places one buffer over all of them. `Err`
 /// with nothing if the memory is not private memory committed whole
@@ -237,11 +339,20 @@ pub(crate) fn place_part(device: &ID3D12Device, start: u64, len: u64) -> Result<
     if !private_whole(at as usize, bytes as usize) {
         return Err(None);
     }
-    let heap = open(device, From::Part(at as usize, bytes as usize)).map_err(Some)?;
-    let buffer = place(device, &heap, 0, bytes).map_err(Some)?;
+    // A heap over the committed run around the ask, shared with the placements that fall in it.
+    let (heap, region_start) = private_region_for(device, at as usize, (at + bytes) as usize)?;
+    let track = RegionTrack { start: region_start as u64 };
+    let offset = at - region_start as u64;
+    let buffer = match place(device, &heap, offset, bytes) {
+        Ok(buffer) => buffer,
+        Err(e) => {
+            drop(track);
+            return Err(Some(e));
+        }
+    };
     // SAFETY: a live buffer.
     let gpu = unsafe { buffer.GetGPUVirtualAddress() } + (start - at);
-    Ok(Placed { buffer, heap, gpu, bias: start - at, keep: None })
+    Ok(Placed { buffer, heap, gpu, bias: start - at, keep: None, track: Some(track) })
 }
 
 /// Title memory `[start, start + len)` in place, for a window outside
@@ -469,7 +580,7 @@ fn place_view_part_with(device: &ID3D12Device, start: u64, len: u64, on_section:
     };
     // SAFETY: a live buffer.
     let gpu = unsafe { buffer.GetGPUVirtualAddress() } + (start - at);
-    Ok(Placed { buffer, heap: region.heap, gpu, bias: start - at, keep: region.view })
+    Ok(Placed { buffer, heap: region.heap, gpu, bias: start - at, keep: region.view, track: None })
 }
 
 /// [`place_fallback`]'s view-memory path, without the switch: our own view
@@ -674,6 +785,7 @@ pub(crate) fn holds_any() -> bool {
 pub fn title_memory_freeing(at: usize, len: usize) {
     // Our shared region heaps there: the title's addresses show other pages now.
     forget_regions(at, len);
+    forget_private_regions(at, len);
     // Renderer port 1's regions there: no longer what the title shows.
     crate::port::forget(at, len);
     if STATS[0].load(Ordering::Relaxed) + STATS[2].load(Ordering::Relaxed) == 0 {
@@ -2775,5 +2887,40 @@ mod budget_tests {
         }
         let after = budget(&adapter).expect("budget");
         eprintln!("budget after: local {}/{} MB, shared {}/{} MB", after[0].0 >> 20, after[0].1 >> 20, after[1].0 >> 20, after[1].1 >> 20);
+    }
+}
+#[cfg(test)]
+mod region_tests {
+    use std::ffi::c_void;
+    const K: u64 = 64 << 10;
+
+    /// Two placements in one committed private allocation share one region heap, the GPU reads each
+    /// at its offset, and a mapping change over the range drops the cache entry.
+    #[test]
+    fn warp_placements_in_one_private_allocation_share_one_heap() {
+        let _turn = crate::indirect::tests::warp_turn();
+        let Some(device) = crate::inplace::tests::warp() else { return; };
+        if windows::core::Interface::cast::<windows::Win32::Graphics::Direct3D12::ID3D12Device13>(&device).is_err() {
+            return;
+        }
+        // SAFETY: memory of this test's own.
+        let base = unsafe { windows_sys::Win32::System::Memory::VirtualAlloc(std::ptr::null(), 4 * K as usize, windows_sys::Win32::System::Memory::MEM_RESERVE | windows_sys::Win32::System::Memory::MEM_COMMIT, windows_sys::Win32::System::Memory::PAGE_READWRITE) } as u64;
+        assert!(base != 0);
+        let pattern: Vec<u8> = (0..4 * K as usize).map(|i| (i * 29 % 251) as u8).collect();
+        // SAFETY: the allocation, four pages.
+        unsafe { std::ptr::copy_nonoverlapping(pattern.as_ptr(), base as *mut u8, pattern.len()) };
+        let first = super::place_part(&device, base, K).expect("the first placement");
+        assert_eq!(super::private_region_count(), 1, "one region heap for the run");
+        let second = super::place_part(&device, base + 2 * K, K).expect("the second placement");
+        assert_eq!(super::private_region_count(), 1, "the second placement shares the region's heap");
+        let mut rig = super::Rig::new(&device).expect("a rig on the software adapter");
+        let got = rig.fetch(&second.buffer, second.bias, 256).expect("the GPU reads the second placement");
+        assert!(got == &pattern[2 * K as usize..2 * K as usize + 256], "at its offset in the heap");
+        // A mapping change over the range drops the cache entry (the placed buffers keep the heap).
+        super::forget_private_regions(base as usize, K as usize);
+        assert_eq!(super::private_region_count(), 0, "the cache entry goes");
+        drop((first, second));
+        // SAFETY: our allocation.
+        unsafe { windows_sys::Win32::System::Memory::VirtualFree(base as *mut c_void, 0, windows_sys::Win32::System::Memory::MEM_RELEASE) };
     }
 }

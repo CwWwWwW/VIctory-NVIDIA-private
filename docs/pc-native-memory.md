@@ -1187,3 +1187,45 @@ shared budget per placed byte (or a switch that places a fixed synthetic amount 
 reads `memory now` before and after); then, if the marginal cost is acceptable, a placement budget
 default; otherwise the private route stays a small exception here and phase 4 (sparse pre-state) is
 the next project, since it does not spend the shared budget.
+
+## 30. Shared heaps for the private route: one heap per committed run, not one per window
+
+The private direct route opened a heap per placement. With the whole-window class (section 25's
+33-38 windows) that is a few dozen heaps; with a finer split it was thousands, and the pinning each
+heap does made it worse. This is the fix sections 27/28 named: a **region cache** for private memory.
+
+- `PrivateRegion { start, end, heap, live }` caches one heap over the committed private run around
+  an ask, bounded to `PRIVATE_REGION_MOST` (16 MiB). A placement whose range falls in a cached
+  region reuses its heap and places its buffer at the offset (`place_part`); a range that does not
+  is one new region. The bound must hold the ask itself - the first version clamped the walk to half
+  the bound and a 6 MiB window could never be placed at an 8 MiB bound; found on the title (0
+  placements), fixed by `span = max(bound, ask)`.
+- The last placement out closes the heap again: `RegionTrack` counts each placement's hold, and its
+  `Drop` removes the region when the count is zero, so the title can decommit or free those pages
+  again. The existing test `warp_a_title_buffer_in_place_shows_its_bytes_at_its_offset` caught the
+  cache alone keeping pages pinned ("the heap keeps the pages"); with the tracker it passes.
+- A mapping change over a range forgets its region (`forget_private_regions`, called with the
+  section regions' forget). A new test, `region_tests::
+  warp_placements_in_one_private_allocation_share_one_heap`, places two windows in one allocation,
+  asserts one region heap serves both, reads each at its offset through the software adapter's GPU,
+  and that a mapping change drops the cache entry.
+
+Measured on the title (RTX 5050, `VICTORY_SECTION_COMMIT=1`, `VICTORY_INPLACE_SECTION=1`,
+`VICTORY_INPLACE_VIEW=2`, `VICTORY_INPLACE=3`, `VICTORY_INPLACE_MB=4096`):
+
+| region bound | heaps | direct at the sample | frame | memory |
+|---|---|---|---|---|
+| 64 MiB (walk clamped to half) | 9 | 18 windows / 116 MB | world reached | 9 regions pin ~570 MB - too much |
+| 8 MiB (same clamp) | 0 | 0 | world reached (copies only) | - |
+| 16 MiB, span fixed | **10** | **34 windows / 220 MB** (36 made / 232 MB) | **world reached, 3,066 draws** | local 6,517/7,142, shared 6,776/7,183 |
+
+The user's checklist on the 16 MiB run: heaps are tens, not thousands; direct bytes are not lower
+than the whole-window route's 216-246 MB; no failed shared buffer; no device removal; the ledger's
+direct and live figures are coherent. The run sits at both memory walls (it is the machine's wall,
+the same one every long run of this title ends at), and the PCIe-cost A/B against the copies
+(section 25's requirement) is the next measurement before any default is considered: this round
+took the feature's correctness and yield, not the frame-time comparison.
+
+The bound is the trade: a bigger region means fewer heaps but pins more pages into the working set
+(the 64 MiB run's ~570 MB for 116 MB placed); a smaller one pins less and shares less. 16 MiB is
+what keeps the class's current 220 MB placed in ten heaps.

@@ -182,3 +182,12 @@ has its fallback (design section 22), and the decisions replay in unit tests wit
   E_OUTOFMEMORY at 5,311-6,157 MB shared (no placements made yet). World-phase memory: 19 GB process
   private, ~0.5-0.9 GB free commit - the machine's wall. Next: same-scene controlled A/B of shared
   bytes per placed byte (or a fixed synthetic placement), then a placement budget or phase 4.
+
+- Section 30 (docs/pc-native-memory.md): the private direct route now shares one heap per committed
+  private run (region cache, 16 MiB bound, buffers placed at offsets) with refcounted lifetime so the
+  last placement closes the heap and the title can free pages again. Title run: **10 region heaps,
+  34 windows / 220 MB direct, world reached (3,066 draws), no shared-buffer failure, no device
+  removal, ledger coherent** (local 6,517/7,142, shared 6,776/7,183 - at the walls). The first bound
+  version could not place a 6 MiB window (span clamped to half the bound); fixed to span = max(bound,
+  ask). Next: the PCIe-cost A/B of placed windows against the copies they replace, then decide the
+  default for SECTION_COMMIT + the route (the user's plan).
