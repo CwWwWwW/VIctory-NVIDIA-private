@@ -82,19 +82,25 @@ impl Verdict {
 /// world sat at 0 fps with 10 s frames). A gigabyte still keeps the driver's compiler from the last
 /// few hundred megabytes; the rest of the safety is the driver's own error being handled
 /// (`crate::memguard`'s callers) and the machine's pagefile growing under the pressure.
-fn default_commit_floor_mb(ram: Option<u64>) -> u64 {
-    match ram {
-        Some(ram) if ram <= 20 << 30 => 1024,
-        _ => COMMIT_FLOOR_MB,
+fn default_commit_floor_mb(commit_limit: Option<u64>) -> u64 {
+    // A thirty-second of what the PC can promise, kept between 256 MB (nothing smaller is a margin
+    // for a driver's compiler) and the 4 GB the layer always kept. A host whose commit is 8 GB needs
+    // the floor at 256 MB or no compile ever starts there; a 64 GB one keeps 2 GB, which is still
+    // more than any one compile measured in this tree; unknown figures keep the old 4 GB. The
+    // environment's VICTORY_COMMIT_FLOOR_MB overrides all of it.
+    match commit_limit {
+        Some(limit) => (limit / 32).clamp(256 << 20, COMMIT_FLOOR_MB << 20),
+        None => COMMIT_FLOOR_MB << 20,
     }
 }
 
 /// The floors the switches name; a value that is not a number is the default for this host's size.
-pub(crate) fn floors_of(physical_mb: Option<&str>, commit_mb: Option<&str>, ram: Option<u64>) -> Floors {
-    let mb = |v: Option<&str>, default: u64| {
-        v.and_then(|v| v.trim().parse::<u64>().ok()).unwrap_or(default).saturating_mul(1 << 20)
-    };
-    Floors { physical: mb(physical_mb, PHYSICAL_FLOOR_MB), commit: mb(commit_mb, default_commit_floor_mb(ram)) }
+pub(crate) fn floors_of(physical_mb: Option<&str>, commit_mb: Option<&str>, commit_limit: Option<u64>) -> Floors {
+    let mb = |v: Option<&str>| v.and_then(|v| v.trim().parse::<u64>().ok()).map(|mb| mb << 20);
+    Floors {
+        physical: mb(physical_mb).unwrap_or(PHYSICAL_FLOOR_MB << 20),
+        commit: mb(commit_mb).unwrap_or_else(|| default_commit_floor_mb(commit_limit)),
+    }
 }
 
 /// Whether `size` more bytes may be taken. Unknown figures (the call failed)
@@ -122,11 +128,11 @@ pub(crate) fn figures_now() -> Option<Figures> {
 pub(crate) fn floors() -> Floors {
     static FLOORS: std::sync::OnceLock<Floors> = std::sync::OnceLock::new();
     *FLOORS.get_or_init(|| {
-        let ram = crate::residency::memory_status().map(|m| m.ullTotalPhys as u64);
+        let limit = crate::residency::memory_status().map(|m| m.ullTotalPageFile as u64);
         let floors = floors_of(
             std::env::var("VICTORY_MEMORY_FLOOR_MB").ok().as_deref(),
             std::env::var("VICTORY_COMMIT_FLOOR_MB").ok().as_deref(),
-            ram,
+            limit,
         );
         tracing::info!(
             physical_mb = floors.physical >> 20,
@@ -203,10 +209,11 @@ mod tests {
         assert_eq!(floors(), Floors { physical: GB, commit: 4 * GB });
         assert_eq!(floors_of(Some(" 1024 "), Some("0"), None), Floors { physical: GB, commit: 0 });
         assert_eq!(floors_of(Some("many"), Some(""), None), floors(), "what is not a number is the default");
-        assert_eq!(floors_of(None, None, Some(16 << 30)).commit, 1024 << 20, "a small host's default");
-        assert_eq!(floors_of(None, None, Some(64 << 30)).commit, 4096 << 20, "a large host's default");
-        assert_eq!(floors_of(None, None, Some(20 << 30)).commit, 1024 << 20);
-        assert_eq!(floors_of(None, None, Some((20 << 30) + 1)).commit, 4096 << 20);
+        assert_eq!(floors_of(None, None, None).commit, 4096 << 20, "unknown commit keeps the old floor");
+        assert_eq!(floors_of(None, None, Some(32 << 30)).commit, 1 << 30, "a 32 GB commit keeps a GB");
+        assert_eq!(floors_of(None, None, Some(8 << 30)).commit, 256 << 20, "an 8 GB commit keeps its 256 MB");
+        assert_eq!(floors_of(None, None, Some(128 << 30)).commit, 4096 << 20, "a large one still keeps no more than 4 GB");
+        assert_eq!(floors_of(None, None, Some(4 << 30)).commit, 256 << 20, "and never under 256 MB");
         assert_eq!(floors_of(None, Some("3072"), Some(16 << 30)).commit, 3072 << 20, "the switch still wins");
         assert_eq!(floors_of(None, Some("0"), Some(16 << 30)).commit, 0, "and 0 turns the check off");
     }

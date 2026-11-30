@@ -2101,16 +2101,16 @@ pub(crate) fn allocator_trim() -> Option<u64> {
         if cfg!(test) && std::env::var_os("VICTORY_ALLOCATOR_TRIM").is_none() {
             return None;
         }
-        let ram = crate::residency::memory_status().map(|m| m.ullTotalPhys as u64);
+        let small = crate::residency::small_host_ram();
         let chosen = allocator_trim_of(
             std::env::var_os("VICTORY_ALLOCATOR_TRIM").as_deref(),
             std::env::var("VICTORY_ALLOCATOR_TRIM_S").ok().as_deref(),
-            ram,
+            small,
         );
         if let Some(secs) = chosen {
             tracing::info!(
                 seconds = secs,
-                ram_mb = ram.map_or(0, |r| r >> 20),
+                small_host = small,
                 "host command allocators and idle lists are taken anew after their age (VICTORY_ALLOCATOR_TRIM; on by default on a small host)"
             );
         }
@@ -2118,23 +2118,20 @@ pub(crate) fn allocator_trim() -> Option<u64> {
     })
 }
 
-/// The age after which a host command allocator is taken anew: the switch, else 5 seconds on a host
-/// of 20 GB of RAM or less and never on a larger one. A D3D12 command allocator never gives back
-/// the most its list ever recorded into it, so a loading frame's bytes are held for the run on
-/// every host list that saw one; the layer's lists number in the hundreds, and the buffers are a
-/// few GB on a PC whose commit is what the title's own streams and the driver's compiles need. A
-/// larger host has the memory to keep them and pays nothing for the reuse.
-fn allocator_trim_of(enabled: Option<&std::ffi::OsStr>, seconds: Option<&str>, ram: Option<u64>) -> Option<u64> {
+/// The age after which a host command allocator is taken anew: the switch, else 5 seconds on a small
+/// host - the repo's one classification of one, `crate::residency::small_host_ram` - and never on a
+/// larger one. A D3D12 command allocator never gives back the most its list ever recorded into it,
+/// so a loading frame's bytes are held for the run on every host list that saw one; the layer's
+/// lists number in the hundreds, and the buffers are a few GB on a PC whose commit is what the
+/// title's own streams and the driver's compiles need. A larger host has the memory to keep them and
+/// pays nothing for the reuse.
+fn allocator_trim_of(enabled: Option<&std::ffi::OsStr>, seconds: Option<&str>, small_host: bool) -> Option<u64> {
     let asked = enabled.and_then(|v| v.to_str());
     match asked {
         Some("0") => return None,
         Some("1") => {}
-        _ => {
-            let small = ram.is_some_and(|ram| ram <= 20 << 30);
-            if !small {
-                return None;
-            }
-        }
+        _ if !small_host => return None,
+        _ => {}
     }
     Some(seconds.and_then(|v| v.trim().parse().ok()).unwrap_or(if asked == Some("1") { 30 } else { 5 }).clamp(5, 3600))
 }
@@ -2151,17 +2148,12 @@ mod allocator_trim_tests {
 
     #[test]
     fn the_allocator_age_is_the_switch_else_five_seconds_on_a_small_host() {
-        let small = Some(16 << 30);
-        let large = Some(64 << 30);
-        assert_eq!(allocator_trim_of(None, None, small), Some(5), "a small host trims by default");
-        assert_eq!(allocator_trim_of(None, None, large), None, "a large host keeps its allocators");
-        assert_eq!(allocator_trim_of(Some(OsStr::new("0")), None, small), None, "the switch turns it off");
-        assert_eq!(allocator_trim_of(Some(OsStr::new("1")), None, large), Some(30), "and on with its own age");
-        assert_eq!(allocator_trim_of(Some(OsStr::new("1")), Some("7"), large), Some(7));
-        assert_eq!(allocator_trim_of(Some(OsStr::new("1")), Some("1"), large), Some(5), "never under five seconds");
-        assert_eq!(allocator_trim_of(None, None, None), None, "an unknown host keeps the old behaviour");
-        assert_eq!(allocator_trim_of(None, None, Some(20 << 30)), Some(5), "20 GB is still a small host");
-        assert_eq!(allocator_trim_of(None, None, Some((20 << 30) + 1)), None);
+        assert_eq!(allocator_trim_of(None, None, true), Some(5), "a small host trims by default");
+        assert_eq!(allocator_trim_of(None, None, false), None, "a large host keeps its allocators");
+        assert_eq!(allocator_trim_of(Some(OsStr::new("0")), None, true), None, "the switch turns it off");
+        assert_eq!(allocator_trim_of(Some(OsStr::new("1")), None, false), Some(30), "and on with its own age");
+        assert_eq!(allocator_trim_of(Some(OsStr::new("1")), Some("7"), false), Some(7));
+        assert_eq!(allocator_trim_of(Some(OsStr::new("1")), Some("1"), false), Some(5), "never under five seconds");
     }
 }
 

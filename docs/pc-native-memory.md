@@ -756,3 +756,42 @@ Phases, each a commit of its own:
    file arena of sections 11/18 are removed, `Shadow::data` for a carded copy is null (the audit's
    list of places that must handle it, above), the upcheck skips carded copies or reads them from
    the card, and the ledger reports the class without the mirror line.
+
+## 22. Universality: one host classification, adaptive defaults, and a fallback for every mechanism
+
+Requirement, stated by the fork's owner: the layer must run on any Windows 11 system, whatever its
+hardware. Measurements on the test laptop may evidence a choice; they must never be a requirement,
+and no path may assume this machine's card, driver, RAM or VRAM.
+
+*What this commit changes.* The adaptive defaults this branch added were resolving from local
+constants of their own (a 20 GB RAM line). They now use the repository's one host classification,
+`crate::residency::small_host_ram` (total RAM under 24 GiB, already the switch every other size
+default of this tree scales by), or the host's own commit capacity:
+
+- the two-sided copies' file mirrors: 6144 MB on a small host, the stock D3D12 mirrors otherwise;
+- the driver compiles' commit floor: a thirty-second of the host's commit limit, kept between
+  256 MB and 4096 MB; unknown figures keep the old 4096 MB;
+- the command allocators' age: 5 s on a small host, never trimmed by default otherwise;
+  a play run still gets the launcher's own 30 s value.
+
+All three keep VICTORY_MIRROR_FILE_MB, VICTORY_COMMIT_FLOOR_MB, VICTORY_ALLOCATOR_TRIM(_S) and
+VICTORY_SCREEN_WAIT_MS overrides; the environment always wins. On any host they are defaults, not
+invariants: no correctness path depends on them.
+
+*A fallback for every mechanism this branch adds* (what happens where the hardware differs):
+
+| mechanism | needs | where it is absent |
+|---|---|---|
+| read-only buffers in card memory the CPU maps (12) | GPUUploadHeapSupported (checked) | the stock one-sided system copy, counted in the ledger |
+| a heap opened on a committed page-pool section (15) | a committed section, ID3D12Device13/3, the host call accepted | the view path, else a copy; every refusal counted |
+| file-backed CPU mirrors (11, 18) | Win32 file mappings only | an arena that cannot be made leaves the stock mirrors; a copy the arena cannot hold makes the stock mirror |
+| the screen-pass wait under pressure (20) | the system's memory figures | figures unknown: the old 10 s budget; the switch overrides |
+| command allocator trim (17) | nothing | off on a larger host, on demand by switch |
+| commit floors and pressure (20) | the system's commit figures | unknown figures: the old 4 GB floor and no pressure switch |
+
+*How this is verified without this machine.* The pure decisions have unit tests that replay both
+host classes, both ends of every clamp and the unknown-figures cases with no device at all. The
+device paths are driven in tests on WARP, the software adapter every Windows 11 installation has;
+the tests that need a real card are the ones this tree already marks and runs only where one is
+present. The title runs on the test laptop only show that the defaults are conservative there;
+they are not part of what the code requires.
