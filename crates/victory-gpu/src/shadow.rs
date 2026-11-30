@@ -256,6 +256,17 @@ mod mirror_budget_tests {
         assert_eq!(mirror_budget_mb(Some(OsStr::new("2048")), false), 2048, "and sets its size anywhere");
         assert_eq!(mirror_budget_mb(Some(OsStr::new("not a number")), true), 0, "a value that is not a number is the stock mirror");
     }
+
+    /// The handed-out bytes are `next` minus what the free list gave back, never negative.
+    #[test]
+    fn handed_out_is_what_the_allocator_gave_over_the_free_list() {
+        use super::arena_occupancy;
+        assert_eq!(arena_occupancy(1024, 600, &[(512, 100)]), (1024, 500));
+        assert_eq!(arena_occupancy(1024, 600, &[]), (1024, 600));
+        assert_eq!(arena_occupancy(1024, 0, &[(0, 64)]), (1024, 0));
+        // Inconsistent state never wraps: the line would print a giant number otherwise.
+        assert_eq!(arena_occupancy(1024, 100, &[(0, 200)]), (1024, 0));
+    }
 }
 
 fn mirror_arena_make(size: u64) -> Option<MirrorArena> {
@@ -382,16 +393,62 @@ impl Drop for CardCpu {
     }
 }
 
-/// The CPU mirrors of the two-sided copies that live now, by where they live.
+/// The CPU mirrors of the two-sided copies that live now, by where they live, and - for the
+/// file-backed ones - the difference the sparse-file design is about: the *virtual reserve* of the
+/// arena, the *handed-out* bytes (the live mirrors, the logical use) and the file's *allocation* on
+/// disk (the backing a non-sparse file keeps whether its pages are touched or not). The resident
+/// set is the system's page cache while the pages are only written and read, and the process's
+/// working-set line already counts what is resident; this line is what the design can save.
 pub(crate) fn mirror_line() -> String {
+    let offered = MIRROR_FILE_CAPACITY.load(Ordering::Relaxed);
+    let (reserved, handed) = match mirror_arena() {
+        Some(arena) => {
+            let arena = arena.lock().unwrap_or_else(|e| e.into_inner());
+            arena_occupancy(arena.size, arena.next, &arena.free)
+        }
+        None => (offered, MIRROR_FILE_BYTES.load(Ordering::Relaxed)),
+    };
+    let allocated = mirror_file_allocation();
     format!(
-        "CPU mirrors of two-sided copies, alive: shared {} MB, private {} MB, file-backed {} MB of {} MB offered ({} allocations refused the file)",
+        "CPU mirrors of two-sided copies, alive: shared {} MB, private {} MB, file-backed {} MB of {} MB offered ({} MB handed out of {} MB reserved, file allocation {}; {} allocations refused the file)",
         MIRROR_SHARED_BYTES.load(Ordering::Relaxed) >> 20,
         PRIVATE_CPU_BYTES.load(Ordering::Relaxed) >> 20,
         MIRROR_FILE_BYTES.load(Ordering::Relaxed) >> 20,
-        MIRROR_FILE_CAPACITY.load(Ordering::Relaxed) >> 20,
+        offered >> 20,
+        handed >> 20,
+        reserved >> 20,
+        allocated.map_or_else(|| "not known".to_string(), |bytes| format!("{} MB", bytes >> 20)),
         MIRROR_FILE_REFUSED.load(Ordering::Relaxed),
     )
+}
+
+/// Bytes the arena's file has allocated on disk (an NTFS non-sparse file keeps its clusters whether
+/// the pages are touched or not), for [`mirror_line`]. None when the arena was never made or the
+/// query fails.
+fn mirror_file_allocation() -> Option<u64> {
+    use std::os::windows::io::AsRawHandle;
+    use windows_sys::Win32::Storage::FileSystem::{FILE_STANDARD_INFO, FileStandardInfo, GetFileInformationByHandleEx};
+    let arena = mirror_arena()?;
+    let arena = arena.lock().unwrap_or_else(|e| e.into_inner());
+    let mut info = FILE_STANDARD_INFO::default();
+    // SAFETY: a handle the arena keeps open, and a struct of the class the call fills.
+    let ok = unsafe {
+        GetFileInformationByHandleEx(
+            arena._file.as_raw_handle() as _,
+            FileStandardInfo,
+            (&raw mut info).cast(),
+            std::mem::size_of::<FILE_STANDARD_INFO>() as u32,
+        )
+    };
+    (ok != 0).then_some(info.AllocationSize as u64)
+}
+
+/// (reserved, handed out) of the arena: its size, and what the allocator has given out - `next`
+/// grown minus the byte ranges given back. The logical use the design would replace with the
+/// declared pieces; the file's allocation is a separate number ([`mirror_file_allocation`]).
+fn arena_occupancy(size: u64, next: u64, free: &[(u64, u64)]) -> (u64, u64) {
+    let free_sum: u64 = free.iter().map(|&(_, len)| len).sum();
+    (size, next.saturating_sub(free_sum))
 }
 
 

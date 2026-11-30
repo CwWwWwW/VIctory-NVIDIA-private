@@ -1518,3 +1518,27 @@ was cancelled and the machine is untouched (no capability added, no system setti
 attribution therefore remains **blocked on user approval of that one additive system change** (or on
 another host that has the layer). Nothing in the repository depends on it: the class stays opt-in with
 the runtime admission, and the design work that does not need the layer continues.
+
+## 40. The file-backed mirror's numbers: 995 MB of mirrors, 6144 MB of file allocated
+
+The mirror line now separates the three quantities the sparse-backing question turns on: the
+arena's virtual reserve, the bytes the allocator has handed out (the live mirrors, i.e. the logical
+use), and the file's allocation on disk. First measurement, launcher configuration, opening of the
+world:
+
+- CPU mirrors alive: 995 MB, all file-backed (shared 0, private 0);
+- the arena's reserve: 6144 MB (its VICTORY_MIRROR_FILE_MB budget);
+- handed out: 995 MB - the logical use;
+- the file's allocation on disk: 6144 MB - the whole reserve, because set_len on an ordinary file
+  allocates its clusters whether the mirrors write them or not.
+
+So today the file-backed mirror trades commit for disk: it costs the process no commit (the RAM
+pages are the system's cache while resident - the reason it exists, section 18), but its backing is
+dense on disk at the reserve's size, not the mirrors' size. A genuinely sparse backing would mark
+the file FSCTL_SET_SPARSE before set_len, after which the allocation follows the written pages
+(995 MB, growing with the mirrors) instead of the reserve - and only then could the reserve be
+raised safely, a larger arena costing disk only as it is used. The change was prototyped
+(DeviceIoControl(FSCTL_SET_SPARSE) in mirror_arena_make) and reverted before commit: it changes a
+default's backing behaviour and had not been measured with the flag in a title run, and the
+migration's rule is that no default changes on an unmeasured trade. It is one small step for the
+next round: flag, run, compare the line's allocation against the handed-out bytes, then decide.
