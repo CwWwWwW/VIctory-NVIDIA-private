@@ -665,13 +665,28 @@ has its fallback (design section 22), and the decisions replay in unit tests wit
   with no working slot-eviction design, the driver's ~12 GB set by live object count, device removals
   under load (OOM/TDR class) with no out-of-memory robustness path designed, and the arms to repeat
   when quieter. Suite 962/0/59.
+- Round 61 (2026-12-02): a host pipeline creation refused for want of memory is now put off, not
+  refused for good (design section 63). The memory guard deferred compiles it did not let start, but
+  a creation it let start can still fail with the host's own E_OUTOFMEMORY - and that was recorded as
+  a permanent refusal, so the pipeline's draws were dropped for the rest of the run (runs on this
+  machine showed "321 host pipelines failed (83 compute / 80 graphics / 158 mesh 0x8007000e)" with
+  retried=0). Now such a failure is counted apart (refused::deferred_oom) and the maker's deferral is
+  set (memguard::defer_compile), so it is queued again after the maker's 1 s retry instead of being
+  recorded refused; the four creation paths use it (root signature, compute, mesh, graphics), and the
+  summary says "N host pipelines were put off for the PC's memory and are tried again (not refused)".
+  Verified under the same pressure: two title runs, world reached, 0 GPU failures, the put-off lines
+  firing (1,073 and 459 during the runs, 1-2 pipelines each) with 12 and 11 gate deferrals and no
+  "host pipelines failed" line at all. Assumption changed: a failed host creation was treated as
+  deterministic (cacheable for the run); out-of-memory is not (invalid state/shader caps are). Cost:
+  a pipeline is asked for again while memory stays short, at most once a second as the gate's own
+  deferral already did. New unit test an_out_of_memory_refusal_is_put_off_not_refused; suite 963/0/59.
 - Next, in order: (1) a slot-eviction design for the 17.7 thousand held copies (the object population
   the census leaves): the existing opt-in slot eviction evicted nothing on this title (its conditions
   - only slots a draw makes again, none shown by a table lately - never held), so either its
   conditions are wrong for the bindless tables this title keeps or the copies are genuinely live; the
-  census's per-class count is the figure to move, measured with two runs per arm; (2) the
-  out-of-memory robustness path (what may not be submitted when a pipeline/descriptor/allocation could
-  not be made) with a failure-counting run under the same pressure; (3) the sparse pair repeated for
+  census's per-class count is the figure to move, measured with two runs per arm; (2) the same
+  deferral treatment for the other host creations that can return E_OUTOFMEMORY (descriptors, texture
+  uploads and buffers) where the current path is a permanent refusal; (3) the sparse pair repeated for
   the one device removal, and the net-memory A/B repeated if the class is ever made to place more
   again; (4) same-stage comparisons, failure counting and small revertible commits; no default is
   left on this laptop's numbers alone.

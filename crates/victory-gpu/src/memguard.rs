@@ -170,6 +170,13 @@ pub(crate) fn refuse_compile(what: &str, verdict: Verdict, figures: Option<Figur
     DEFERRED.set(true);
 }
 
+/// Marks this thread's compile put off for the PC's memory where no gate refused it: the host's own
+/// call failed with `E_OUTOFMEMORY` (design section 63). The pipeline's maker treats it as a
+/// deferral - it is tried again later, not refused for good.
+pub(crate) fn defer_compile() {
+    DEFERRED.set(true);
+}
+
 /// Whether a compile on this thread was refused by the guard since the last
 /// call. A pipeline whose compile was refused so is not refused for good: it
 /// is made again later (`pipeline::make`).

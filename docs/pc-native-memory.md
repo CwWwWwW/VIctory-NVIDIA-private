@@ -2563,3 +2563,37 @@ pre-state's migration (43) is opt-in, not removed.
    not be made) has not been designed.
 4. **The tails' second arm** (device removed early) and the sparse pair's one device removal: the
    same load class, to be repeated when the machine is quieter.
+
+## 63. A host pipeline creation refused for want of memory is put off, not refused for good
+
+**The defect.** The memory guard (`memguard`) defers a compile whose *start* it refuses, and the
+pipeline maker tries it again a second later. But a creation the gate let start can still fail in the
+host's own call with `E_OUTOFMEMORY` (the driver's allocation, not ours) - and that was recorded as a
+permanent refusal: the pipeline's draws were dropped for the rest of the run. Under this machine's
+commit pressure runs showed "321 host pipelines failed (83 compute 0x8007000e; 80 graphics 0x8007000e;
+158 mesh 0x8007000e)" with `retried=0`: hundreds of draws lost to memory that came back later.
+
+**What was changed.** Where a pipeline creation fails with the system's out-of-memory code, it is
+counted apart (`refused::deferred_oom`) and the maker's deferral is set
+(`memguard::defer_compile`), so the pipeline is queued again `RETRY_AFTER_MS` (1 s) later instead of
+being recorded refused: the refusal path, the shader-capability retry and the "do not translate"
+records are all left for genuine failures. The summary line says how many were put off: "N host
+pipelines were put off for the PC's memory and are tried again (not refused)". The four creation
+paths use it (root signature, compute, mesh, graphics); the compute and graphics capability retries
+are not reached for it.
+
+**Assumptions and trade-offs.** The old assumption: a failed host creation is deterministic, so the
+result may be cached for the run. It is wrong for out-of-memory (the condition changes by the second)
+and right for invalid state/shader caps (retrying would loop). The new invariant: a creation that
+failed for memory leaves the pipeline "being made" and is retried on its next ask; the draws are
+dropped only until then, as with the gate's own deferrals. The cost is that a pipeline keeps being
+asked for while memory stays short: the retry is per pipeline and at most once a second, the same
+cadence the guard's deferral already uses; the log counts it.
+
+**Verification.** Two title runs under the machine's pressure (60 s of world): world reached, 0 GPU
+failures, and the summary lines show the put-offs happening - 1,073 and 459 deferred-pipeline lines
+during the runs (1-2 pipelines each, at 5 s intervals), with 12 and 11 gate deferrals, and **no
+"host pipelines failed" line at all** (the 321-failure runs of the same machine had them with
+`retried=0`). A unit test (`an_out_of_memory_refusal_is_put_off_not_refused`) covers the code
+classification and that the deferral flag is set. Suite: 963 passed / 0 failed / 59 ignored (the new
+test included).

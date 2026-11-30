@@ -194,6 +194,30 @@ struct Seen {
 
 static SEEN: Mutex<Option<Seen>> = Mutex::new(None);
 
+/// Host pipeline creations that failed for want of memory (`E_OUTOFMEMORY`) and were put off instead
+/// of refused: the maker tries them again after its deferral, so they are not "failures" of the
+/// shader or of the state (design section 63).
+static DEFERRED_OOM: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// Whether `e` is the system's out-of-memory code.
+pub(crate) fn out_of_memory(e: &windows::core::Error) -> bool {
+    e.code() == windows::Win32::Foundation::E_OUTOFMEMORY
+}
+
+/// A host pipeline creation that started was refused by the host for want of memory: the pipeline is
+/// not refused for good - `memguard::defer_compile` makes its maker try again later - and it is
+/// counted apart from the refusals. (A compile the memory gate did not let start is deferred by the
+/// gate itself, `memguard::refuse_compile`.)
+pub(crate) fn deferred_oom() {
+    DEFERRED_OOM.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    crate::memguard::defer_compile();
+}
+
+/// For the summary line: how many pipelines were put off for the PC's memory since the last line.
+pub(crate) fn take_deferred_oom() -> u64 {
+    DEFERRED_OOM.swap(0, std::sync::atomic::Ordering::Relaxed)
+}
+
 fn seen<T>(f: impl FnOnce(&mut Seen) -> T) -> T {
     let mut seen = SEEN.lock().unwrap_or_else(|e| e.into_inner());
     f(seen.get_or_insert_with(|| Seen {
@@ -305,6 +329,13 @@ pub(crate) fn untranslated(hash: &str) {
 /// shaders that do not translate. `always` for the line at exit; otherwise
 /// only when something changed since the last one.
 pub(crate) fn summary(always: bool) {
+    let deferred = take_deferred_oom();
+    if deferred != 0 {
+        tracing::warn!(
+            deferred,
+            "pipeline failures: {deferred} host pipelines were put off for the PC's memory and are tried again (not refused)"
+        );
+    }
     let line = seen(|s| {
         if !always && !s.changed {
             return None;
@@ -322,5 +353,26 @@ pub(crate) fn summary(always: bool) {
             "pipeline failures: {failed} host pipelines failed ({}), {untranslated} shaders do not translate",
             if reasons.is_empty() { "none" } else { &reasons }
         );
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A host creation refused for want of memory is put off for a retry, not refused for good
+    /// (design section 63): the maker's deferral flag is set and the refusal counters stay out of it.
+    #[test]
+    fn an_out_of_memory_refusal_is_put_off_not_refused() {
+        let oom = windows::core::Error::from_hresult(windows::Win32::Foundation::E_OUTOFMEMORY);
+        let other = windows::core::Error::from_hresult(windows::Win32::Foundation::E_INVALIDARG);
+        assert!(out_of_memory(&oom));
+        assert!(!out_of_memory(&other));
+        let _ = crate::memguard::take_deferred();
+        deferred_oom();
+        assert!(crate::memguard::deferred());
+        assert_eq!(take_deferred_oom(), 1);
+        assert_eq!(take_deferred_oom(), 0);
+        assert!(crate::memguard::take_deferred());
     }
 }
