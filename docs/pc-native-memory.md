@@ -2152,3 +2152,40 @@ it, and they only found 17-41 MB because root asks usually begin at their cell's
 **370-450 MB are windows not asked for in 2 s**, which are held by descriptor slots or lists (the
 sweep already frees the unheld ones at 2 s under this host's memory pressure). Neither leaves a large
 lever; the next target is the 12.8 GB of private host-address memory from section 49.
+
+## 52. Attributing the host-address private memory: the switches move 1.2-1.3 GB, the rest is not the copies
+
+Section 49 left 12.8 GB private at host addresses unexplained. This round ran four same-stage arms
+(60 s of world each, `VICTORY_PROCESS_HEAPS=1` for the heap figures) with the layer's own switches
+and read the process-memory census at world:
+
+| arm | host private | host mapped | console private | console mapped | copies in the PC's memory | mirrors | heaps committed |
+|---|---|---|---|---|---|---|---|
+| base | 12,308 MB | 5,820 MB | 3,179 MB | 7,789 MB | 664 MB | 344 MB (file) | 1,930 MB |
+| `VICTORY_MIRROR_FILE_MB=0` | 13,536 MB | 5,476 MB | 3,183 MB | 7,779 MB | 1,093 MB | 397 MB (shared) | 1,882 MB |
+| `VICTORY_NO_MIRROR=0` | 13,649 MB | 6,286 MB | 3,191 MB | 7,743 MB | 907 MB | 810 MB (file) | 2,219 MB |
+| `VICTORY_CARD_BUFFERS=0` | 12,447 MB | 5,476 MB | **13,099 MB** | 8,053 MB | (cards off) | - | 2,097 MB |
+
+Readings:
+
+- The file-backed mirror arena (section 18) is worth **1.2 GB of host private**: with it off, mirrors
+  move to shared buffers and host private rises by 1,228 MB (and mapped falls by 344 MB).
+- The no-mirror class's dense fallbacks are worth another **1.3 GB**: with the class off (dense
+  mirrors for every carded copy) host private rises by 1,341 MB.
+- `VICTORY_CARD_BUFFERS=0` (every copy's GPU side in the PC's memory) leaves host private almost
+  where it was (+139 MB) and instead takes **console private from 3.2 GB to 13.1 GB**: the title's
+  own pages are committed and kept by the copies that now live over them. The card-side copies the
+  layer keeps (1.3 GB in VRAM) are what spares that commit, which is why the class is on by default.
+- None of the switches moves the bulk: about **9 GB of the 12.3 GB host private is not the copy,
+  mirror or staging machinery at all**. The process's five heaps hold 1.9 GB committed (the layer's
+  own Rust allocations, shader containers included); the largest single private region at a host
+  address was 897 MB and the rest is tens of thousands of small regions - the shape of D3D12
+  driver allocations for the title's resources (host twins of textures, descriptor and command
+  machinery, placed heaps' bookkeeping) rather than one big buffer of ours.
+
+**What is needed to attribute the rest.** A live ledger for the title-facing host resources: every
+`Resource` the layer hands the title (`resource::hand_out_resource`) records its host side's class
+and bytes when it makes it (`Hosted::made`) and subtracts them in its `Drop`; the memory line then
+prints live host bytes by heap class beside the cumulative "made since the start" figures. That is
+the next round's instrumentation, and the largest class it reports is the next target. The
+differential arms above are the check that the ledger explains the movement the switches cause.

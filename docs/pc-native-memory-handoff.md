@@ -517,11 +517,22 @@ has its fallback (design section 22), and the decisions replay in unit tests wit
   serves asks without a length - irreducible under the current reach semantics, the tails are the
   designed way to cut it and found only 17-41 MB - and 370-450 MB are windows held by slots/lists
   (the sweep already frees the unheld ones at 2 s under pressure). Suite 962/0/59.
-- Next, in order: (1) the host-address 12.8 GB private memory: attribute it - a by-name grouping of
-  the layer's buffers where their sizes are known, and differential runs with the existing switches
-  (VICTORY_CARD_BUFFERS=0, VICTORY_MIRROR_FILE_MB=0, VICTORY_NO_MIRROR=0, VICTORY_GPU_DETILE=0) to
-  see which subsystems move the private/committed figures - then attack the largest; (2) the
-  quiet-machine confirmation of the 64 KiB default and of the reuse policy (frame figures against
-  6.4-6.9 thousand windows); (3) the sparse pair repeated for the one device removal, and the
-  net-memory A/B repeated if the class is ever made to place more again; (4) same-stage comparisons,
-  failure counting and small revertible commits; no default is left on this laptop's numbers alone.
+- Round 50 (2026-12-01): the host-address private memory attributed by differential runs (design
+  section 52). Four same-stage arms with VICTORY_PROCESS_HEAPS=1: base host private 12,308 MB / host
+  mapped 5,820 / console private 3,179 / heaps committed 1,930; VICTORY_MIRROR_FILE_MB=0 host
+  private 13,536 (+1,228 - the file arena is worth that much), mirrors 397 shared; VICTORY_NO_MIRROR=0
+  host private 13,649 (+1,341, dense fallbacks); VICTORY_CARD_BUFFERS=0 host private 12,447 (+139)
+  but console private 13,099 (+9,920): the card-side copies spare the title's own page commit, which
+  is why the class is on. None of the switches moves the bulk: about 9 GB of the 12.3 GB host
+  private is not the copy/mirror/staging machinery; heaps 1.9 GB, the largest private region 897 MB,
+  the rest tens of thousands of small regions - the shape of D3D12 driver allocations for the title's
+  resources. Next instrumentation: a live ledger for the title-facing host resources (class and
+  bytes set when Hosted::made fills, subtracted in Resource::drop, printed by the memory line beside
+  the cumulative figures), then attack the largest class. Suite 962/0/59 (docs-only round).
+- Next, in order: (1) the live host-resource ledger for title-facing resources (class+bytes at
+  hand_out_resource's hosted(), subtracted in Drop, printed by the placement line), then attribute
+  the ~9 GB and attack the largest class; (2) the quiet-machine confirmation of the 64 KiB default
+  and of the reuse policy (frame figures against 6.4-6.9 thousand windows); (3) the sparse pair
+  repeated for the one device removal, and the net-memory A/B repeated if the class is ever made to
+  place more again; (4) same-stage comparisons, failure counting and small revertible commits; no
+  default is left on this laptop's numbers alone.
