@@ -121,3 +121,17 @@ The layer must run on any Windows 11 machine, whatever its hardware. No path add
 this laptop's card, driver, RAM or VRAM: every default comes from the host classification
 (`residency::small_host_ram`) or the host's own figures (commit limit, pressure), every mechanism
 has its fallback (design section 22), and the decisions replay in unit tests without a device.
+
+## Where this stands after the direct-class and diff experiments (2026-11-30)
+
+- Section 23 (docs/pc-native-memory.md): the exact-diff refresh/send (VICTORY_SEND_CHANGED=1) was
+  measured against the stock path on the title: 20.3-23.0 MB -> 4.1-4.8 MB sent, but 4,120-10,989 ->
+  140,677-149,024 ranges a frame, copies phase no better. Stage 3.2 must not be built on that diff as
+  it stands; the send-source migration's saving is a few ms, not the priority.
+- Section 24: the Direct class with committed page-pool sections (VICTORY_SECTION_COMMIT,
+  VICTORY_INPLACE_SECTION, VICTORY_INPLACE_VIEW=2, soft views off and on) admitted 0 of 419-457 asks
+  on the title: the refused ranges are scattered (21 copies / 382 MB) or holed (35 / 210 MB) - the
+  sections themselves are eligible (220/297/185/3,977 MB). The next project is **composed placed
+  copies**: several placed buffers per copy, one per contiguous same-section stretch of its range,
+  so the 2.5-2.8 GB of system-memory copies can go direct. That is the largest remaining removal of
+  mirror/copy machinery the measurements name.

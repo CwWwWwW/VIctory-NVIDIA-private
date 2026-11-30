@@ -952,3 +952,52 @@ device paths are driven in tests on WARP, the software adapter every Windows 11 
 the tests that need a real card are the ones this tree already marks and runs only where one is
 present. The title runs on the test laptop only show that the defaults are conservative there;
 they are not part of what the code requires.
+
+## 23. Experiment: the exact-diff refresh and send measured against the stock whole-extent path
+
+The phase-3 report's send path keeps the card's traffic exact by diffing title bytes against the
+reference (`VICTORY_SEND_CHANGED`, off by default). The cheap test before building stage 3.2 on that
+diff was a hardware A/B with no code change: the same title, the same auto-start harness, one run
+with the switch off and one with it on, the read counter and the card line in both.
+
+| | stock (switch off) | exact diff (switch on) |
+|---|---|---|
+| PCIe sent up | 20.3-23.0 MB a frame | 4.1-4.8 MB a frame |
+| ranges sent | 4,120-10,989 a frame | 140,677-149,024 a frame |
+| copies phase | 14.4-33.3 ms (41.8-162.3 MB read) | 19.7-39.0 ms (41.9-75.1 MB read) |
+
+The diff cuts the bytes 4-5x and multiplies the *ranges* 15-35x (an average range is 27 bytes), which
+is why the switch is off: the range and pairs work of the send path costs more than the bytes save,
+and the copy phase was not better at a comparable read volume. The consequence for the plan is
+recorded: stage 3.2 must not be built on this diff as it stands. A version of it that keeps the
+dirty extents (pages) rather than word runs would send 84-94 MB a frame for the carded copies - the
+phase-3.1 measurement - so the send-source migration's saving is the redundant CPU read of the
+changed bytes (a few ms), not the elimination of the diff; that is a smaller return than the report
+assumed and is not the next project.
+
+## 24. Experiment: the direct class with committed page-pool sections on the RTX 5050
+
+The Direct class (a copy over the title's own pages, no mirror, no send, no fetch, no copy-back) was
+measured on the title with the switches the migration left in the tree:
+`VICTORY_SECTION_COMMIT=1`, `VICTORY_INPLACE_SECTION=1`, `VICTORY_INPLACE_VIEW=2`,
+`VICTORY_INPLACE_MB=3072`, `VICTORY_MEMORY_REPORT=1`, once with the launcher's
+`VICTORY_SOFT_VIEWS=copies` and once with `VICTORY_SOFT_VIEWS=0`.
+
+Both runs reached the world (2,979-5,886 draws a frame), showed no device removal and no VirtualFree
+or VirtualProtect failure, and ended at the machine's commit wall (pipeline creation 0x8007000e) as
+every long run of this title does. The placement ledger did not admit one direct copy in either run:
+"directly backed copies: alive 0 windows 0 MB ... 0 made; no direct backing: not openable 419" (and
+457 with the soft views off). The copies that stay in system memory were 2,546-2,772 MB alive.
+
+The openability census (`VICTORY_INPLACE_PROBE=1`, with the sections committed) says why - and it is
+not the sections: 88,402 title views of physical pages, 9,687 MB, all one 64 KiB page each; sections
+of 220, 297, 185 and 3,977 MB report "eligible to be opened as one native heap". What is refused is
+the *shape*: of the copies' ranges, 21 copies / 382 MB are view memory whose pages are scattered
+across a section (one title page each, mapped in no section order) and 35 copies / 210 MB have
+unmapped pages among them; windows outside buffers are 85 copies / 526 MB. A copy whose range is not
+one contiguous run of one section cannot be one placed buffer today.
+
+So the next step is the follow-up the copy-bridges report names: a copy composed of several placed
+parts, one per contiguous same-section stretch of its range, so a scattered or holed window can be
+direct too. The sections and the opening cost are there (the probe: 256 MiB in 0.2 ms, nothing
+locked); the composition is what stands between the class and the 2.5-2.8 GB of system-memory copies.
