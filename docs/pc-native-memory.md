@@ -2478,3 +2478,37 @@ and the arms move with it: the final run holds 6-8 thousand fewer live host text
 arms, about 0.7-1.2 GB less host private and 0.2-0.6 GB less local VRAM. Prepares do not move outside
 the spread (49 ms final against 40-76 for the off arms; all arms world, 0 failures). The release is a
 cache change with no new global state beyond its counters.
+
+## 61. What holds the live host textures: a census, and the 30-second release re-measured with the fixed build
+
+**The census.** The host ledger now says, of the live host textures, how many the sweep *could* take
+at that moment (a copy of title memory, the resource holds the only reference, nothing references
+the texture, the host did not write it) and how many something else holds, with bytes. At world+55 s
+in one run: 29,704 live (3,373 MB), **the sweep could take 11,243 (835 MB)** and something holds
+17,750 (2,421 MB) - the latter are the slot- and list-referenced copies of the textures a frame
+really uses, the former the ones no descriptor names any more but the sweep's policy keeps because
+their title memory is still mapped (the host commit is the limit, so the sweep only takes placed and
+wholly unmapped copies; mapped-but-idle ones wait for a switch).
+
+**The 30-second release, re-measured.** `VICTORY_TEXTURE_OLD_MS=30000` is exactly the policy for
+that freeable class: a copy whose title memory is still mapped may go once it has been idle that
+long. Two runs each, same stage (60 s of world, world+15..65 s medians), fixed build:
+
+| arm | live host textures | freeable after a while | process private / host private | local VRAM | median preparing |
+|---|---|---|---|---|---|
+| default | 31,994 / 30,683 (3,654 / 3,381 MB) | 13,639 / 12,635 (1,052 / 958 MB) | 16,122 / 15,010; 12,737 / 11,620 MB | 6,604 / 6,165 MB | 56 / 39 ms |
+| `OLD_MS=30000` | 18,669 / 19,561 (2,648 / 2,754 MB) | 1,085 / 1,474 (118 / 153 MB) | 15,795 / 15,532; 12,414 / 12,149 MB | 6,202 MB (the other run lost the device) | 45 / 45 ms |
+
+The release does what it says - the freeable class is emptied and the live copies fall by about
+twelve thousand and 0.7-0.9 GB - but **the host private memory and the local VRAM do not move with
+them** (12.1-12.4 against 11.6-12.7 GB host private, inside the run spread; local VRAM 6.2 against
+6.2-6.6 GB). That is section 54's finding again on the fixed build: the copies' bytes are real
+memory, the driver's per-resource cost is not handed back inside a run. The switch stays off; what it
+would buy is about 0.8 GB of copies (commit) and VRAM, which a host at the commit wall might want,
+and the design records it as that - not as a default, because neither the private figure nor the
+frame time improved in these runs. The one `OLD_MS` run that lost its device at the world is
+recorded as this machine's pressure (the same class as sections 54 and 59), not as the switch's.
+
+**What the census leaves.** The 17.7 thousand held copies are the object population a slot-eviction
+design would have to move; the 11-13 thousand freeable ones are a policy decision for a host whose
+commit, not the driver, is the wall. Both are recorded with these figures.

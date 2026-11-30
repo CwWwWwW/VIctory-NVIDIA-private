@@ -14611,8 +14611,9 @@ impl Meter {
                     .collect();
                 let tex_line = tex_line.join(", ");
                 let superseded = crate::resource::PLACED_SUPERSEDED.each_ref().map(|c| c.load(AtomicOrdering::Relaxed));
+                let copies_census = crate::resource::texture_copy_census();
                 tracing::info!(
-                    "host ledger now: title copies in the PC's memory {} MB (windows {} MB), mirrors {} MB (arena {} + shared {} + private {}), host textures alive {} ({} MB, of them {} MB filled from title memory; by class: {}), placed host copies released when a new texture took their address {} of {} found ({} MB), texture staging alive {} MB, card-side copies {} MB, direct placements {} MB; the process: {} MB resident, {} MB committed",
+                    "host ledger now: title copies in the PC's memory {} MB (windows {} MB), mirrors {} MB (arena {} + shared {} + private {}), host textures alive {} ({} MB, of them {} MB filled from title memory; by class: {}), placed host copies released when a new texture took their address {} of {} found ({} MB), of the live ones the sweep could take {} ({} MB) and something holds {} ({} MB), texture staging alive {} MB, card-side copies {} MB, direct placements {} MB; the process: {} MB resident, {} MB committed",
                     crate::residency::fallback_live_bytes() >> 20,
                     windows[1] >> 20,
                     (arena + crate::shadow::MIRROR_SHARED_BYTES.load(AtomicOrdering::Relaxed) + crate::shadow::PRIVATE_CPU_BYTES.load(AtomicOrdering::Relaxed)) >> 20,
@@ -14626,6 +14627,10 @@ impl Meter {
                     superseded[1],
                     superseded[0],
                     superseded[2] >> 20,
+                    copies_census[0],
+                    copies_census[1] >> 20,
+                    copies_census[2],
+                    copies_census[3] >> 20,
                     crate::texture::live_staging_bytes() >> 20,
                     card[8] >> 20,
                     crate::residency::direct_live_bytes() >> 20,

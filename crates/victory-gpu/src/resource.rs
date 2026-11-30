@@ -4011,6 +4011,41 @@ impl Drop for HostTexture {
     }
 }
 
+/// For the memory ledger: of the live host textures, those the sweep could take now (a copy of
+/// title memory, the resource holds the only reference, nothing references the texture, the host
+/// did not write it) and those something else holds - a slot, a list, a preview - with their bytes
+/// as (freeable count, freeable bytes, held count, held bytes). Design section 61.
+#[cfg(windows)]
+pub(crate) fn texture_copy_census() -> [u64; 4] {
+    use std::sync::atomic::Ordering::Relaxed;
+    let (mut free, mut free_bytes, mut held, mut held_bytes) = (0u64, 0u64, 0u64, 0u64);
+    for &at in textures().iter() {
+        // SAFETY: a texture leaves the table before it is freed, under the table's lock held here.
+        let r = unsafe { &*(at as *const Resource) };
+        if r.host.used.load(Relaxed) == 0 {
+            continue;
+        }
+        let Ok(made) = r.host.made.try_lock() else {
+            held += 1;
+            continue;
+        };
+        let Some((host, _)) = made.as_ref() else { continue };
+        let bytes = host.bytes;
+        let freeable = fills(&r.desc)
+            && !crate::texture::host_wrote(at)
+            && std::sync::Arc::strong_count(host) == 1
+            && crate::host::references(&host.texture) == 1;
+        if freeable {
+            free += 1;
+            free_bytes += bytes;
+        } else {
+            held += 1;
+            held_bytes += bytes;
+        }
+    }
+    [free, free_bytes, held, held_bytes]
+}
+
 /// How many textures placed in title memory have a resource of ours
 /// (never released), for the memory line.
 #[cfg(all(windows, feature = "diagnostics"))]

@@ -639,11 +639,25 @@ has its fallback (design section 22), and the decisions replay in unit tests wit
   6,379; host private 13,066 / 13,607 off against 13,087 / 12,445 / 12,402 - 6-8 thousand fewer live
   host textures and about 0.7-1.2 GB less host private at no measured preparing cost (49 ms final
   against 40-76), all arms world, 0 failures. Suite 962/0/59.
-- Next, in order: (1) the object-count project's next population: run the same stale-description
-  release for the *non-placed* tables if the census still shows a large object count (the 3.6-3.7
-  thousand remaining live host textures are mostly referenced by slots), then shared placed heaps
-  only if the per-object cost is still the figure to move; (2) the tails (opt-in) re-reviewed the
-  same way as the other defaults, with two runs per arm; (3) the sparse pair repeated for the one
-  device removal, and the net-memory A/B repeated if the class is ever made to place more again;
-  (4) same-stage comparisons, failure counting and small revertible commits; no default is left on
-  this laptop's numbers alone.
+- Round 59 (2026-12-02): the live host textures' holders censused, and the 30-second release
+  re-measured with the fixed build (design section 61). The host ledger now says, of the live host
+  textures, how many the sweep could take at that moment and how many something else holds, with
+  bytes: at world+55 s 29,704 live (3,373 MB), **11,243 (835 MB) freeable** (no descriptor names them
+  any more; the sweep's policy keeps them because their title memory is still mapped) and 17,750
+  (2,421 MB) held by slots/lists - the object population of a slot-eviction design. The
+  VICTORY_TEXTURE_OLD_MS=30000 policy empties that freeable class (live copies 18,669 / 19,561 against
+  31,994 / 30,683 default, 0.7-0.9 GB fewer copy bytes), but the host private and local VRAM do not
+  move with them (12.1-12.4 against 11.6-12.7 GB; 6.2 against 6.2-6.6 GB) - section 54's finding
+  again on the fixed build: the driver's per-resource cost is not handed back inside a run. The
+  switch stays off; what it buys (about 0.8 GB of copies/commit and VRAM) is recorded for a host at
+  the commit wall. One OLD_MS run lost its device at the world - recorded as this machine's pressure,
+  not the switch's. Suite 962/0/59.
+- Next, in order: (1) a slot-eviction design for the 17.7 thousand held copies (the object population
+  the census leaves): the existing opt-in slot eviction evicted nothing on this title (its conditions
+  - only slots a draw makes again, none shown by a table lately - never held), so either its
+  conditions are wrong for the bindless tables this title keeps or the copies are genuinely live; the
+  census's per-class count is the figure to move, measured with two runs per arm; (2) the tails
+  (opt-in) re-reviewed the same way as the other defaults, with two runs per arm; (3) the sparse pair
+  repeated for the one device removal, and the net-memory A/B repeated if the class is ever made to
+  place more again; (4) same-stage comparisons, failure counting and small revertible commits; no
+  default is left on this laptop's numbers alone.
