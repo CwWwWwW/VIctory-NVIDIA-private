@@ -473,12 +473,29 @@ has its fallback (design section 22), and the decisions replay in unit tests wit
   the merger counters and tests) are **removed**: the cold-only merge bought 11-23 MB for two
   failure modes, and the project does not keep a mechanism its own numbers do not justify. Suite
   962/0/59 (three union tests removed with it; covering_near stays).
-- Next, in order: (1) the 64 KiB grid on a quiet machine (frame figures against 6.4 thousand windows,
-  the idle time of big reused windows), then decide whether the default goes finer; (2) what is left
-  of the copies in the PC's memory (about 1.0-1.2 GB at the world): per-population breakdown at
-  world time (the memory placement line still prints once at loading), and whether composed
-  placement has a target left - its first step is the coverage model in Shadow; (3) the tails' window
-  identity rules reviewed (they are incompatible with reuse as gated: reuse off when tails on); (4)
-  the sparse pair repeated for the one device removal, and the net-memory A/B repeated if the class
-  is ever made to place more again; (5) same-stage comparisons, failure counting and small
-  revertible commits; no default is left on this laptop's numbers alone.
+- Round 47 (2026-12-01): the at-world ledger (design section 49). The placement ledger now prints
+  every 30 s (its interval clock was advanced by every 5 s report call and never fired; fixed with a
+  compare-exchange), and a `host ledger now` line every 5 s prints the populations side by side.
+  At world+20 s / +55 s: title copies in the PC's memory 1,765 / 973 MB (windows alive 2,239 / 1,510
+  MB), mirrors 341 / 344 MB, texture staging alive 55 / 53 MB, card-side copies 1,312 / 1,307 MB,
+  direct placements 36 / 41 MB, process resident 11,274 / 10,313 MB, committed 16,952 / 16,583 MB.
+  The process census at +55 s: 12,789 MB private + 5,824 MB mapped at host addresses (13,578 MB named
+  of the private), 3,183 MB private + 7,807 MB mapped at console addresses (4 page-pool sections,
+  4,679 MB reserved), 838 MB free on the PC; held by us: host copies of title memory 2,306 MB (every
+  shadow buffer, card-side included), shader containers 188 MB, translated shaders 92 MB. The copies
+  are no longer the largest thing - the 12.8 GB of private host-address memory is, and the commit
+  headroom (10.3 GB resident of 16.6 GB committed, 838 MB free) is the wall the union experiment hit.
+  Next measurement: a by-name breakdown of the host-address private bytes (the layer names every
+  buffer it makes) so the largest group can be seen instead of guessed. This round also recorded the
+  owner's standing requirements in the goal (defaults/hardware/attribution rules, trace retention,
+  continuity and the permission to open a new session), and the trace rule is now binding: prior
+  requirements, design sections, handoff entries, commits and evidence are append-only and never
+  rewritten or deleted. Suite 962/0/59.
+- Next, in order: (1) by-name breakdown of the host-address private bytes (procmem grouping by the
+  layer's buffer names), then attack the largest group; (2) the 64 KiB grid on a quiet machine
+  (frame figures against 6.4 thousand windows, the idle time of big reused windows), then decide
+  whether the default goes finer; (3) the tails' window identity rules reviewed (incompatible with
+  reuse as gated: reuse off when tails on); (4) the sparse pair repeated for the one device removal,
+  and the net-memory A/B repeated if the class is ever made to place more again; (5) same-stage
+  comparisons, failure counting and small revertible commits; no default is left on this laptop's
+  numbers alone.

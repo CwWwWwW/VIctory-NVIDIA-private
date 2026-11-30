@@ -2025,3 +2025,50 @@ ledger, section 44). The class stays on by default - it is correct, costs nothin
 a host with larger copies it has more to replace; but the next memory work should not count on it
 here. What is left of the copies in the PC's memory at the world (about 1.0-1.2 GB) is mostly the
 windows of section 47 at the 256 KiB grid, which is what the 64 KiB measurement above is about.
+
+## 49. The at-world ledger: where the 16 GB of commit goes
+
+Sections 46 and 47 took the title's memory copies from 4.75 GB to about 1.2 GB at the world
+(4 MiB grid, 256 KiB grid, reuse). The next target had to be chosen by measurement, not by the
+old totals, so this round put the populations side by side at the world's stage:
+
+- The placement ledger is now printed every 30 seconds, not only once at loading. (The first try
+  never fired: the interval's clock was advanced by every five-second report call, so the gap never
+  reached 30 s; it is stored only when the line prints now.) A `host ledger now` line every five
+  seconds prints the populations beside each other: title copies in the PC's memory (with the
+  windows' bytes), mirrors (arena + shared + private), texture staging alive, card-side copies,
+  direct placements, and the process's resident and committed bytes.
+
+The at-world figures (memline-c, 60 s of world, world+20 s and +55 s):
+
+| population | world+20 s | world+55 s |
+|---|---|---|
+| title copies in the PC's memory | 1,765 MB | 973 MB |
+| windows outside buffers (alive; some of them card-side) | 2,239 MB | 1,510 MB |
+| CPU mirrors (arena) | 341 MB | 344 MB |
+| texture staging alive | 55 MB | 53 MB |
+| card-side copies (VRAM) | 1,312 MB | 1,307 MB |
+| direct placements | 36 MB | 41 MB |
+| process resident | 11,274 MB | 10,313 MB |
+| process committed | 16,952 MB | 16,583 MB |
+
+The process-memory census at world+55 s: 16,583 MB private by the system (10,313 MB in memory);
+29,605 MB of committed regions in 77,308 regions by walk; at console addresses 3,183 MB private and
+7,807 MB mapped (4 sections made, 4,679 MB reserved - the title's own page pool); at host addresses
+12,789 MB private and 5,824 MB mapped; images 587 MB; the PC had 838 MB free. Held by us in the
+process: host copies of title memory 7,294 allocations (2,306 MB - this is every shadow copy's
+buffer, the card-side ones included, so it is 973 MB + 1,307 MB and change), shader containers
+188 MB, translated shaders 92 MB, staging of textures 53 MB. Of the host-address private bytes,
+13,578 MB are named and 2,594 MB unnamed; the largest mapped regions at host addresses are 3,977 MB
+and 1,024 MB, the largest private ones 512 MB and 367 MB.
+
+**What this says.** The copies are no longer the largest thing: they are about 1.0 GB of the 16.6 GB
+committed, and the mirrors 0.35 GB. The lever is the 12.8 GB of private host-address memory (and the
+committed headroom: 10.3 GB resident against 16.6 GB committed left 838 MB free at the world on this
+16 GB machine - the wall the union experiment hit). The layer's named allocations account for
+13.6 GB of it, but only in aggregate: the next step is a **by-name breakdown** of the host-address
+private bytes (the layer names every buffer it makes - `title memory ...`, `staging of ...`,
+`title buffer ...` - so the census can group them), so the largest group can be seen and attacked
+instead of guessed. That is the next round's first measurement; the title's own page-pool sections
+(4 sections, 4,679 MB reserved) are not the layer's to change, and the card-side copies are VRAM,
+where the local budget (6.7 of 7.1 GB at the world) is the one to watch.

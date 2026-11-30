@@ -14592,6 +14592,23 @@ impl Meter {
                     promoted[2],
                     promoted[3] >> 20
                 );
+                // The live host ledger at the stage the line is read at: the subsystem populations beside
+                // each other, so the next memory decision has a figure for each instead of a total.
+                let (resident, committed) = panel::process_memory();
+                tracing::info!(
+                    "host ledger now: title copies in the PC's memory {} MB (windows {} MB), mirrors {} MB (arena {} + shared {} + private {}), texture staging alive {} MB, card-side copies {} MB, direct placements {} MB; the process: {} MB resident, {} MB committed",
+                    crate::residency::fallback_live_bytes() >> 20,
+                    windows[1] >> 20,
+                    (arena + crate::shadow::MIRROR_SHARED_BYTES.load(AtomicOrdering::Relaxed) + crate::shadow::PRIVATE_CPU_BYTES.load(AtomicOrdering::Relaxed)) >> 20,
+                    arena >> 20,
+                    crate::shadow::MIRROR_SHARED_BYTES.load(AtomicOrdering::Relaxed) >> 20,
+                    crate::shadow::PRIVATE_CPU_BYTES.load(AtomicOrdering::Relaxed) >> 20,
+                    crate::texture::live_staging_bytes() >> 20,
+                    card[8] >> 20,
+                    crate::residency::direct_live_bytes() >> 20,
+                    resident >> 20,
+                    committed >> 20
+                );
                 let no_mirror = crate::shadow::no_mirror_stats();
                 if no_mirror[0] > 0 || no_mirror[2] > 0 {
                     tracing::info!(
@@ -14619,6 +14636,20 @@ impl Meter {
                         declared[3] as f64 * 100.0 / (card[8].max(1) as f64),
                         card[8] >> 20
                     );
+                }
+            }
+            {
+                // The placement ledger at the world's stage too: the startup line says what loading held,
+                // this one every 30 s. (docs/pc-native-memory.md section 48's next step.)
+                static LAST_PLACEMENT_LATE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+                let now = crate::host::now_ms();
+                let last = LAST_PLACEMENT_LATE.load(Ordering::Relaxed);
+                // (The clock is stored only when the line prints: `swap` every report call would
+                // advance it every 5 s and the interval would never pass.)
+                if now.saturating_sub(last) >= 30_000
+                    && LAST_PLACEMENT_LATE.compare_exchange(last, now, Ordering::Relaxed, Ordering::Relaxed).is_ok()
+                {
+                    crate::residency::placement_line(host().and_then(Host::video_memory_groups));
                 }
             }
             if crate::host::read_stat() {
