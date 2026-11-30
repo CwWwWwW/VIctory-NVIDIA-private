@@ -9475,22 +9475,25 @@ fn lookup(address: u64, len: u64, any: bool) -> Option<Arc<Shadow>> {
 /// [`window`] cuts the windows of asks that give a length on a finer grid.
 const WINDOW: u64 = 4 << 20;
 
-/// The grid the windows of asks with a length are cut on, in bytes: 256 KiB
-/// unless `VICTORY_WINDOW_KB` names another power of two (64 KiB at least).
+/// The grid the windows of asks with a length are cut on, in bytes: 64 KiB
+/// unless `VICTORY_WINDOW_KB` names another power of two (up to 4 MiB).
 /// A window is the PC's memory, all of it, however little of it is read:
 /// 803 windows held 3.3 GB in run 60's gameplay, and all that was ever
 /// asked for in them lay within 1.6 GB. On a grid of 1 MiB or 256 KiB a
 /// window ends nearer to what is read. An ask without a length keeps the
 /// 4 MiB grid whatever is set: a root view reads from its address to its
 /// window's end ([`reach`] past the cell), and mesh streams bound that way reach megabytes.
-/// The 256 KiB default was measured (2026-12-01, the 5050 laptop, world+20 s
-/// and +55 s of the same launcher configuration): windows of 943 copies /
-/// 5,768 MB and 841 / 5,098 MB on the 4 MiB grid, against 6,179 / 2,650 MB
-/// and 4,431 / 2,838 MB on the 256 KiB grid with no failure and no frame
-/// figure moved beyond the machine's own noise; 64 KiB gave 2,031-2,510 MB
-/// with `VICTORY_WINDOW_TAILS=1` or without, and 1 MiB 3,298 MB. Smaller
-/// grids mean more windows (943 against 4,431 at +55 s), which is the
-/// trade the line's window count watches.
+/// The default went 4 MiB -> 256 KiB -> 64 KiB on measured runs (2026-12-01,
+/// the 5050 laptop, same launcher configuration), with the window reuse of
+/// section 47 in place for the last step: at world+55 s 256 KiB held
+/// 3,341-3,473 windows / 1,462-1,473 MB and 1,098-1,261 MB of copies in the
+/// PC's memory, 64 KiB 6,375-6,486 windows / 1,191-1,225 MB and 785-822 MB
+/// (four runs, world+15..75 s: frame-rate medians 2.2-2.5 against 2.3, copies
+/// 13.0-14.0 ms / 51.3-53.0 MB a frame against 14.2-14.8 / 60.3-62.1). The
+/// finer grid holds about 300-440 MB less with no measured frame or copy cost
+/// and doubles the window count, which is the trade the line's window count
+/// watches; `VICTORY_WINDOW_KB` still names any power of two from 64 KiB to
+/// 4 MiB.
 fn window() -> u64 {
     static GRID: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
     *GRID.get_or_init(|| {
@@ -9504,7 +9507,7 @@ fn window() -> u64 {
 fn grid(kb: Option<u64>) -> u64 {
     match kb {
         Some(kb) if kb.is_power_of_two() && (64..=4096).contains(&kb) => kb << 10,
-        _ => 256 << 10,
+        _ => 64 << 10,
     }
 }
 
@@ -11276,14 +11279,14 @@ mod window_tests {
     /// leaves the grid as it was.
     #[test]
     fn the_grid_is_a_power_of_two_or_the_default() {
-        // The default is the measured 256 KiB grid (design section 46); a setting is taken as itself.
-        assert_eq!(grid(None), 256 << 10);
+        // The default is the measured 64 KiB grid (design section 50); a setting is taken as itself.
+        assert_eq!(grid(None), 64 << 10);
         assert_eq!(grid(Some(4096)), WINDOW);
         assert_eq!(grid(Some(1024)), 1 << 20);
         assert_eq!(grid(Some(256)), 256 << 10);
         assert_eq!(grid(Some(64)), 64 << 10);
         for bad in [0, 32, 100, 1000, 8192] {
-            assert_eq!(grid(Some(bad)), 256 << 10, "{bad}");
+            assert_eq!(grid(Some(bad)), 64 << 10, "{bad}");
         }
     }
 

@@ -491,11 +491,22 @@ has its fallback (design section 22), and the decisions replay in unit tests wit
   continuity and the permission to open a new session), and the trace rule is now binding: prior
   requirements, design sections, handoff entries, commits and evidence are append-only and never
   rewritten or deleted. Suite 962/0/59.
-- Next, in order: (1) by-name breakdown of the host-address private bytes (procmem grouping by the
-  layer's buffer names), then attack the largest group; (2) the 64 KiB grid on a quiet machine
-  (frame figures against 6.4 thousand windows, the idle time of big reused windows), then decide
-  whether the default goes finer; (3) the tails' window identity rules reviewed (incompatible with
-  reuse as gated: reuse off when tails on); (4) the sparse pair repeated for the one device removal,
-  and the net-memory A/B repeated if the class is ever made to place more again; (5) same-stage
-  comparisons, failure counting and small revertible commits; no default is left on this laptop's
-  numbers alone.
+- Round 48 (2026-12-01): the window grid's default went to **64 KiB** (design section 50; section 46
+  is superseded and kept as history). Four interleaved 75 s runs with reuse on: 256 KiB held
+  3,341-3,473 windows / 1,462-1,473 MB and 1,098-1,261 MB of copies in the PC's memory with
+  14.2-14.8 ms / 60.3-62.1 MB of copies a frame and frame-rate medians 2.3; 64 KiB held 6,375-6,486
+  windows / 1,191-1,225 MB and 785-822 MB of copies with 13.0-14.0 ms / 51.3-53.0 MB a frame and
+  medians 2.2-2.5. The finer grid holds 300-440 MB less and does less copy work a frame; the doubled
+  window count (6.4-6.9 thousand) is the trade, and the no-switch default run reached the world with
+  0 failures (world+55 s: 6,931 windows / 1,220 MB, 705 MB of copies). grid()'s default and its test
+  moved; WINDOW stays 4 MiB for asks without a length; VICTORY_WINDOW_KB still overrides. Suite
+  962/0/59. The quiet-machine confirmation of the doubled count is still owed (the arms ran at
+  2-2.5 fps under the desktop's load).
+- Next, in order: (1) the tails' window identity rules reviewed (incompatible with reuse as gated:
+  reuse is off when tails are on) and either composed with reuse or kept opt-in with reasons;
+  (2) by-name breakdown of the host-address 12.8 GB private memory (procmem grouping by the layer's
+  buffer names), then attack the largest group; (3) the quiet-machine confirmation of the 64 KiB
+  default (frame figures against 6.4-6.9 thousand windows, the idle time of big reused windows) and
+  of the reuse policy; (4) the sparse pair repeated for the one device removal, and the net-memory
+  A/B repeated if the class is ever made to place more again; (5) same-stage comparisons, failure
+  counting and small revertible commits; no default is left on this laptop's numbers alone.

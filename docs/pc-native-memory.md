@@ -1932,6 +1932,10 @@ one window holding a whole 4 MiB cell range - the 256 KiB grid can split such a 
 asks, which name their own windows; no failure appeared in any arm. The tails and the 64 KiB grid
 stay switches with their measured numbers recorded here.
 
+> **Superseded default (kept as history):** the 256 KiB default recorded in section 46 was
+> superseded in section 50 by the 64 KiB grid, after the window reuse of section 47 landed. The
+> 4 MiB -> 256 KiB measurement and its table stay as the record of why the default left 4 MiB.
+
 ## 47. Window reuse: an ask is served by any window that holds it - measured, on by default
 
 **What was changed.** With the 256 KiB grid (section 46) an ask made the window its own grid cell and
@@ -2072,3 +2076,43 @@ private bytes (the layer names every buffer it makes - `title memory ...`, `stag
 instead of guessed. That is the next round's first measurement; the title's own page-pool sections
 (4 sections, 4,679 MB reserved) are not the layer's to change, and the card-side copies are VRAM,
 where the local budget (6.7 of 7.1 GB at the world) is the one to watch.
+
+## 50. The 64 KiB grid is the default: the reuse-era measurement
+
+**What was changed.** The window grid of section 46 (asks with a length; the default went 4 MiB ->
+256 KiB) is now **64 KiB**, the smallest `VICTORY_WINDOW_KB` allows, after the window reuse of
+section 47 changed what the grid costs. The `WINDOW` constant stays 4 MiB for asks without a length
+(root views keep their 4 MiB cell plus `reach`), and `VICTORY_WINDOW_KB` still names any power of two
+from 64 KiB to 4 MiB. Section 46 is superseded and kept as history.
+
+**The measurement** (5050 laptop, same launcher configuration, four interleaved runs of 75 s of
+world each, 256 KiB / 64 KiB / 256 KiB / 64 KiB, world+15..75 s; reuse on in all arms):
+
+| grid | windows at world+55 s | their bytes | copies in the PC's memory | copies a frame | frame-rate median |
+|---|---|---|---|---|---|
+| 256 KiB | 3,473 | 1,462 MB | 1,098 MB | 14.2 ms / 60.3 MB | 2.3 fps |
+| 64 KiB | 6,375 | 1,191 MB | 785 MB | 14.0 ms / 53.0 MB | 2.2 fps |
+| 256 KiB | 3,341 | 1,473 MB | 1,261 MB | 14.8 ms / 62.1 MB | 2.3 fps |
+| 64 KiB | 6,486 | 1,225 MB | 822 MB | 13.0 ms / 51.3 MB | 2.5 fps |
+
+A no-switch run after the flip (the default path): world reached, 0 failures, world+20 s 9,598
+windows / 1,661 MB and 1,221 MB of copies, world+55 s 6,931 windows / 1,220 MB and 705 MB of
+copies.
+
+**Why it is the default.** The 64 KiB grid holds **300-440 MB less** of copies in the PC's memory
+at the same stage and the copy work a frame is lower (51-53 MB against 60-62 MB sent up a frame,
+13-14 ms against 14-15 ms); the frame-rate medians (2.2-2.5 against 2.3) cannot tell the arms apart
+on this machine, so no measured cost stands against the memory. It doubles the number of live
+windows (6.4-6.9 thousand against 3.3-3.5), which is the whole trade: each window is a host buffer
+with its refresh/send/merge paths and the sweep walks them. The owner's rule that a correct feature
+is on by default, with defaults taken from the host's own figures, decides it; the window count is
+printed in the memory line every run so a machine where the count costs more can be seen and the
+setting moved back with `VICTORY_WINDOW_KB`.
+
+**Dependents and failure modes.** `grid()`'s default and its test moved; the reuse of section 47 is
+what makes the finer grid pay (without reuse the finer grids multiplied the copies of one ask's
+memory, section 46). The `VICTORY_WINDOW_REUSE=1`/`tails` exclusion is unchanged (reuse is off when
+the tails are asked for). The 64 KiB floor means a 64-byte ask still holds a 64 KiB window; the
+window count, the sweep's cost and the allocation churn are the figures to watch, and the quiet
+machine still owes the confirmation that the doubled count costs nothing measurable (the arms here
+ran at 2-2.5 fps under the desktop's load, too slow to resolve a millisecond).
