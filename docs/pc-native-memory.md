@@ -870,6 +870,19 @@ bytes already in hand and re-read only where the write watch says the page chang
 (or ask once per page), keeping the guarantee the re-read exists for. The buckets and the caller
 table are in this commit, behind `VICTORY_READ_STAT=1`.
 
+**The read path's cost, and its fast path (2026-11-30).** The read counter also times every title read
+(`READ_STAT[2]`): in one world scene it was 100-460 ms a frame of CPU time across the threads (2-14 ms
+a title-screen frame), against a copies phase of 18-27 ms on the submitting thread - the title read
+path is one of the layer's largest CPU costs, not only a call-count curiosity. The descriptor refresh's
+per-slot re-read now goes by a new `host::read_into_fast` (`VICTORY_READ_FAST`, on by default): the
+direct VEH copy first, the fault-safe path when it fails (a page the title unmapped meanwhile), same
+bytes either way. The micro-benchmark (`host::read_bench`, `--ignored`) gives 20.1 ns against 34.1 ns
+for a 12-byte read in a debug build; for the ~100,000 such reads a frame that is a few ms. The title
+A/B was not conclusive on wall time (the two runs' scenes differed by an order of magnitude in read
+volume), so the numbers to trust are the benchmark and the read-time line; the next step is the
+deeper fix - pass the record from the page already read and re-read only where the write watch says
+the page changed.
+
 **Measured (2026-11-30, one title run on the test host with the defaults and the counters this
 commit adds; the world was reached).** 3,759-3,789 copies in the card's memory, 2,257-2,309 MB; the
 shader-write ranges in flight at the samples: 67-245 copies, 67-247 ranges, 6.3-25.7 MB declared,

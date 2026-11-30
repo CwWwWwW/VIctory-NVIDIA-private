@@ -4770,7 +4770,7 @@ impl HostHeap {
     pub(super) fn copied_view_address(&self, index: u32, handle: u64) {
         let _held = self.made.lock(index);
         let mut record = [[0; 4]; 3];
-        let (key, address) = if crate::host::read_into(handle as *const u8, record.as_flattened_mut())
+        let (key, address) = if crate::host::read_into_fast(handle as *const u8, record.as_flattened_mut())
             && let [VIEW_TAG, i, generation] = record.map(u32::from_le_bytes)
         {
             let address = super::with_view_at(i, generation, view_address).flatten().unwrap_or(0);

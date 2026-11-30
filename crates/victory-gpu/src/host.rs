@@ -13119,6 +13119,31 @@ pub(crate) fn read_into(src: *const u8, dst: &mut [u8]) -> bool {
     read(src, dst.as_mut_ptr(), dst.len())
 }
 
+/// Whether a small read the caller has just made as part of a page goes by the direct copy first
+/// (`VICTORY_READ_FAST`, on by default; `0` = through [`read_into`] as before): the VEH copy
+/// needs no soft-view lookup or guard question, and the fault-safe path is the fallback.
+fn read_fast() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_READ_FAST").is_none_or(|v| v != "0"))
+}
+
+/// [`read_into`] for a small field of title memory the caller has just read as part of a page:
+/// the direct copy first (no soft-view bookkeeping, no page question), the fault-safe path when
+/// it fails - a page the title unmapped meanwhile. The bytes are the same either way.
+#[track_caller]
+pub(crate) fn read_into_fast(src: *const u8, dst: &mut [u8]) -> bool {
+    if read_fast() && crate::safecopy::on() {
+        // SAFETY: the destination is `dst`; a source page that is not there fails the copy.
+        if unsafe { crate::safecopy::copy(dst.as_mut_ptr(), src, dst.len()) } {
+            if dst.len() <= 64 && read_stat() {
+                note_small_reader(std::panic::Location::caller(), dst.len());
+            }
+            return true;
+        }
+    }
+    read_into(src, dst)
+}
+
 /// Reads what is there of the `dst.len()` bytes of title memory at `src`,
 /// zeros for the rest; returns how many bytes were there. Safe while the
 /// runtime remaps title memory (the kernel, or a copy that takes the fault,
@@ -13163,7 +13188,9 @@ pub(crate) fn read_there(src: *const u8, dst: &mut [u8]) -> usize {
 /// Whether title reads are counted (`VICTORY_READ_STAT=1`): calls and bytes since the last
 /// frame line. One call is one kernel/user transition (or one `safecopy` copy): how many a
 /// refresh makes is what `VICTORY_READ_CHUNK_KB` sets.
-pub(crate) static READ_STAT: [std::sync::atomic::AtomicU64; 2] = [const { std::sync::atomic::AtomicU64::new(0) }; 2];
+/// Title reads since the last frame line (`VICTORY_READ_STAT=1`): calls, bytes and nanoseconds, so
+/// the read cost and the effect of a faster path are both visible.
+pub(crate) static READ_STAT: [std::sync::atomic::AtomicU64; 3] = [const { std::sync::atomic::AtomicU64::new(0) }; 3];
 
 /// Title reads by size (`VICTORY_READ_STAT=1`): calls and bytes of <= 64 B (a field of a
 /// command), <= 4 KiB (a page), <= 64 KiB (a piece), and larger. The command parsers and
@@ -13186,10 +13213,11 @@ pub(crate) fn read_stat() -> bool {
 }
 
 /// [`READ_STAT`], taken: calls and bytes since the last line.
-pub(crate) fn read_stats() -> [u64; 2] {
+pub(crate) fn read_stats() -> [u64; 3] {
     [
         READ_STAT[0].swap(0, std::sync::atomic::Ordering::Relaxed),
         READ_STAT[1].swap(0, std::sync::atomic::Ordering::Relaxed),
+        READ_STAT[2].swap(0, std::sync::atomic::Ordering::Relaxed),
     ]
 }
 
@@ -13197,12 +13225,21 @@ pub(crate) fn read_stats() -> [u64; 2] {
 /// readable.
 fn read(src: *const u8, dst: *mut u8, len: usize) -> bool {
     if read_stat() {
+        let began = std::time::Instant::now();
+        let done = read_inner(src, dst, len);
         READ_STAT[0].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         READ_STAT[1].fetch_add(len as u64, std::sync::atomic::Ordering::Relaxed);
+        READ_STAT[2].fetch_add(began.elapsed().as_nanos() as u64, std::sync::atomic::Ordering::Relaxed);
         let bucket = if len <= 64 { 0 } else if len <= 4096 { 1 } else if len <= 65536 { 2 } else { 3 };
         READ_BUCKETS[bucket][0].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         READ_BUCKETS[bucket][1].fetch_add(len as u64, std::sync::atomic::Ordering::Relaxed);
+        return done;
     }
+    read_inner(src, dst, len)
+}
+
+/// [`read`]'s body (the stat's timing sits around it).
+fn read_inner(src: *const u8, dst: *mut u8, len: usize) -> bool {
     // Views the runtime keeps in its books alone (`VICTORY_SOFT_VIEWS`) are
     // read from their pages, and stay as they are: no view of the host's is
     // made for our reading. What lies between them is read as before.
@@ -14470,6 +14507,11 @@ impl Meter {
                         reads[1] as f64 / 1e6 / frames,
                         reads[1] as f64 / 1e3 / reads[0] as f64,
                         crate::shadow::read_chunk_kb()
+                    );
+                    tracing::info!(
+                        "title read time (VICTORY_READ_STAT=1): {:.2} ms a frame, {:.0} ns a call",
+                        reads[2] as f64 / 1e6 / frames,
+                        reads[2] as f64 / reads[0].max(1) as f64
                     );
                 }
             }
@@ -17664,3 +17706,42 @@ mod batch {   // Batch::texture_due lives here; `mod tests` is already taken at 
     }
 }
 
+
+
+#[cfg(test)]
+mod read_bench {
+    use super::{read_into, read_into_fast};
+
+    /// The fast path for a small field the caller has just read as part of a page (the descriptor
+    /// refresh's re-read of a 12-byte record): the direct VEH copy against the fault-safe path.
+    /// Timing only; run with `--ignored --nocapture`.
+    #[test]
+    #[ignore = "timing"]
+    fn a_fast_small_read_against_the_fault_safe_one() {
+        use windows_sys::Win32::System::Memory::{MEM_COMMIT, MEM_RELEASE, MEM_RESERVE, PAGE_READWRITE, VirtualAlloc, VirtualFree};
+        // SAFETY: a page of the test's own.
+        let page = unsafe { VirtualAlloc(std::ptr::null(), 4096, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE) } as *mut u8;
+        assert!(!page.is_null());
+        // SAFETY: the page, 4096 bytes.
+        unsafe { std::ptr::write_bytes(page, 0x5A, 4096) };
+        const N: usize = 200_000;
+        let mut out = [0u8; 12];
+        let (mut fast, mut slow) = (f64::MAX, f64::MAX);
+        for _ in 0..5 {
+            let began = std::time::Instant::now();
+            for _ in 0..N {
+                assert!(read_into_fast(unsafe { page.add(64) }, &mut out));
+            }
+            fast = fast.min(began.elapsed().as_secs_f64() * 1e9 / N as f64);
+            let began = std::time::Instant::now();
+            for _ in 0..N {
+                assert!(read_into(unsafe { page.add(64) }, &mut out));
+            }
+            slow = slow.min(began.elapsed().as_secs_f64() * 1e9 / N as f64);
+        }
+        assert_eq!(out, [0x5A; 12]);
+        eprintln!("a 12-byte title read: fast {fast:.1} ns, fault-safe {slow:.1} ns a call");
+        // SAFETY: our page.
+        unsafe { VirtualFree(page.cast(), 0, MEM_RELEASE) };
+    }
+}
