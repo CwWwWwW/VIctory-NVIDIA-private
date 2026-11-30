@@ -319,15 +319,31 @@ has its fallback (design section 22), and the decisions replay in unit tests wit
   pages, so the reserve is headroom and not a memory or disk cost. The default-path run (no switch)
   printed mb=12288 from this host's free space and reached the world with 0 failure lines. Suite on
   the changed tree: 956 passed / 0 failed / 59 ignored.
-- Next, in order: (1) done above - the reserve was not a limit at 995 MB of mirrors, and the resolver
-  keeps it bounded by the volume's free space from here; (2) no-mirror-until-declared class behind an
-  opt-in switch: differential tests (two sends, then a declaration, then a merge against the
-  dense-mirror oracle), Shadow state, sends reading title memory for the class, promotion from the
-  last send's bytes (card readback fallback). Its send source is the phase 3 design
-  (docs/research/sends-from-title-memory.md, sections 3-4: the send number reserved before the read,
-  `Card::sent`/`SentRuns` and `QUEUE_ORDER` unchanged), and the class's own copies have no pending
-  flights by construction - the ordering question is the other copies' flights and the landings that
-  write the same title pages between the refresh and the prepare, which the write-watch journal and
-  the `merging`/`before` locks answer; measure it before claiming it; (3) keep the same-stage
-  comparison, failure counting and small revertible commits; do not generalise this laptop's numbers
-  to other hosts and do not change a default on an unmeasured trade.
+- Round 37 (2026-11-30): the no-mirror class is implemented and **on by default** (design section
+  42): a carded copy is made with no CPU side, its refresh only notes the pages that go up, its sends
+  read title memory at prepare, and the first declared shader write promotes it - the mirror is
+  allocated and filled from title memory under the merging lock. `Shadow::data` is the pre-state's
+  atomic pointer, `Card::staging` a OnceLock, `buffer_sides` answers Two/CardOnly/One, the send path
+  has title-sourced moves, the own-memory fallback reads title (`snapshot_title_ranges`), a copy at
+  its place promotes before the reference write, and the diagnostics skip a copy with no side yet.
+  A title minidump on the first default-on run was that placed-copy null write; fixed, the run after
+  reached the world. Two unit tests (the class's state and its promotion), suite 958/0/59 (the
+  known `places_written_after_sending_are_learned` flake failed once under load and passes alone).
+  Same-stage A/B, default against `VICTORY_NO_MIRROR=0`: at the world 1,348 copies / 518 MB have no
+  CPU side and 2,304 were promoted (397 MB), the mirrors' file allocation is 351 MB against 960 MB
+  alive in the control, frames 13.6-16.0 against 14.0-16.3 fps, copies 41-50 against 40-43 MB a
+  frame, 0 failure lines in either. The read-only mapped class is on by default too (34 MB used, 0
+  refusals). Evidence in `C:/work/victory-test/run-nomirror3.*`, `run-nomirror-control.*`.
+- Owner's direction, recorded in design section 43: any feature's failure is to be attributed to an
+  implementation defect rather than to a hardware limit, as far as possible; a feature must not stay
+  off because this test laptop cannot show its gain, and where hardware genuinely differs the default
+  is a function of the host's own figures. A hardware limit is a conclusion to prove with evidence,
+  not the first explanation. The Direct class is therefore the next project, not an experiment to be
+  left parked: fix its defects (a placed heap charged per heap to the shared budget and its region
+  lifetime; the placement accounting against the system-memory copy it replaces; the released-page
+  and refcounted-close paths after a let-go), reproduce it without the debug layer, and default it.
+- Next, in order: (1) the Direct class's correctness and then its default (section 43, points 1-3);
+  (2) the sparse pre-state for the copies the no-mirror class promotes - the class still keeps a
+  dense mirror for every copy that ever declares a write (about 442 MB alive at the world here), and
+  phase 4's H2 pieces are the next shrink; (3) same-stage comparisons, failure counting and small
+  revertible commits; no default is left on this laptop's numbers alone.

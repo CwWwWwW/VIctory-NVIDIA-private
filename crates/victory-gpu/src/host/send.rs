@@ -258,6 +258,9 @@ pub(super) static STATS: [std::sync::atomic::AtomicU64; 4] = [const { std::sync:
 struct Copy {
     runs: Vec<(usize, u64, usize)>,
     pairs: (u64, u32),
+    /// The ranges' bytes are read from title memory (a copy with no CPU side yet), not from the
+    /// copy's CPU side at `Shadow::card_data()`.
+    title: bool,
 }
 
 /// Where a submission's bytes are taken to.
@@ -327,12 +330,15 @@ fn pack_copy_tasks(moves: &[(usize, usize, usize)]) -> (Vec<(usize, usize, usize
     (pieces, tasks)
 }
 
-/// Takes what `dirty` sends up out of the CPU sides.
+/// Takes what `dirty` sends up out of the CPU sides. A copy with no CPU side yet
+/// (`VICTORY_NO_MIRROR`) sends what title memory holds: the send reads it here, at prepare, under
+/// the same submission lock as every other send, and into the submission's own memory.
 pub(super) fn take(host: &Host, dirty: &[(std::sync::Arc<Shadow>, crate::shadow::DirtyRanges)]) -> Option<Own> {
     let began = std::time::Instant::now();
     pass(host)?;
     // Runs of whole words of the copy: only those are pairs. (A byte beside
-    // them in a word may be the card's.)
+    // them in a word may be the card's.) A copy with no CPU side reads title
+    // memory, whose bytes are page-faulted in: its every range goes as a copy.
     let short = |&(a, b): &(usize, usize)| short(a, b - a);
     let mut at = 0u64;
     let mut copies = Vec::with_capacity(dirty.len());
@@ -340,7 +346,8 @@ pub(super) fn take(host: &Host, dirty: &[(std::sync::Arc<Shadow>, crate::shadow:
     let mut total_run_bytes = 0u64;
     let mut total_moves = 0usize;
     let mut total_pair_words = 0u64;
-    for (dirty_idx, (_, ranges)) in dirty.iter().enumerate() {
+    for (dirty_idx, (shadow, ranges)) in dirty.iter().enumerate() {
+        let title = shadow.no_mirror();
         let mut runs = Vec::new();
         let mut words = 0usize;
         let mut chunk_start = 0usize;
@@ -348,7 +355,7 @@ pub(super) fn take(host: &Host, dirty: &[(std::sync::Arc<Shadow>, crate::shadow:
         let mut chunk_rel_words = 0usize;
         for (idx, &(a, b)) in ranges.iter().enumerate() {
             let len = b - a;
-            if short(&(a, b)) {
+            if !title && short(&(a, b)) {
                 let w = len / 4;
                 words += w;
                 chunk_words += w;
@@ -368,7 +375,7 @@ pub(super) fn take(host: &Host, dirty: &[(std::sync::Arc<Shadow>, crate::shadow:
         }
         total_moves += runs.len();
         total_pair_words += words as u64;
-        copies.push(Copy { runs, pairs: (at, words as u32) });
+        copies.push(Copy { runs, pairs: (at, words as u32), title });
         at += (words as u64 * 8).next_multiple_of(16);
     }
     if at == 0 {
@@ -376,10 +383,25 @@ pub(super) fn take(host: &Host, dirty: &[(std::sync::Arc<Shadow>, crate::shadow:
     }
     let memory = memory(host, at)?;
     let mut moves: Vec<(usize, usize, usize)> = Vec::with_capacity(total_moves);
+    let mut title_moves: Vec<(usize, usize, usize)> = Vec::new();
     for ((shadow, _), copy) in dirty.iter().zip(&copies) {
-        if !copy.runs.is_empty() {
-            let from = shadow.card_data() as usize;
-            moves.extend(copy.runs.iter().map(|&(a, to, n)| (from + a, memory.data + to as usize, n)));
+        if copy.runs.is_empty() {
+            continue;
+        }
+        let from = if copy.title { shadow.span().0 as usize } else { shadow.card_data() as usize };
+        let to = if copy.title { &mut title_moves } else { &mut moves };
+        to.extend(copy.runs.iter().map(|&(a, to, n)| (from + a, memory.data + to as usize, n)));
+    }
+    if !title_moves.is_empty() {
+        // Title memory's pages are read fault-safe, as the refresh reads them.
+        let one = |i: usize| {
+            let (from, to, len) = title_moves[i];
+            crate::host::copy_mapped(to as *mut u8, from as *const u8, len, false);
+        };
+        if title_moves.len() > 1 {
+            crate::land::each_under(title_moves.len(), &one);
+        } else {
+            one(0);
         }
     }
     let work: Vec<(usize, &[(usize, usize)], usize)> = chunk_plans
@@ -409,7 +431,7 @@ pub(super) fn take(host: &Host, dirty: &[(std::sync::Arc<Shadow>, crate::shadow:
         }
     };
     STATS[0].fetch_add(total_run_bytes, Ordering::Relaxed);
-    STATS[1].fetch_add(moves.len() as u64, Ordering::Relaxed);
+    STATS[1].fetch_add((moves.len() + title_moves.len()) as u64, Ordering::Relaxed);
     let beside = beside();
     let parallelize_copies =
         !beside && !moves.is_empty() && (!work.is_empty() || total_run_bytes >= PARALLEL_COPY_MIN_BYTES);

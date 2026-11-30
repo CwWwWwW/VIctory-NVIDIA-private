@@ -157,3 +157,10 @@ lines, and a screenshot of the same save. The switch's rollback is `VICTORY_NO_M
 build change; the copies' contents are untouched by it (the card side is filled by the send either
 way), so nothing has to be migrated back.
 
+## 11. Landed (2026-11-30)
+
+S2a landed and is on by default: the design of record is docs/pc-native-memory.md section 42 (the
+class, its promotion, the placed-copy failure found and fixed, the measurements) and section 43 (the
+owner's direction that defaults follow hardware, not this laptop, and that the Direct class is the
+next project). The sparse holder of S2b (phase 4's H2) is the next shrink after the Direct class.
+

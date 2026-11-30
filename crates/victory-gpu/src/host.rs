@@ -7051,6 +7051,15 @@ impl Host {
         // The ranges this submission's shaders may write, per copy.
         let declared: Vec<Declared> = declared.iter().filter(|(shadow, _)| shadow.carded()).cloned().collect();
         let declared = if crate::picked::lands() { crate::picked::with(declared, &picked.written) } else { declared };
+        // A copy with no CPU side yet whose shader writes are declared for the first time
+        // (VICTORY_NO_MIRROR): make the mirror now, filled from title memory for the declared
+        // ranges and for what the send is about to take; the send, the merge and the landings
+        // then find the copy as if it had been made with one.
+        for (shadow, _ranges) in &declared {
+            if shadow.no_mirror() && !shadow.promote() {
+                fail(format_args!("the CPU side of a copy with no mirror could not be made at its first declared shader write"));
+            }
+        }
         // (Of a copy with a declared range here, that says it.)
         let looked: Vec<crate::picked::Range> =
             picked.looked.iter().filter(|l| !declared.iter().any(|(s, _)| Arc::ptr_eq(s, &l.0))).cloned().collect();
@@ -7173,6 +7182,9 @@ impl Host {
                                 for &(a, b) in ranges.iter() {
                                     list.CopyBufferRegion(&shadow.buffer, a as u64, staging, a as u64, (b - a) as u64);
                                 }
+                            } else if shadow.no_mirror() {
+                                let upload = self.snapshot_title_ranges(list, &shadow.buffer, shadow, ranges);
+                                fallback_uploads.push(upload);
                             } else {
                                 let upload = self.snapshot_private_ranges(list, &shadow.buffer, shadow.card_data(), ranges);
                                 fallback_uploads.push(upload);
@@ -7562,6 +7574,33 @@ impl Host {
             // SAFETY: the ranges are inside the mirror and the new mapping fits their sum.
             unsafe {
                 std::ptr::copy_nonoverlapping(source.add(a), mapped.add(offset), b - a);
+                list.CopyBufferRegion(destination, a as u64, &upload, offset as u64, (b - a) as u64);
+            }
+            offset += b - a;
+        }
+        upload
+    }
+
+    /// [`snapshot_private_ranges`] for a copy with no CPU side yet (`VICTORY_NO_MIRROR`): the bytes
+    /// are read from title memory itself, fault-safe as the refresh reads them, at the copy's
+    /// address.
+    ///
+    /// # Safety
+    /// The list is open, ranges are nonempty and within the copy's buffer, and the caller keeps
+    /// the destination and the returned upload alive through retirement.
+    unsafe fn snapshot_title_ranges(&self, list: &ID3D12GraphicsCommandList, destination: &ID3D12Resource,
+        shadow: &crate::shadow::Shadow, ranges: &[(usize, usize)]) -> ID3D12Resource {
+        let bytes = ranges.iter().map(|&(a, b)| b - a).sum::<usize>();
+        let (start, _) = shadow.span();
+        let (upload, mapped) = self.upload_buffer(bytes as u64).unwrap_or_else(|| {
+            fail(format_args!("could not snapshot {bytes} dirty bytes from title memory"))
+        });
+        let mut offset = 0;
+        for &(a, b) in ranges {
+            // SAFETY: the ranges are inside the copy's buffer, so title memory has them, and the
+            // new mapping fits their sum.
+            unsafe {
+                copy_mapped(mapped.add(offset), (start as usize + a) as *const u8, b - a, false);
                 list.CopyBufferRegion(destination, a as u64, &upload, offset as u64, (b - a) as u64);
             }
             offset += b - a;
@@ -14516,6 +14555,18 @@ impl Meter {
                     per_frame(5),
                     per_frame(6) / 1e3
                 );
+                let no_mirror = crate::shadow::no_mirror_stats();
+                if no_mirror[0] > 0 || no_mirror[2] > 0 {
+                    tracing::info!(
+                        "copies with no CPU side yet (VICTORY_NO_MIRROR=0 turns the class off): {} copies {} MB; {} promoted \
+                         since the start ({} MB); the memory a mirror for them would take is not allocated until a shader \
+                         write is declared",
+                        no_mirror[0],
+                        no_mirror[1] >> 20,
+                        no_mirror[2],
+                        no_mirror[3] >> 20
+                    );
+                }
             }
             if crate::shadow::cards() {
                 let declared = crate::shadow::declared_stats();

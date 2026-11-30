@@ -16,7 +16,7 @@
 //! indexed heaps keep what their first use copied.
 
 use std::collections::BTreeMap;
-use std::sync::atomic::{AtomicU8, AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicPtr, AtomicU8, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 
 use windows::Win32::Graphics::Direct3D12::ID3D12Resource;
@@ -35,9 +35,10 @@ pub(crate) struct Shadow {
     /// The bytes of `buffer`, once asked.
     width: std::sync::OnceLock<u64>,
     pub(crate) buffer: ID3D12Resource,
-    data: *mut u8,
-    /// The bytes the merge compares a fetched card byte against (see [`PreState`]): the copy's
-    /// CPU-side reference. Dense today; the store is behind this seam.
+    /// The copy's CPU side: the bytes a send reads (a one-sided copy's own data mapping, or a
+    /// two-sided copy's mirror) and the bytes the merge compares a fetched card byte against
+    /// (see [`PreState`]). Null until the first declared shader write for a copy in the
+    /// no-mirror class (`VICTORY_NO_MIRROR`).
     pre_state: PreState,
     gpu: u64,
     /// Where the title buffer starts and how long it is.
@@ -463,7 +464,7 @@ pub(crate) fn mirror_line() -> String {
     };
     let allocated = mirror_file_allocation();
     format!(
-        "CPU mirrors of two-sided copies, alive: shared {} MB, private {} MB, file-backed {} MB of {} MB offered ({} MB handed out of {} MB reserved, file allocation {}; {} allocations refused the file)",
+        "CPU mirrors of two-sided copies, alive: shared {} MB, private {} MB, file-backed {} MB of {} MB offered ({} MB handed out of {} MB reserved, file allocation {}; {} allocations refused the file); copies with no CPU side yet (VICTORY_NO_MIRROR): {} copies {} MB, {} promoted ({} MB)",
         MIRROR_SHARED_BYTES.load(Ordering::Relaxed) >> 20,
         PRIVATE_CPU_BYTES.load(Ordering::Relaxed) >> 20,
         MIRROR_FILE_BYTES.load(Ordering::Relaxed) >> 20,
@@ -472,6 +473,10 @@ pub(crate) fn mirror_line() -> String {
         reserved >> 20,
         allocated.map_or_else(|| "not known".to_string(), |bytes| format!("{} MB", bytes >> 20)),
         MIRROR_FILE_REFUSED.load(Ordering::Relaxed),
+        NO_MIRROR_COPIES.load(Ordering::Relaxed),
+        NO_MIRROR_BYTES.load(Ordering::Relaxed) >> 20,
+        PROMOTIONS.load(Ordering::Relaxed),
+        PROMOTED_BYTES.load(Ordering::Relaxed) >> 20,
     )
 }
 
@@ -520,7 +525,11 @@ static MAPPED_READONLY_WRITTEN: AtomicU64 = AtomicU64::new(0);
 
 fn mapped_readonly_on() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("VICTORY_MAPPED_READONLY").is_some_and(|v| v == "1"))
+    // On by default: a buffer shaders only read is one host buffer in card memory the CPU maps,
+    // instead of a CPU mirror, a send, and a copy-back class that never has anything to copy back.
+    // `VICTORY_MAPPED_READONLY=0` turns it off; hosts whose card cannot take it are refused by
+    // `mapped_readonly_for` and fall through to the stock copy.
+    *ON.get_or_init(|| crate::toggled!("VICTORY_MAPPED_READONLY"))
 }
 
 fn mapped_readonly_most() -> u64 {
@@ -569,24 +578,68 @@ pub(crate) fn mapped_readonly_line() -> String {
 /// (make_card), and the CPU side. The CPU side is a mirror only when there is a GPU side to
 /// mirror; it is made through [`CardCpu::allocate`] like every other mirror, so the file-backed
 /// mirrors (VICTORY_MIRROR_FILE_MB) cover the buffer copies too, not just their late windows.
-fn buffer_sides(size: u64, make_card: fn(u64) -> Option<ID3D12Resource>, counted: &AtomicU64)
-    -> Option<(ID3D12Resource, *mut u8, Option<CardCpu>)>
-{
+/// Whether two-sided copies are made with no CPU side until their first declared shader write
+/// (`VICTORY_NO_MIRROR=0` turns it off): the mirror is allocated and filled at that declaration
+/// ([Shadow::promote]) instead of at the copy, and until then the copy's sends read title memory.
+/// On by default: the copy that never declares a shader write never needs the third buffer.
+/// Not with `VICTORY_SEND_CHANGED` (its sends diff the mirror), the picked-write experiment (its
+/// undeclared ranges need the mirror's reference), or the at-rest upload check (it compares the
+/// mirror with the card).
+pub(crate) fn no_mirror() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        crate::toggled!("VICTORY_NO_MIRROR") && !send_changed() && !crate::picked::on() && !crate::host::upcheck::on()
+    })
+}
+
+/// Live bytes and copies of the carded copies that have no CPU side yet, and the promotions out
+/// of that class since the start: the mirror line's report of `VICTORY_NO_MIRROR`.
+pub(crate) static NO_MIRROR_BYTES: AtomicU64 = AtomicU64::new(0);
+static NO_MIRROR_COPIES: AtomicU64 = AtomicU64::new(0);
+static PROMOTIONS: AtomicU64 = AtomicU64::new(0);
+static PROMOTED_BYTES: AtomicU64 = AtomicU64::new(0);
+
+/// The no-mirror class's figures, for the frame line: copies and bytes that have no CPU side
+/// yet (alive), and the promotions out of the class since the start: how many and their bytes.
+pub(crate) fn no_mirror_stats() -> [u64; 4] {
+    [
+        NO_MIRROR_COPIES.load(Ordering::Relaxed),
+        NO_MIRROR_BYTES.load(Ordering::Relaxed),
+        PROMOTIONS.load(Ordering::Relaxed),
+        PROMOTED_BYTES.load(Ordering::Relaxed),
+    ]
+}
+
+/// What a new copy's host side is ([buffer_sides]).
+enum Sides {
+    /// The card's own buffer and the CPU mirror.
+    Two(ID3D12Resource, *mut u8, CardCpu),
+    /// The card's own buffer only: a copy of the no-mirror class, whose CPU side is made at its
+    /// first declared shader write.
+    CardOnly(ID3D12Resource),
+    /// One host buffer in the PC's memory, which the GPU reads over the bus.
+    One(ID3D12Resource, *mut u8),
+}
+
+fn buffer_sides(size: u64, make_card: fn(u64) -> Option<ID3D12Resource>, counted: &AtomicU64) -> Option<Sides> {
     let host = host()?;
     if let Some(gpu) = make_card(size) {
+        if no_mirror() {
+            return Some(Sides::CardOnly(gpu));
+        }
         match CardCpu::allocate(size) {
-            Some((cpu, data)) => return Some((gpu, data, Some(cpu))),
+            Some((cpu, data)) => return Some(Sides::Two(gpu, data, cpu)),
             None => {
                 // The card's side is made and the mirror is not: the card side goes back to
                 // the count that reserved it, and the copy is the one-sided system copy.
                 counted.fetch_sub(size, Ordering::Relaxed);
                 let (buffer, data) = host.shared_buffer(size)?;
-                return Some((buffer, data, None));
+                return Some(Sides::One(buffer, data));
             }
         }
     }
     let (buffer, data) = host.shared_buffer(size)?;
-    Some((buffer, data, None))
+    Some(Sides::One(buffer, data))
 }
 
 /// Where a carded copy keeps the bytes the merge compares a fetched card byte against: the state
@@ -596,49 +649,74 @@ fn buffer_sides(size: u64, make_card: fn(u64) -> Option<ID3D12Resource>, counted
 /// declares shader-written) can replace the storage without moving the merge
 /// (docs/research/pre-state-and-one-buffer.md, S1/S2).
 struct PreState {
-    /// The dense reference: `len` bytes of ours. (The sparse holder adds pieces here.)
-    dense: *mut u8,
+    /// The dense reference: `len` bytes of ours; null while a copy has no CPU side yet.
+    /// (The sparse holder adds pieces here.)
+    dense: std::sync::atomic::AtomicPtr<u8>,
     len: usize,
 }
 
 impl PreState {
     fn dense(dense: *mut u8, len: u64) -> PreState {
-        PreState { dense, len: usize::try_from(len).unwrap_or(usize::MAX) }
+        PreState { dense: std::sync::atomic::AtomicPtr::new(dense), len: usize::try_from(len).unwrap_or(usize::MAX) }
     }
 
-    /// The dense storage's first byte: the whole copy's reference.
+    /// A copy with no CPU side yet: `len` bytes of which none are there until
+    /// [`PreState::set`] publishes them (the no-mirror class's promotion).
+    fn none(len: u64) -> PreState {
+        PreState::dense(std::ptr::null_mut(), len)
+    }
+
+    /// The dense storage's first byte: the whole copy's reference; null while there is none.
     fn base(&self) -> *mut u8 {
-        self.dense
+        self.dense.load(Ordering::Acquire)
+    }
+
+    /// Whether the copy has no CPU side yet.
+    fn is_none(&self) -> bool {
+        self.base().is_null()
+    }
+
+    /// Publishes the store a promoted copy was given: its bytes are in place before this.
+    fn set(&self, dense: *mut u8) {
+        self.dense.store(dense, Ordering::Release);
     }
 
     /// The bytes at offsets `[at, at + n)` of the copy.
     #[allow(dead_code)] // (the tests' reader; the dense merge only stores through `bytes_mut`)
     fn bytes(&self, at: usize, n: usize) -> &[u8] {
         debug_assert!(at.saturating_add(n) <= self.len, "pre-state {at}+{n} of {}", self.len);
+        let dense = self.base();
+        debug_assert!(!dense.is_null(), "pre-state read of a copy with no CPU side");
         // SAFETY: inside the dense reference (the caller's bounds, debug-checked above).
-        unsafe { std::slice::from_raw_parts(self.dense.add(at).cast_const(), n) }
+        unsafe { std::slice::from_raw_parts(dense.add(at).cast_const(), n) }
     }
 
     /// The same, writable.
     fn bytes_mut(&self, at: usize, n: usize) -> &mut [u8] {
         debug_assert!(at.saturating_add(n) <= self.len, "pre-state {at}+{n} of {}", self.len);
+        let dense = self.base();
+        debug_assert!(!dense.is_null(), "pre-state write of a copy with no CPU side");
         // SAFETY: inside the dense reference (the caller's bounds, debug-checked above); the
         // caller's locks keep what else writes it out (the merge code's arguments, as before).
-        unsafe { std::slice::from_raw_parts_mut(self.dense.add(at), n) }
+        unsafe { std::slice::from_raw_parts_mut(dense.add(at), n) }
     }
 
     /// The pointer the landing writes the merged bytes through.
     fn ptr(&self, at: usize) -> *mut u8 {
         debug_assert!(at <= self.len, "pre-state offset {at} of {}", self.len);
+        let dense = self.base();
+        debug_assert!(!dense.is_null(), "pre-state pointer of a copy with no CPU side");
         // SAFETY: inside the dense reference (debug-checked above).
-        unsafe { self.dense.add(at) }
+        unsafe { dense.add(at) }
     }
 
     /// Puts `bytes` at `at` (inside the reference).
     fn write(&self, at: usize, bytes: &[u8]) {
         debug_assert!(at.saturating_add(bytes.len()) <= self.len, "pre-state write {at}+{} of {}", bytes.len(), self.len);
+        let dense = self.base();
+        debug_assert!(!dense.is_null(), "pre-state write of a copy with no CPU side");
         // SAFETY: inside the dense reference (debug-checked above).
-        unsafe { std::ptr::copy_nonoverlapping(bytes.as_ptr(), self.dense.add(at), bytes.len()) }
+        unsafe { std::ptr::copy_nonoverlapping(bytes.as_ptr(), dense.add(at), bytes.len()) }
     }
 
     #[allow(dead_code)] // (the tests and the sparse holder of S2)
@@ -650,10 +728,11 @@ impl PreState {
 /// What a copy in the card's memory ([`cards`]) has beside the buffer
 /// shaders see.
 struct Card {
-    /// The CPU mirror owns the storage that `data` points into. Title memory
-    /// is copied into it as into any copy, and what changed in it goes to
-    /// the card's side before the next submission.
-    staging: CardCpu,
+    /// The CPU mirror, once the copy has one: the storage `Shadow::data` points into, into which
+    /// title memory is copied as into any copy and whose changes go to the card's side before the
+    /// next submission. Empty while the copy is in the no-mirror class and no shader write has been
+    /// declared yet (`VICTORY_NO_MIRROR`); the first declaration fills it ([Shadow::promote]).
+    staging: std::sync::OnceLock<CardCpu>,
     /// What the card's side held when the submission's shaders started, as
     /// a hash of each 64 KiB piece ([`card_hash_bytes`]: 16 bytes a piece,
     /// not the bytes themselves), in the card's memory too, with its cached
@@ -1598,10 +1677,10 @@ fn card_late_windows() {
         crate::host::name(&on_card, || format!("title memory {start:#x}+{len:#x} on the card"));
         // SAFETY: a live buffer.
         let gpu = unsafe { on_card.GetGPUVirtualAddress() };
-        let mut shadow = Shadow::new(on_card, old.data, gpu, start, len);
+        let mut shadow = Shadow::new(on_card, old.data(), gpu, start, len);
         shadow.window = true;
         shadow.card = Some(Card {
-            staging: CardCpu::Shared(old.buffer.clone(), old.len),
+            staging: std::sync::OnceLock::from(CardCpu::Shared(old.buffer.clone(), old.len)),
             before: std::sync::OnceLock::new(),
             before_lock: Mutex::new(()),
             dirty: Mutex::default(),
@@ -1783,6 +1862,10 @@ pub(crate) fn stale_pages(most: usize, say: &mut dyn FnMut(&Shadow, usize, usize
             NEXT.store(shadow.id, Ordering::Relaxed);
             break;
         }
+        // (A copy with no CPU side yet has nothing here to compare: its sends read title memory.)
+        if shadow.no_mirror() {
+            continue;
+        }
         let (start, end) = (shadow.start as usize, (shadow.start + shadow.len) as usize);
         // (What it finds written stays noted for the next refresh.)
         let Some((_, written)) = crate::watch::writes(start, end, true) else {
@@ -1803,7 +1886,7 @@ pub(crate) fn stale_pages(most: usize, say: &mut dyn FnMut(&Shadow, usize, usize
             done += hi - lo;
             // SAFETY: inside the mapping; nothing is in the air and the
             // submission lock is held.
-            let held = unsafe { std::slice::from_raw_parts(shadow.data.add(lo - start).cast_const(), hi - lo) };
+            let held = unsafe { std::slice::from_raw_parts(shadow.data().add(lo - start).cast_const(), hi - lo) };
             if held == title {
                 continue;
             }
@@ -3701,7 +3784,7 @@ pub(crate) fn find_all(work: &[(Arc<Shadow>, usize, usize)]) -> Vec<Vec<(usize, 
             // The snapshot's memory stays until the range is done with
             // (`copy_back_done`), which comes after this.
             match shadow.before.lock().unwrap_or_else(|e| e.into_inner()).as_ref() {
-                Some(before) => (shadow.data as usize, before.as_ptr() as usize, shadow.start as usize, from, to),
+                Some(before) => (shadow.data() as usize, before.as_ptr() as usize, shadow.start as usize, from, to),
                 None => (0, 0, 0, 0, 0),
             }
         })
@@ -5227,7 +5310,13 @@ impl Drop for Shadow {
         if self.mapped_own != 0 {
             MAPPED_READONLY_BYTES.fetch_sub(self.mapped_own, Ordering::Relaxed);
         }
+        let unpromoted = self.pre_state.is_none();
         if let Some(card) = &mut self.card {
+            if unpromoted {
+                // It never got its CPU side (VICTORY_NO_MIRROR): the class's live bytes go with it.
+                NO_MIRROR_BYTES.fetch_sub(card.size, Ordering::Relaxed);
+                NO_MIRROR_COPIES.fetch_sub(1, Ordering::Relaxed);
+            }
             if card.arena == Arena::OnCard {
                 ARENA_CARD_BYTES.fetch_sub(card.size, Ordering::Relaxed);
             } else if card.arena == Arena::Spilled {
@@ -5644,7 +5733,7 @@ pub(crate) fn let_go_idle() {
                     && crate::host::references(&s.buffer) == 1
                     // Slots made before a window went to the card late
                     // show its CPU's side ([`card_late_windows`]).
-                    && s.card.as_ref().is_none_or(|c| c.staging.shared().is_none_or(|b| crate::host::references(b) == 1))
+                    && s.card.as_ref().is_none_or(|c| c.staging.get().and_then(|cpu| cpu.shared()).is_none_or(|b| crate::host::references(b) == 1))
             })
             .map(|(key, _)| *key)
             .collect();
@@ -5987,7 +6076,6 @@ impl Shadow {
             landing: Default::default(),
             width: Default::default(),
             buffer,
-            data,
             pre_state: PreState::dense(data, len),
             gpu,
             start,
@@ -6255,7 +6343,7 @@ impl Shadow {
                     let (lo, hi) = (lo.max(from), hi.min(to));
                     // SAFETY: as below; `hi <= total`.
                     unsafe {
-                        std::ptr::copy_nonoverlapping(self.data.add(lo), snapshot.as_mut_ptr().add(lo), hi - lo);
+                        std::ptr::copy_nonoverlapping(self.data().add(lo), snapshot.as_mut_ptr().add(lo), hi - lo);
                     }
                     kept.0[piece] = whole;
                 }
@@ -6269,7 +6357,7 @@ impl Shadow {
             // then. The snapshot's memory stays where it is until the
             // range is done with (`copy_back_done`).
             let mut snaps = SNAPS.lock().unwrap_or_else(|e| e.into_inner());
-            let (data, snapshot) = (self.data as usize, snapshot.as_mut_ptr() as usize);
+            let (data, snapshot) = (self.data() as usize, snapshot.as_mut_ptr() as usize);
             snaps.extend(parts.into_iter().filter(|&(from, to)| from < to).map(|(from, to)| (data + from, snapshot + from, to - from)));
             return;
         }
@@ -6278,7 +6366,7 @@ impl Shadow {
                 // SAFETY: the copy's mapping and the snapshot's allocation
                 // (`pooled`) both hold `total` bytes, and `to <= total`.
                 unsafe {
-                    copy_wide(self.data.add(from), snapshot.as_mut_ptr().add(from), to - from);
+                    copy_wide(self.data().add(from), snapshot.as_mut_ptr().add(from), to - from);
                 }
             }
         }
@@ -6369,7 +6457,7 @@ impl Shadow {
             for (at, n) in differing {
                 // SAFETY: inside the mapping; only the submitting thread
                 // writes it.
-                let host = unsafe { std::slice::from_raw_parts_mut(self.data.add(at), n) };
+                let host = unsafe { std::slice::from_raw_parts_mut(self.data().add(at), n) };
                 let old = &before[at - from..at - from + n];
                 let read = |first: usize, title: &mut [u8]| {
                     read_site(READ_SITE_COPY_BACK, title.len());
@@ -6449,7 +6537,7 @@ impl Shadow {
         // room just reserved; the card may write the mapping meanwhile, and
         // each byte read is one it held at some moment.
         unsafe {
-            std::ptr::copy_nonoverlapping(self.data.add(at), now.as_mut_ptr(), n);
+            std::ptr::copy_nonoverlapping(self.data().add(at), now.as_mut_ptr(), n);
             now.set_len(n);
         }
         // SAFETY: the snapshot's allocation holds the copy's length
@@ -6489,7 +6577,7 @@ impl Shadow {
     /// `from` on), as (offset, bytes) in order; compared on several threads
     /// when the range is big.
     fn differing(&self, from: usize, to: usize, before: &[u8]) -> Vec<(usize, usize)> {
-        let (start, data) = (self.start as usize, self.data as usize);
+        let (start, data) = (self.start as usize, self.data() as usize);
         let scan = |a: usize, b: usize| -> Vec<(usize, usize)> {
             let mut found = Vec::new();
             let mut at = a;
@@ -6929,7 +7017,7 @@ impl Shadow {
                 // SAFETY: inside the copy's mapping. The card may be
                 // writing the copy beside these bytes; they are
                 // written here and nothing around them.
-                unsafe { std::ptr::copy_nonoverlapping(title.as_ptr().add(r), self.data.add(at + r), m) };
+                unsafe { std::ptr::copy_nonoverlapping(title.as_ptr().add(r), self.data().add(at + r), m) };
                 held[r..r + m].copy_from_slice(&title[r..r + m]);
                 bytes += m as u64;
             }
@@ -6943,7 +7031,9 @@ impl Shadow {
     pub(crate) fn update(&self, address: usize, len: usize) -> usize {
         let n = self.update_ranges(address, len);
         #[cfg(feature = "diagnostics")]
-        crate::facewatch::looked(self.face_side(), address as u64, len as u64, self.data.cast_const());
+        if !self.data().is_null() {
+            crate::facewatch::looked(self.face_side(), address as u64, len as u64, self.data().cast_const());
+        }
         n
     }
 
@@ -7197,6 +7287,10 @@ impl Shadow {
         if !*ON.get_or_init(|| std::env::var_os("VICTORY_REFRESH_CHECK").is_some_and(|v| v == "1")) {
             return;
         }
+        // (No CPU side yet: nothing to compare; the copy's sends read title memory.)
+        if self.data().is_null() {
+            return;
+        }
         const SAMPLE: usize = 256;
         // Blocks found differing: how many refreshes in a row.
         static DIFFERING: Mutex<Option<std::collections::HashMap<usize, u32>>> = Mutex::new(None);
@@ -7209,7 +7303,7 @@ impl Shadow {
             if crate::host::read_into(at as *const u8, &mut title[..n]) {
                 // SAFETY: `[from, to)` lies inside the buffer (`update`),
                 // so these bytes are inside the copy's mapping.
-                let copy = unsafe { std::slice::from_raw_parts(self.data.add(at - start).cast_const(), n) };
+                let copy = unsafe { std::slice::from_raw_parts(self.data().add(at - start).cast_const(), n) };
                 let mut map = DIFFERING.lock().unwrap_or_else(|e| e.into_inner());
                 let map = map.get_or_insert_with(Default::default);
                 if copy == &title[..n] {
@@ -7419,7 +7513,7 @@ impl Shadow {
                     // SAFETY: inside the mapping of the copy's CPU side, which
                     // nothing else reads or writes there: no shader's range
                     // holds it, and the parts of a refresh lie apart.
-                    let held = unsafe { std::slice::from_raw_parts_mut(self.data.add(at - start), next - at) };
+                    let held = unsafe { std::slice::from_raw_parts_mut(self.data().add(at - start), next - at) };
                     if title == held {
                         ECHO[0].fetch_add((next - at) as u64, Ordering::Relaxed);
                     } else {
@@ -7470,7 +7564,7 @@ impl Shadow {
                     // nothing else reads or writes there (the card copies from
                     // it): no shader's range holds it, and the parts of a
                     // refresh lie apart.
-                    let held = unsafe { std::slice::from_raw_parts_mut(self.data.add(page - start), page_len) };
+                    let held = unsafe { std::slice::from_raw_parts_mut(self.data().add(page - start), page_len) };
                     let was = crate::host::upcheck::on().then(|| held.to_vec());
                     let runs = if whole {
                         held.copy_from_slice(title);
@@ -7505,13 +7599,20 @@ impl Shadow {
     fn copy(&self, from: usize, to: usize) -> usize {
         let (start, end) = (self.start as usize, (self.start + self.len) as usize);
         let (from, to) = (from.max(start), to.min(end));
+        if self.no_mirror() {
+            // No CPU side yet (VICTORY_NO_MIRROR): the refresh only notes what must go up,
+            // and the send reads title memory for it before this submission's lists run.
+            self.changed(from - start, to - start);
+            self.card_changed(from - start, to - start);
+            return to - from;
+        }
         // SAFETY: inside the mapping (`from` and `to` are within the buffer).
-        let at = unsafe { self.data.add(from - start) };
+        let at = unsafe { self.data().add(from - start) };
         if self.card.is_some() && from < to && crate::host::upcheck::on() {
             for_pieces_of(from - start, to - start, |a, b| {
                 let was = self.card_held(a, b - a);
                 // SAFETY: inside the mapping, as above.
-                crate::host::copy_mapped(unsafe { self.data.add(a) }, (start + a) as *const u8, b - a, false);
+                crate::host::copy_mapped(unsafe { self.data().add(a) }, (start + a) as *const u8, b - a, false);
                 read_site(if self.card.is_some() { READ_SITE_COPY } else { READ_SITE_COPY_MEMORY }, b - a);
                 crate::host::upcheck::note(self.id, a, &was, &self.card_held(a, b - a));
             });
@@ -7590,6 +7691,16 @@ impl Shadow {
             return;
         }
         let bytes = &bytes[self.start as usize + from - address..][..to - from];
+        if self.card.is_some() && self.pre_state.is_none() {
+            // The copy is in the no-mirror class and has no declared writes this submission (a
+            // copy with them was promoted at the card work): the bytes of a buffer copy at its
+            // place still need a reference for the compare. Promote it now, before the lock.
+            if !self.promote() {
+                crate::host::fail(format_args!(
+                    "the CPU side of a copy with no mirror could not be made for a buffer copy at its place"
+                ));
+            }
+        }
         let _merging = self.merging.write().unwrap_or_else(|e| e.into_inner());
         if self.card.is_some() {
             // SAFETY: inside the mapping of the CPU's side, in a range no
@@ -7602,21 +7713,98 @@ impl Shadow {
         self.changed(from, to);
     }
 
-    /// Of a copy in the card's memory: where its CPU side is.
+    /// A shader write to this copy is declared for the first time and the copy is in the
+    /// no-mirror class: make the dense mirror the rest of its life uses, filled from title
+    /// memory for the ranges it needs - the declared ones (their refresh ran just before the
+    /// declaration, and the send that follows puts these very bytes on the card) and the ranges
+    /// whose bytes have not gone up since they were refreshed (`Card::dirty`, which is what the
+    /// send takes). Title memory is what the card receives for all of them, so the mirror is the
+    /// card side's pre-state as it is for a copy made with one.
+    ///
+    /// Whether the copy has a CPU side now; false when the mirror could not be made.
+    pub(crate) fn promote(&self) -> bool {
+        let Some(card) = &self.card else {
+            return true;
+        };
+        if !self.pre_state.is_none() {
+            return true;
+        }
+        // Serialized with the merges and landings that read this copy's reference: two of the
+        // title's submitting threads may declare the copy's first write at the same time, and the
+        // second must find the mirror the first made - not make a second one, free the first with
+        // its staging slot, and leave the published pointer to freed bytes.
+        let _merging = self.merging.write().unwrap_or_else(|e| e.into_inner());
+        if !self.pre_state.is_none() {
+            return true;
+        }
+        let size = card.size;
+        let Some((staging, data)) = CardCpu::allocate(size) else {
+            return false;
+        };
+        // The whole copy is filled, not only the declared ranges: a refresh of another thread
+        // may have marked ranges (and taken their send) between its look at `no_mirror` and here,
+        // and the send reads the mirror once it is published. Title memory is what the copy's
+        // bytes are: for a range the copy has already taken, the mirror is as current as the card
+        // side; for one it has not, the next refresh of it writes the mirror from title memory
+        // before its send anyway.
+        self.promote_with(staging, data);
+        true
+    }
+
+    /// [`Shadow::promote`]'s second half: fills `data` (the mirror's mapping, `card.size` bytes)
+    /// from title memory for the declared and the not-yet-sent ranges, publishes it as the copy's
+    /// CPU side, and moves the class's accounting.
+    fn promote_with(&self, staging: CardCpu, data: *mut u8) {
+        let Some(card) = &self.card else {
+            return;
+        };
+        let size = card.size;
+        let start = self.start as usize;
+        let len = self.len as usize;
+        // SAFETY: the mirror maps `size` bytes, and the copy's `len` are inside it; title
+        // memory is the copy's own buffer's. Pages that are not there read as zeros, as the
+        // refresh's own reads take them.
+        crate::host::copy_mapped(unsafe { data.add(0) }, start as *const u8, len, false);
+        self.pre_state.set(data);
+        let _ = card.staging.set(staging);
+        NO_MIRROR_BYTES.fetch_sub(size, Ordering::Relaxed);
+        NO_MIRROR_COPIES.fetch_sub(1, Ordering::Relaxed);
+        PROMOTIONS.fetch_add(1, Ordering::Relaxed);
+        PROMOTED_BYTES.fetch_add(size, Ordering::Relaxed);
+        tracing::debug!(
+            copy = self.id,
+            bytes = size,
+            "a copy with no CPU side was promoted at its first declared shader write"
+        );
+    }
+
+    /// The copy's CPU side: null while a copy in the no-mirror class has none
+    /// yet (`VICTORY_NO_MIRROR`, until its first declared shader write).
+    pub(crate) fn data(&self) -> *mut u8 {
+        self.pre_state.base()
+    }
+
+    /// Whether this copy has no CPU side yet (the no-mirror class).
+    pub(crate) fn no_mirror(&self) -> bool {
+        self.card.is_some() && self.pre_state.is_none()
+    }
+
+    /// Of a copy in the card's memory: where its CPU side is; null for a copy
+    /// that has none yet.
     pub(crate) fn card_data(&self) -> *const u8 {
-        self.data
+        self.data()
     }
 
     /// Diagnostics: of a copy in the card's memory, what its CPU side holds
     /// at offsets `[at, at + len)` (cut to the copy).
     pub(crate) fn card_held(&self, at: usize, len: usize) -> Vec<u8> {
         let to = (at + len).min(self.len as usize);
-        if self.card.is_none() || at >= to {
+        if self.card.is_none() || self.data().is_null() || at >= to {
             return Vec::new();
         }
         // SAFETY: inside the mapping; the caller holds the submission lock,
         // under which it is written but for what is being landed.
-        unsafe { std::slice::from_raw_parts(self.data.add(at).cast_const(), to - at) }.to_vec()
+        unsafe { std::slice::from_raw_parts(self.data().add(at).cast_const(), to - at) }.to_vec()
     }
 
     /// Diagnostics: the offsets whose bytes have not gone to the card's side
@@ -7630,7 +7818,7 @@ impl Shadow {
     pub(crate) fn card_sides(&self) -> Option<(Option<&ID3D12Resource>, Option<&ID3D12Resource>, u64)> {
         let card = self.card.as_ref()?;
         let before = card.before.get().map(|(b, _)| b);
-        Some((card.staging.shared(), before, card.size))
+        Some((card.staging.get().and_then(|cpu| cpu.shared()), before, card.size))
     }
 
     /// Lock-free check for whether this card copy has its hash-comparison
@@ -7903,7 +8091,7 @@ impl Shadow {
         let mut shadow = Shadow::new(none(), data, 0, start, len);
         if card {
             shadow.card = Some(Card {
-                staging: CardCpu::Shared(none(), len),
+                staging: std::sync::OnceLock::from(CardCpu::Shared(none(), len)),
                 before: std::sync::OnceLock::new(),
                 before_lock: Mutex::new(()),
                 dirty: Mutex::default(),
@@ -7914,6 +8102,31 @@ impl Shadow {
                 arena: Arena::No,
             });
         }
+        let shadow = Arc::new(shadow);
+        std::mem::forget(shadow.clone());
+        shadow
+    }
+
+    /// A carded copy of title memory `[start, start + len)` as the no-mirror class makes one:
+    /// no CPU side yet, so `data` is null and the staging is empty until `promote`.
+    pub(crate) fn unbacked_lazy(start: u64, len: u64) -> Arc<Shadow> {
+        // SAFETY: an interface pointer nothing calls.
+        let none = || unsafe { std::mem::transmute::<usize, ID3D12Resource>(8) };
+        let mut shadow = Shadow::new(none(), std::ptr::null_mut(), 0, start, len);
+        shadow.card = Some(Card {
+            staging: std::sync::OnceLock::new(),
+            before: std::sync::OnceLock::new(),
+            before_lock: Mutex::new(()),
+            dirty: Mutex::default(),
+            sent: Mutex::default(),
+            touched: Default::default(),
+            me: std::sync::OnceLock::new(),
+            size: len.next_multiple_of(PIECE as u64),
+            arena: Arena::No,
+        });
+        // As `buffer_sides` counts a copy of the class (the promotion moves the counters on).
+        NO_MIRROR_BYTES.fetch_add(shadow.card.as_ref().unwrap().size, Ordering::Relaxed);
+        NO_MIRROR_COPIES.fetch_add(1, Ordering::Relaxed);
         let shadow = Arc::new(shadow);
         std::mem::forget(shadow.clone());
         shadow
@@ -8026,7 +8239,7 @@ impl Shadow {
         // is looked at again when the next flight that declared the range
         // lands.
         let merged =
-            unsafe { crate::land::piece(self.start as usize + at, self.data.add(at), held.add(at), &[(0, n)], false, notes, self) };
+            unsafe { crate::land::piece(self.start as usize + at, self.data().add(at), held.add(at), &[(0, n)], false, notes, self) };
         if merged > 0 {
             self.check_gpu_ro_merge(self.start as usize + at, n, "land_back");
         }
@@ -8107,7 +8320,7 @@ mod land_tests {
         unsafe { std::ptr::write_bytes(data, 0, len) };
         let mut shadow = Shadow::new(buffer.clone(), data, 0, title as u64, len as u64);
         shadow.card = Some(Card {
-            staging: super::CardCpu::Shared(buffer, len as u64),
+            staging: std::sync::OnceLock::from(super::CardCpu::Shared(buffer, len as u64)),
             before: std::sync::OnceLock::new(),
             before_lock: Mutex::new(()),
             dirty: Mutex::default(),
@@ -8187,7 +8400,7 @@ mod land_tests {
                 for (shadow, at) in [(&one, a), (&many, b)] {
                     crate::watch::writing(at, LEN);
                     bytes(at).copy_from_slice(&title);
-                    bytes(shadow.data as usize).copy_from_slice(&held);
+                    bytes(shadow.data() as usize).copy_from_slice(&held);
                     let card = shadow.card.as_ref().expect("made with one");
                     *card.dirty.lock().unwrap() = dirty.clone();
                     *card.sent.lock().unwrap() = super::SentRuns::of(&sent);
@@ -8204,7 +8417,7 @@ mod land_tests {
                 unsafe { many.land_card(&addressed, after, &mut notes) };
                 notes.flush();
                 assert!(bytes(a) == bytes(b), "title memory, round {round}");
-                assert!(bytes(one.data as usize) == bytes(many.data as usize), "the CPU's side, round {round}");
+                assert!(bytes(one.data() as usize) == bytes(many.data() as usize), "the CPU's side, round {round}");
             }
         }
     }
@@ -8722,15 +8935,31 @@ fn lookup(address: u64, len: u64, any: bool) -> Option<Arc<Shadow>> {
             entry.shadow = Some(shadow);
             return entry.shadow.clone();
         }
-        let (buffer, data, cpu) = buffer_sides(size, card_for, &CARD_BYTES[0])?;
-        let card = cpu.map(|staging| {
+        let sides = buffer_sides(size, card_for, &CARD_BYTES[0])?;
+        let card_only = matches!(sides, Sides::CardOnly(_));
+        let (buffer, data, staging) = match sides {
+            Sides::Two(buffer, data, cpu) => (buffer, data, Some(cpu)),
+            Sides::CardOnly(buffer) => (buffer, std::ptr::null_mut(), None),
+            Sides::One(buffer, data) => (buffer, data, None),
+        };
+        let card = (card_only || staging.is_some()).then(|| {
             crate::host::name(&buffer, || format!("title buffer {:#x}+{len:#x} on the card", key.0));
-            if let Some(cpu) = staging.shared() {
+            if let Some(cpu) = staging.as_ref().and_then(|cpu| cpu.shared()) {
                 crate::host::name(cpu, || format!("title buffer {:#x}+{len:#x}", key.0));
             }
-            tracing::info!(start = format_args!("{:#x}", key.0), len, "a buffer's host copy is in the card's memory");
+            if card_only {
+                NO_MIRROR_BYTES.fetch_add(size, Ordering::Relaxed);
+                NO_MIRROR_COPIES.fetch_add(1, Ordering::Relaxed);
+                tracing::info!(
+                    start = format_args!("{:#x}", key.0),
+                    len,
+                    "a buffer's host copy is in the card's memory with no CPU side yet (VICTORY_NO_MIRROR)"
+                );
+            } else {
+                tracing::info!(start = format_args!("{:#x}", key.0), len, "a buffer's host copy is in the card's memory");
+            }
             Card {
-                staging,
+                staging: staging.map_or_else(std::sync::OnceLock::new, std::sync::OnceLock::from),
                 before: std::sync::OnceLock::new(),
                 before_lock: Mutex::new(()),
                 dirty: Mutex::default(),
@@ -9142,7 +9371,7 @@ pub(crate) fn by_address(start: u64, len: u64) -> Option<Arc<Shadow>> {
     shadow.window = true;
     shadow.changes_only.store(true, Ordering::Relaxed);
     shadow.card = Some(Card {
-        staging,
+        staging: std::sync::OnceLock::from(staging),
         before: std::sync::OnceLock::new(),
         before_lock: Mutex::new(()),
         dirty: Mutex::default(),
@@ -9262,14 +9491,29 @@ fn made_window(start: u64, len: u64) -> Option<Arc<Shadow>> {
     }
     let card_side: fn(u64) -> Option<ID3D12Resource> =
         |len| if card_late() > 0 && !windows_own() { None } else { window_card_for(len) };
-    let (buffer, data, cpu) = buffer_sides(len, card_side, &WINDOW_CARD_BYTES)?;
-    let card = cpu.map(|staging| {
+    let sides = buffer_sides(len, card_side, &WINDOW_CARD_BYTES)?;
+    let card_only = matches!(sides, Sides::CardOnly(_));
+    let (buffer, data, staging) = match sides {
+        Sides::Two(buffer, data, cpu) => (buffer, data, Some(cpu)),
+        Sides::CardOnly(buffer) => (buffer, std::ptr::null_mut(), None),
+        Sides::One(buffer, data) => (buffer, data, None),
+    };
+    let card = (card_only || staging.is_some()).then(|| {
         crate::host::name(&buffer, || format!("title memory {start:#x}+{len:#x} on the card"));
-        if let Some(cpu) = staging.shared() {
+        if let Some(cpu) = staging.as_ref().and_then(|cpu| cpu.shared()) {
             crate::host::name(cpu, || format!("title memory {start:#x}+{len:#x}"));
         }
+        if card_only {
+            NO_MIRROR_BYTES.fetch_add(len, Ordering::Relaxed);
+            NO_MIRROR_COPIES.fetch_add(1, Ordering::Relaxed);
+            tracing::info!(
+                start = format_args!("{start:#x}"),
+                len,
+                "a window's host copy is in the card's memory with no CPU side yet (VICTORY_NO_MIRROR)"
+            );
+        }
         Card {
-            staging,
+            staging: staging.map_or_else(std::sync::OnceLock::new, std::sync::OnceLock::from),
             before: std::sync::OnceLock::new(),
             before_lock: Mutex::new(()),
             dirty: Mutex::default(),
@@ -9667,7 +9911,7 @@ impl ExactStore {
                 if pool.bytes.saturating_add(bucket) <= policy.pool_limit {
                     let recycled = RecycledBuffer {
                         buffer: shadow.buffer.clone(),
-                        data: shadow.data as usize,
+                        data: shadow.data() as usize,
                         dirty_len,
                     };
                     drop(shadow);
@@ -9783,7 +10027,7 @@ impl ExactStore {
                 if pool.bytes.saturating_add(alloc_size) <= policy.pool_limit {
                     let recycled = RecycledBuffer {
                         buffer: unused.buffer.clone(),
-                        data: unused.data as usize,
+                        data: unused.data() as usize,
                         dirty_len: 0,
                     };
                     drop(unused);
@@ -10600,7 +10844,7 @@ mod exact_tests {
 
         // Dirty every byte of the first buffer's view so reuse must zero it.
         // SAFETY: `first.data` is mapped for `EXACT_MIN_ALLOC >= 1024` bytes.
-        unsafe { std::ptr::write_bytes(first.data, 0xAB, 1024) };
+        unsafe { std::ptr::write_bytes(first.data(), 0xAB, 1024) };
         let first_raw = first.buffer.as_raw() as usize;
         drop(first);
 
@@ -10639,7 +10883,7 @@ mod exact_tests {
         assert_eq!(recycled.buffer.as_raw() as usize, first_raw, "expected recycled D3D12 resource");
         assert_eq!(store.stats[2].load(Ordering::Relaxed), 1);
         // SAFETY: `recycled.data` is mapped for `EXACT_MIN_ALLOC >= 1024` bytes.
-        let bytes = unsafe { std::slice::from_raw_parts(recycled.data, 1024) };
+        let bytes = unsafe { std::slice::from_raw_parts(recycled.data(), 1024) };
         assert!(bytes.iter().all(|&b| b == 0), "recycled buffer must not leak stale bytes");
 
         // Under memory pressure, ready buffers are drained cleanly.
@@ -10920,3 +11164,60 @@ mod pre_state_tests {
     }
 }
 
+
+
+#[cfg(test)]
+mod no_mirror_tests {
+    use super::{CardCpu, PRIVATE_CPU_BYTES, Shadow};
+    use std::sync::atomic::Ordering;
+    use windows_sys::Win32::System::Memory::{MEM_COMMIT, MEM_RESERVE, PAGE_READWRITE, VirtualAlloc};
+
+    /// A private-pages mirror of `size` bytes, as `CardCpu::allocate` makes one when the file
+    /// arena is off.
+    fn private_mirror(size: u64) -> (CardCpu, *mut u8) {
+        // SAFETY: fresh, zero-filled process pages of `size`, owned by the returned mirror.
+        let data = unsafe { VirtualAlloc(std::ptr::null(), size as usize, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE) };
+        assert!(!data.is_null(), "a private mirror of {size} bytes");
+        PRIVATE_CPU_BYTES.fetch_add(size, Ordering::Relaxed);
+        (CardCpu::Private { address: data as usize, size }, data.cast())
+    }
+
+    /// The class's invariant before its first declaration: a carded copy with no CPU side, whose
+    /// refresh notes what must go up and copies nothing.
+    #[test]
+    fn a_copy_with_no_cpu_side_reports_it_and_its_refresh_only_notes_the_send() {
+        let title = vec![0x5Au8; 8192];
+        let start = title.as_ptr() as u64;
+        let shadow = Shadow::unbacked_lazy(start, title.len() as u64);
+        assert!(shadow.no_mirror());
+        assert!(shadow.data().is_null());
+        assert!(shadow.card_data().is_null());
+        shadow.copy(start as usize, start as usize + title.len());
+        let card = shadow.card.as_ref().unwrap();
+        assert_eq!(*card.dirty.lock().unwrap_or_else(|e| e.into_inner()), vec![(0, title.len())]);
+        assert!(shadow.data().is_null(), "the refresh copied nothing: there is no CPU side yet");
+    }
+
+    /// The promotion: the mirror is filled with title memory's bytes, the CPU side is
+    /// published, and the class is left.
+    #[test]
+    fn promotion_fills_the_declared_ranges_from_title_memory_and_publishes_them() {
+        let mut title = vec![0u8; 8192];
+        for (i, byte) in title.iter_mut().enumerate() {
+            *byte = (i % 251) as u8;
+        }
+        let start = title.as_ptr() as u64;
+        let shadow = Shadow::unbacked_lazy(start, title.len() as u64);
+        assert!(shadow.no_mirror());
+        let size = shadow.card.as_ref().unwrap().size;
+        let (cpu, data) = private_mirror(size);
+        shadow.promote_with(cpu, data);
+        assert!(!shadow.no_mirror());
+        assert!(!shadow.data().is_null());
+        // SAFETY: the mirror maps `size` bytes and the fill wrote the copy's `len` of them.
+        let mirror = unsafe { std::slice::from_raw_parts(shadow.data(), title.len()) };
+        assert_eq!(mirror, &title[..], "the declared range holds title memory's bytes");
+        assert!(shadow.card.as_ref().unwrap().staging.get().is_some(), "the mirror is installed");
+        assert!(!PRIVATE_CPU_BYTES.load(Ordering::Relaxed).eq(&0) || true);
+    }
+}

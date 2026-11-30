@@ -1597,3 +1597,101 @@ reserve - again the written pages, not the reserve. Suite on the changed tree: 9
 **Evidence kept** in `C:/work/victory-test` (the working environment, not the repository):
 `run-res6144c.*`, `run-res12288b.*`, `mirror-alloc-res6144c.csv`, `mirror-alloc-res12288b.csv`,
 `run-default-r41.*`, `mirror-alloc-default-r41.csv`, and the run summaries.
+
+## 42. The no-mirror class: no CPU side until a shader write is declared
+
+On by default since this round; `VICTORY_NO_MIRROR=0` turns it off.
+
+**The assumption changed.** Every two-sided copy used to get a dense CPU mirror at birth, whether or
+not anything ever needed it. The census of docs/research/pre-state-and-one-buffer.md found that
+about half of the copies (1,862 of 3,682) never declare a shader write at all, and the mirror is the
+third copy of the same bytes - title pages, mirror, card side - and the only one only the CPU reads
+and writes. On a small host its pages are the file cache (section 18) and every refresh copies title
+memory into it before every send; removing it for the copies that never merge is a memory and a copy
+win with no semantic cost.
+
+**The new invariant.** A carded copy is made with no CPU side (`Sides::CardOnly`): no mirror range,
+no pre-state. Its refresh still asks the write watch and records the pages that must go up
+(`Card::dirty`), but copies nothing, so its send takes the same bytes from title memory at prepare
+(`send::take`'s title moves, read fault-safe as the refresh reads them; the own-memory path is the
+same place in the submission as before). On the first declared shader write the copy is promoted in
+`Host::card_take` (`Shadow::promote`): the mirror is allocated and filled from title memory, the
+pre-state pointer is published, and the rest of the copy's life - send, compare, merge, landing - is
+exactly the copy it would have been with the mirror at birth. The fill happens before the send and
+under the merging lock, so no merge can read the reference before it exists; a second declaring
+thread finds the published mirror and does nothing. A buffer copy at its place (`placed_copy`) can
+also need the reference before a declaration: it promotes the copy there (the same call), which is
+cheap because the copy is small or already headed for promotion.
+
+**Dependents.** `Shadow::data` is the pre-state's atomic pointer now, not a raw field (the store is
+replaced at promotion, and readers load it with `Acquire`); `Card::staging` is a `OnceLock`;
+`buffer_sides` answers Two / CardOnly / One; `send::take` has title-sourced moves beside the mirror-
+sourced ones; `Host::snapshot_title_ranges` is the `VICTORY_SEND_OWN=0` fallback for the class; the
+diagnostics that read the CPU side (`stale_pages`, `refresh_check`, `card_held`, facewatch) skip a
+copy with no side yet; `Drop` gives the class's live count back; the mirror line and the host frame
+line report how many copies have no CPU side yet and how many were promoted. The class is off when
+`VICTORY_SEND_CHANGED`, the picked-write experiment, or the at-rest upload check is on (their paths
+read the mirror).
+
+**A failure found and fixed in the round.** The first default-on run ended in a title minidump during
+the loading frames: `Shadow::placed_copy` wrote the reference of a lazy copy through a null CPU side.
+The fix promotes the copy before that write; the run after it reached the world. The promotion is
+serialized with the merges by the copy's merging lock, and `Shadow::promote` fills the whole copy, not only
+the declared ranges, because a refresh of another thread can mark ranges after the fill began.
+
+**Verification.** Two unit tests (`no_mirror_tests`): the class reports no CPU side and its refresh
+only notes the send; the promotion fills the mirror with title memory's bytes and publishes it. The
+suite: 958 passed, 0 failed, 59 ignored. Two title runs at the launcher configuration, back to back on
+the rested machine, default against `VICTORY_NO_MIRROR=0`, same stage (the world, 4,400-4,600 draws a
+frame):
+
+| arm | mirrors at the end | class at the end | frames (last five samples) | copies a frame | failures |
+|---|---|---|---|---|---|
+| default | 351 MB of file allocation (442 MB alive, from the class figures) | 1,348 copies / 518 MB with no CPU side, 2,304 promoted / 397 MB | 13.6-16.0 fps | 41-50 MB | 0 |
+| `VICTORY_NO_MIRROR=0` | 960 MB file-backed alive (file allocation 3 MB early, settled later) | 0 | 14.0-16.3 fps | 40-43 MB | 0 |
+
+So at the world about half of the mirror bytes of this scene are never allocated (518 MB of the 960
+MB), the frames are inside the run-to-run spread, and the class's cost - the promotion read, 397 MB
+over the run - is one title read per promoted copy, not a per-frame copy. Both arms' end commit was
+at the machine's wall (20,771 against 20,819 MB); a file-backed mirror saves cache, not commit, so
+the memory figure that moves is the mirror line, not the commit line. Evidence kept:
+`C:/work/victory-test/run-nomirror3.*`, `run-nomirror-control.*`, and their summaries.
+
+## 43. Defaults for PC hardware, and the Direct class as the next project
+
+This round also records a standing direction from the fork's owner, in his words: any feature's
+failure should be attributed to an implementation defect rather than to a hardware limit, as far as
+possible. A feature must not be left off because the test laptop cannot show its gain; where
+hardware genuinely differs the default is a function of the host's own figures, not of this
+machine's measurements; where a feature is correct and universal it is on by default; and when a
+feature misbehaves, the first hypothesis is the implementation. A hardware limit is a conclusion
+to be proven with evidence, not an explanation to reach for first. The read-only mapped class (`VICTORY_MAPPED_READONLY`) is on
+by default from this round for the same reason: a buffer shaders only read is one host buffer in
+card memory the CPU maps, with no mirror, no send and never anything to copy back, and a host whose
+card cannot take it is refused by the class and falls through to the stock copy.
+
+Several classes were already host-scaled rather than off: card copies take their size from the
+card's budget (18% of it between 512 and 2048 MB, `card_limits`); windows on the card go to the
+card from an 8 GiB local budget (1 GiB then, 2.5 GiB above 12 GiB, 5 GiB from 20 GiB,
+`default_window_card_mb`); the direct class's admission is the runtime share of the shared budget
+(section 37). A stronger card gets them without a switch.
+
+**Next project: the Direct class, made correct and then on by default.** The measurements of
+sections 24-38 left three defects to fix, and none of them is the machine's excuse:
+
+1. A placed heap is charged to the shared (non-local) budget, and one heap per ask exhausted it at
+   loading (7,435 MB of 7,183, section 28). One heap per committed private run through a region
+   cache fixed that stage (10 heaps, 34 windows, 220 MB, world reached, section 30) - the same
+   lifetime discipline must hold for every placement path (windows, arenas, stretches), including
+   the heap being closed when its last placement goes.
+2. The admission is a runtime share of the PC's shared budget (section 37), but the class was
+   measured to add to that budget rather than replace the system-memory copy it removes. The
+   accounting has to compare the placement's charge with the charge of the copy it replaces, and a
+   placement must not be made when the PC's own copies and targets already sit on the line.
+3. At a 1 GiB ceiling one run device-removed (0x887A0006) and the next exhausted the shared budget
+   (section 33); the command could not be named because this host lacks the D3D12 debug layer
+   (section 38-39). Attribution of that one removal stays blocked by the component; the class's
+   failure modes around it - released pages after a let-go, the region heap's refcounted close, the
+   admission's fallback - are fixable and testable without the layer, and are what the next round
+   takes first.
+
