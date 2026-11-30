@@ -542,10 +542,26 @@ has its fallback (design section 22), and the decisions replay in unit tests wit
   commit: keep at most so many live host textures of the kind that copies title memory (re-makeable),
   released by count and bytes when pagefile headroom is low, targets/UAV left alone; the ledger line
   plus the census at one stage is the measurement. Suite 962/0/59.
-- Next, in order: (1) the host-texture residency budget tied to host commit (count+bytes for the
-  filled kind, targets left), measured by the ledger line's count and the census, with the frame's
-  texture work as the cost; (2) the quiet-machine confirmation of the 64 KiB default
-  and of the reuse policy (frame figures against 6.4-6.9 thousand windows); (3) the sparse pair
-  repeated for the one device removal, and the net-memory A/B repeated if the class is ever made to
-  place more again; (4) same-stage comparisons, failure counting and small revertible commits; no
-  default is left on this laptop's numbers alone.
+- Round 52 (2026-12-02): the host-texture cache tested as the lever and found not to be (design
+  section 54). Five arms (60 s of world each): base 29,554 host textures / 3,425 MB (2,816 MB
+  filled), host private 11,917 MB, process 15,295/8,903 MB; VICTORY_SLOT_EVICT=1 evicted nothing at
+  all (0 textures, 0 slots in its line) and the base's numbers sat inside the run-to-run scatter;
+  SLOT_EVICT + SOFT_MB=1024 gave 39,680 / 4,147 MB, host private 12,942; the new
+  VICTORY_TEXTURE_OLD_MS (a filled copy whose memory is mapped may go when idle that long and
+  unreferenced, under the host's commit pressure; off by default) at 5 s gave 20,086 / 2,888 MB
+  (filled 2,222) and at 30 s 22,128 / 2,959 MB (filled 2,324) - the live textures fall 25-32 % and
+  the filled bytes by 500-600 MB, but the host private does not fall with them (+237 / +890 MB, in
+  the scatter) and the 5 s working set rose 2.6 GB: freed host copies are not returned to the
+  process in the same run and re-made copies pull pages in. The switch stays off with its numbers.
+  Slot eviction stays opt-in and recorded as not exercised. Where this leaves the attribution: all
+  our caches are accounted in the 0.3-3.4 GB class and none of them trims the 12 GB host private;
+  it is the D3D12 driver's retained working memory for the title's many resources (about 30 thousand
+  host textures and thousands of placed resources) - the next measurement must shrink the resource
+  *population* by class (lazy twins, placed textures) rather than trim a cache. Suite 962/0/59.
+- Next, in order: (1) count the title-facing resources by class (lazy twins, placed textures, host
+  copies) and find which population setting moves host-address private; then a differential that
+  shrinks the population itself rather than a cache - only then another trimming policy; (2) the
+  quiet-machine confirmation of the 64 KiB default and of the reuse policy (frame figures against
+  6.4-6.9 thousand windows); (3) the sparse pair repeated for the one device removal, and the
+  net-memory A/B repeated if the class is ever made to place more again; (4) same-stage comparisons,
+  failure counting and small revertible commits; no default is left on this laptop's numbers alone.

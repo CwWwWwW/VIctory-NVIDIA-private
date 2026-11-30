@@ -2221,3 +2221,41 @@ bytes when the process's pagefile headroom is low, and leave alone the target/UA
 contents exist only on the host). Then the per-resource private cost falls with the count. The
 measurement to test it is this ledger line plus the process census, at one stage, with the count as
 the primary figure and the frame's texture work as the cost.
+
+## 54. The host-texture cache is not the lever either: counts fall, the host's private memory does not
+
+Section 53's correlation (about 130 KB of host private per live host texture) suggested an explicit
+residency budget. Three arms tried it from the two directions the code has (60 s of world each,
+world+10..85 s):
+
+| arm | live host textures | their bytes | filled from title memory | host private | process private / resident | median fps |
+|---|---|---|---|---|---|---|
+| base | 29,554 | 3,425 MB | 2,816 MB | 11,917 MB | 15,295 / 8,903 MB | 2.3 |
+| `VICTORY_SLOT_EVICT=1` (slot eviction, the memory-stack patch) | 35,566 | 3,924 MB | 3,267 MB | 12,619 MB | 16,008 / 9,036 MB | 2.1 |
+| `VICTORY_SLOT_EVICT=1` + `VICTORY_TEXTURE_SOFT_MB=1024` | 39,680 | 4,147 MB | 3,494 MB | 12,942 MB | 16,328 / 10,911 MB | 2.3 |
+| `VICTORY_TEXTURE_OLD_MS=5000` (new, see below) | 20,086 | 2,888 MB | 2,222 MB | 12,154 MB | 15,533 / 11,560 MB | 2.3 |
+| `VICTORY_TEXTURE_OLD_MS=30000` | 22,128 | 2,959 MB | 2,324 MB | 12,807 MB | 16,220 / 8,780 MB | 2.2 |
+
+- Slot eviction did not evict anything at all on this title: zero textures, zero slots in its own
+  line - its conditions (only slots a draw makes again, none shown by a table lately) never held on
+  the evidence the host had. It stays opt-in and is recorded as not exercised.
+- `VICTORY_TEXTURE_OLD_MS` is new this round: under the host's commit pressure the sweep could only
+  let go copies whose title memory was wholly unmapped (the older rule, to avoid re-uploads). With
+  the switch set, a filled copy whose memory is still mapped may go once it is that many milliseconds
+  idle and unreferenced, re-made from title memory on its next use. It does what it says: the live
+  host textures fell by 7-9 thousand (25-32 %) and the filled bytes by about 500-600 MB.
+- **But the host's private memory did not fall with them** (it moved +237 and +890 MB, inside the
+  run-to-run scatter), and the 5 s setting's working set rose by 2.6 GB: the memory a freed host copy
+  used is not returned to the process in the same run, and the re-made copies and their uploads pull
+  pages in. The switch stays off by default with its numbers recorded; the "about 130 KB a resource"
+  figure of section 53 is real but is not reclaimed by freeing resources inside one run - it is the
+  driver's retained memory, not a cache that drains.
+
+**Where this leaves the attribution.** The copy, mirror, staging, window and host-texture caches are
+each in the 0.3-3.4 GB class and accounted; the 12 GB of host-address private memory does not move
+when any of them is trimmed, which points at the D3D12 driver's own working memory for the title's
+many resources and heaps (about 7,000 placed resources and 30 thousand host textures alive) rather
+than at a cache of ours. The next measurement should be a differential that shrinks the *resource
+population* itself - for example a run that never makes host copies for textures the title never
+samples (`VICTORY_LAZY_TEXTURES`-style eager off already the default; the lazy-twin and placed-texture
+paths are the ones to count by class) - before another trimming policy is written.

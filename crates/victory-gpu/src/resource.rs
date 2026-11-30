@@ -2899,6 +2899,19 @@ fn soft_keep(filled: u64, soft: u64, kept: (u64, u64)) -> (u64, u64) {
     if idle_ms > SOFT_IDLE_MS { (SOFT_IDLE_MS, over) } else { (idle_ms, most.max(over)) }
 }
 
+/// The idle time past which a host copy whose title memory is still mapped may go when the host's
+/// commit is the limit (`VICTORY_TEXTURE_OLD_MS`; 0, the default, keeps the older rule: host pressure
+/// only releases copies whose title memory is wholly unmapped). The bytes are the title's and come
+/// back from it when the texture is used again; what the eviction buys is the live host copy and the
+/// driver-side memory of its resource (about 130 KB a copy at world, section 53), what it costs is the
+/// upload that re-makes it. The figure is the age past which a copy is not worth keeping mapped.
+fn old_mapped_ms() -> u64 {
+    static MS: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+    *MS.get_or_init(|| {
+        std::env::var("VICTORY_TEXTURE_OLD_MS").ok().and_then(|v| v.trim().parse::<u64>().ok()).unwrap_or(0)
+    })
+}
+
 /// Lets go of the host copies of textures the title fills that nothing
 /// names any more: placed textures were never released (one host texture
 /// per address and description ever viewed: 18,639 of them, 2.5 GB, after
@@ -3063,9 +3076,10 @@ pub(crate) fn let_go_idle() {
     static FROM: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
     static WHOLE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     let whole = *WHOLE.get_or_init(|| std::env::var_os("VICTORY_TEXTURE_SWEEP").is_some_and(|v| v == "whole"));
+    let old_ms = old_mapped_ms();
     let part = if most != u64::MAX {
         0
-    } else if flush != 0 || whole || (idle_ms < 60_000 && !unmapped_only) {
+    } else if flush != 0 || whole || old_ms > 0 || (idle_ms < 60_000 && !unmapped_only) {
         usize::MAX
     } else {
         PART
@@ -3089,6 +3103,9 @@ pub(crate) fn let_go_idle() {
         if used == 0 || !fills(&r.desc) || !crate::host::long_ago(used, idle_ms, IDLE_FRAMES) || crate::texture::host_wrote(at) {
             continue;
         }
+        // A copy whose title memory is still mapped goes only past the age the relaxation names;
+        // younger ones keep the older rule (mapped, hot: the card's rule still decides).
+        let old_mapped = old_ms > 0 && crate::host::long_ago(used, old_ms, IDLE_FRAMES);
         if unmapped_only {
             // All of the placed texture's range, not just its first page:
             // a smaller-but-mapped part would be lost with the copy. With
@@ -3099,8 +3116,7 @@ pub(crate) fn let_go_idle() {
                 && footprint(&r.desc).is_some_and(|f| {
                     f.size > 0 && crate::texture::mapped_bytes(r.data().cast_const(), f.size as usize) == 0
                 });
-            if !unmapped {
-                // Mapped, hot: the card's rule still decides when it may go.
+            if !unmapped && !old_mapped {
                 continue;
             }
         }
@@ -3117,7 +3133,7 @@ pub(crate) fn let_go_idle() {
                     && crate::host::references(&host.texture) == 1
             });
             if idle {
-                let pressure_gone = if host_idle.is_some() {
+                let pressure_gone = if host_idle.is_some() && !old_mapped {
                     let Backing::Address(address) = r.backing else { continue };
                     if !r.host.placed.load(Relaxed) || crate::texture::host_wrote(at) {
                         continue;
