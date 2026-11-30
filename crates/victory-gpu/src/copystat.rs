@@ -6,6 +6,10 @@
 use std::collections::HashMap;
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicU64, AtomicU8, Ordering::Relaxed};
+/// Bytes as whole MB, the unit the diagnostics lines print.
+fn mb(bytes: u64) -> u64 {
+    bytes >> 20
+}
 
 /// Counters since the last line.
 pub(crate) enum C {

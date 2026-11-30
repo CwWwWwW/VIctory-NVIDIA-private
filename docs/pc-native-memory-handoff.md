@@ -266,3 +266,16 @@ has its fallback (design section 22), and the decisions replay in unit tests wit
   E_OUTOFMEMORY; available RAM 334 MiB, commit 767 MiB, shared 7183/7183) - system pressure, not the
   class's allocation path; no device removal. Next: a default-run control on the same rested machine
   to price the class at the wall, and the device-loss path.
+
+- Section 37.2: default-run control at the wall (VICTORY_INPLACE off, same rested machine) reached the
+  world, 4-16.7 fps to 3,655 draws, then the same failure family - E_OUTOFMEMORY on a host command
+  list close / state prelude - at committed 21,760 MB, local 7,151/7,111, shared 6,912. The direct
+  run's wall was the same class of failure at 434 MB placed / no failed shared buffers but less RAM
+  left. Conclusion: on this host the wall is the process's total memory, not the class's allocation
+  path; the class is budget-neutral-ish but not a wall-remover, stays opt-in/bounded, and this
+  laptop's numbers must not generalise.
+- Diagnostics feature builds again: fixed the two pre-existing compile errors that kept
+  `--features diagnostics` from compiling (the missing `mb` helper in copystat, and the `timing`
+  local that shadowed `fn timing()` in host::submit). `cargo check --features diagnostics` is
+  clean, so the VICTORY_D3D12_DEBUG=1 build that names device-loss commands can now be made - the
+  next stability step.

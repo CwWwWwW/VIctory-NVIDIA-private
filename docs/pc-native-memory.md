@@ -1464,3 +1464,19 @@ placed more than any earlier run and did it without a failed allocation:
 
 No device removal in this run (an earlier grep of "host GPU failure|device was lost" matched this
 E_OUTOFMEMORY line; the line above is the failure that actually happened).
+
+### 37.2 The control at the wall: the class does not move the wall, and neither does its absence
+
+The default-run control on the same rested machine (launcher configuration, `VICTORY_INPLACE` off)
+reached the world and played - 4-16.7 fps at up to 3,655 draws - then ended in the same failure
+family as the direct run: "a host command list did not close (E_OUTOFMEMORY)", "a host state prelude
+did not record", at committed 21,760 MB, local 7,151/7,111 MB (over the card's budget), shared 6,912
+MB. The direct run (67 windows / 434 MB placed, no failed shared buffers) ended earlier in frames but
+strictly: the same E_OUTOFMEMORY, with available RAM 334 MiB and commit 767 MiB.
+
+So on this host the wall is the process's total memory (21.7 GB committed, card and shared budgets
+both oversubscribed), not the direct class's allocation path: the class neither removes the wall nor
+is its cause - it spends 434 MB of the shared budget that the copies would otherwise use, which is
+the trade the admission of section 37 now bounds but does not change. That is the argument for
+keeping it opt-in and bounded on this machine, and for not generalising this laptop's numbers to
+hosts whose budgets have room for it.
