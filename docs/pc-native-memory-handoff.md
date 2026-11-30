@@ -209,3 +209,14 @@ has its fallback (design section 22), and the decisions replay in unit tests wit
   8 GiB and `VICTORY_CARD_WINDOWS_MB` remains the switch. The earlier "win" was a cutscene/gameplay
   mismatch. Both arms' local budget was at 6,985-7,050 of ~7,100 MB - the card's line is the wall in
   play on this machine.
+
+- Section 33 (docs/pc-native-memory.md): the direct class at a 1 GiB ceiling: one run **device-removed**
+  (0x887A0006, relay fence 4199), the retry reached the world with 62 windows / 402 MB and then ran out
+  of the shared budget (669 failed shared buffers, shared 7,115-7,200 of 7,183, frames 0.6-1.1 fps).
+  Narrow window on this machine (216-293 MB runs, 402 MB collapses); stays opt-in; needs a
+  VICTORY_D3D12_DEBUG=1 build to name the removal's command.
+- Section 34: phase 4 (sparse pre-state) **deferred with a decision record**: its precondition (phase 3,
+  send from title) failed its own measurement (section 23), and without it the mirror is the send
+  source, so sparse pre-state alone is work without a memory win. Revival path: a send that reads title
+  memory without the diff range explosion (by-address one-buffer). Next work: the copies/landings that
+  dominate the preparing frame.

@@ -1304,3 +1304,57 @@ non-change, not as a feature.
 
 The earlier arms' logs are kept (run-wc-on, run-wc-off2 for the cutscene mismatch; run-default-new
 and run-wc-ctl for the controlled comparison).
+
+## 33. The direct class's limits, measured: shared-budget collapse and one device removal
+
+The private route was run twice this round with the ceiling raised to 1 GiB
+(`VICTORY_INPLACE=3`, `VICTORY_INPLACE_MB=1024`, everything else default), to see whether the
+whole-window class scales beyond the 216-293 MB of sections 25/30.
+
+- Attempt 1: reached the world, placed 42 windows / 276 MB, then **the device was removed**
+  (`0x887A0006`, "the GPU is not responding to more commands", relay lost before fence 4199; nothing of
+  ours was running on the card at that moment). This is the failure mode the copy-bridges report's
+  section 9 asked to establish; it had not been seen on the previous direct runs.
+- Attempt 2 (same configuration): reached the world with 62 windows / **402 MB** placed, and then the
+  shared budget ran out: 669 failed shared-buffer allocations, "the PC's shared with the card" at
+  7,115-7,200 MB of 7,183, the card's own at 6,953-6,982 of 7,092-7,136, frame times collapsing to
+  0.6-1.1 fps (one frame's preparing 1,768 ms).
+
+So the class has a narrow window on this machine: at 216-293 MB it runs; at 402 MB the shared budget
+is gone and the frame time collapses; and once the device was removed with it enabled. Neither the
+pinned region heaps nor the direct memory reads are proven safe against the driver here, and the
+class has not shown a frame-time gain in the same gameplay scene (section 32). **It stays behind its
+switches**, no default, and no further investment on this host until a diagnostics build
+(`VICTORY_D3D12_DEBUG=1`) can name the command behind the removal - the class's own copy-bridges
+section 9 requirement stands.
+
+## 34. Decision record: phase 4 (the sparse pre-state) is deferred, not started
+
+The mandate's six questions for the phase-4 storage change, on the evidence the migration has
+gathered since the audit that planned it (docs/research/pre-state-and-one-buffer.md):
+
+1. *Assumption changed*: the dense per-copy CPU side (`Card::staging`/the mirror) would be replaced by
+   a sparse pre-state holding only the 64 KiB pieces a copy declares shader-written, cutting the
+   mirror's 1.6-2.3 GB to the census's 206 MB.
+2. *Why desirable*: it is the only remaining large memory reduction the audit found; it does not
+   spend either GPU budget (sections 31/33 show both are the wall in play).
+3. *New invariant would have been*: the send path reads title memory (phase 3) and writes the
+   reference; the merge's held bytes come from `pre_state.piece(offset)`; the mirror is only the
+   per-copy fallback (H4).
+4. *Dependents*: the send path of phase 3, the merge/landing sites (~15, unchanged in contract), the
+   mirror arena and its ledger, the by-address arenas, the file-mirror switch.
+5. *Failure modes found*: **phase 3's premise failed its own measurement** - the exact word-diff
+   refresh/send cuts bytes 4-5x but multiplies ranges 15-35x (section 23), and the whole-extent
+   alternative costs the 84-94 MB a frame of the 3.1 measurement. Without phase 3 the mirror cannot
+   go: it is the send source. A sparse pre-state that leaves the mirror in place saves the merge's
+   *read* of undeclared bytes (the merge only reads declared pieces anyway) and its *update* traffic -
+   bytes the dense mirror still produces for the send - so it is work without a memory win.
+6. *How a revival would be verified*: a send path that reads title memory without the diff's range
+   explosion (for instance the by-address arenas' one-buffer design, where the GPU side already is
+   the title's memory) would make the mirror unnecessary; then the S2/S3 A/B in the audit applies as
+   written (sparse vs full pre-state, picture identical, no device removal, frame line and ledger).
+
+Until then phase 4 is deferred, the S0/S1 seam and the audit stay as the record, and the migration's
+next work is on the paths that are measured to matter: the copies and landings that dominate the
+preparing frame (section 29/32's numbers), not the storage of a mirror that is file-backed already
+on a small host.
