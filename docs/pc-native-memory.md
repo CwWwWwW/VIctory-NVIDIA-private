@@ -690,3 +690,69 @@ Decision record on the mandate's six questions, for two admissions changed toget
    copy's CPU mirror is file-backed"), and the screenshot kept (shot9.png) is the title's opening
    scene rendering correctly. The earlier device removal of the same defaults is recorded above as an
    open risk, not hidden.
+
+## 21. D1 design: the copies carry a single host buffer (migration plan and its audit)
+
+Decision record on the mandate's six questions for the migration the earlier sections lead to: a
+copy in the card's memory keeps no persistent CPU mirror. This section is the plan and the audit,
+not the implementation; the phases below are the implementation, and each one lands complete.
+
+1. *Assumption changed*: every two-sided copy keeps a full-size CPU mirror (`Card::staging`, what
+   `Shadow::data` maps). The mirror is written from title memory as the title writes, sent from at
+   every submission, and is the byte-level reference the copy-back compares a shader's writes
+   against.
+2. *Why undesirable*: the mirror is the last copy bridge in the layer's hot path. On the 16 GB
+   laptop's healthy default run the frame line reads "copies 14.7-20.2 ms, 40-42 MB" of a 69 ms
+   frame - 21-29% of the frame is CPU copying between title memory, the mirrors and the merges -
+   while the sends are 22.2 MB a frame in 19,667 ranges and the compare finds 5,569 pieces of which
+   321 are fetched. The mirrors themselves are file pages now on a small host (section 18), so the
+   saving is not commit but that time, and the code paths the mirror forces (refresh, merge,
+   snapshots, upcheck special cases) are the most intricate in `shadow.rs`.
+3. *New invariant*: title memory is the single CPU-side source of truth. What must cross to the
+   card is taken from title memory into the submission's own memory when the submission is
+   prepared (as `host/send.rs` already does with the mirror's bytes today), and what comes back is
+   merged with a pre-state that exists only while the submission that needs it is in flight: the
+   declared ranges' bytes, copied on the card into a transient buffer before the lists run, so the
+   byte-by-byte merge of `card_merge`/`land_card` has its reference without a per-copy mirror.
+   Copies with no declared writes need no pre-state at all.
+4. *Dependents* (from the code audit of `shadow.rs`, mirror uses by class):
+   - *sends (A)*: `Shadow::take`/`take_landed`/`copy`/`placed_copy` (refresh destinations),
+     `merge_under_writes`' carded branch, `host/send::take` (send.rs:381, 389), `host.rs:7185`'s
+     fallback upload;
+   - *copy-back (C)*: `card_merge` (shadow.rs:7396-7434), `card_merge_relay` (7469-7494),
+     `land_card` (7606), and the hash compare that picks the pieces;
+   - *rare CPU reads (B)*: `card_held` and the upcheck (diagnostics), `refresh_check`, `stale_pages`,
+     `same_bytes`, `merge_under_writes`;
+   - `CardCpu`/`Card::staging` and the mirror accounting (`MIRROR_SHARED_BYTES`, `MIRROR_FILE_BYTES`,
+     section 11 and 18's arena) go away when the last phase lands; the ledger keeps the copy classes
+     it already counts.
+5. *Failure modes and trade-offs*: the pre-state is per submission, so its cost is the declared
+   ranges of the submissions in flight, not the copies' size - measured 5,569 pieces compared a
+   frame and 321 fetched, so the transient buffer is small beside the mirrors today. The sends
+   become whole write-watched ranges read from title memory (22.2 MB in 19,667 ranges as measured);
+   the word-level diff that mirrors today allow was for the PCIe bytes, and it is replaced by a page
+   journal only if the measured traffic justifies it. Ordering rules stay the layer's own
+   (`sent`/`dirty`/flights, section 4 of the audit): a byte the title wrote after a send must not go
+   up behind it, and a byte a flight wrote must not come down over it. If a phase cannot keep those
+   rules it does not land. The risk is a visual regression found only in play (the earlier phases
+   of this branch's history show how easy a copy-back bug is to miss); hence the phases are small
+   and each is A/B-able against the previous commit.
+6. *Verification*: the pure parts (pre-state sizes, the piece merge without a mirror, the send
+   range choice) get unit tests; the WARP tests that already drive copies through a device
+   (`shadow::*_tests`, `host::card_steps`) get a no-mirror variant; and each phase runs the title
+   with the auto-start harness and compares frames, the ledger and the screenshot against the
+   commit before it, as sections 9-20 did.
+
+Phases, each a commit of its own:
+
+1. *Pre-state on the card*: the declared ranges' bytes are copied into a transient per-submission
+   buffer before the lists run; the merge paths take their reference from it. The mirror stays for
+   sends (so nothing user-visible changes), which makes this phase's failure modes local and
+   testable.
+2. *Sends from title memory*: refresh/`take` no longer write a mirror; what a submission sends is
+   read from title memory at prepare time (the page ranges the write watch keeps), with the
+   ordering rules above; the mirror's byte source disappears from the send path.
+3. *One host buffer*: with sends and the merge reference off the mirror, `Card::staging` and the
+   file arena of sections 11/18 are removed, `Shadow::data` for a carded copy is null (the audit's
+   list of places that must handle it, above), the upcheck skips carded copies or reads them from
+   the card, and the ledger reports the class without the mirror line.
