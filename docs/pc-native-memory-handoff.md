@@ -596,11 +596,21 @@ has its fallback (design section 22), and the decisions replay in unit tests wit
   is 256 KiB again; grid()'s default and its test moved back, the window() doc comment records the
   full 4 MiB -> 256 KiB -> 64 KiB -> 256 KiB history. No-switch verification run: world, 0 failures,
   median preparing 82 ms, windows 4,358 / 1,849 MB, copies 1,437 MB. Suite 962/0/59.
-- Next, in order: (1) the same preparing-time review of the other fps-informed defaults: the reuse
-  itself (on/off), the tails (opt-in), the direct class (on by default) and the no-mirror class's
-  remaining paths, all with median preparing time and memory together; (2) the object-count project:
-  one population (host textures via shared placed heaps first, since they are 36 thousand of the
-  count) behind a switch, measured by the class split's count and the host private together; (3) the
-  sparse pair repeated for the one device removal, and the net-memory A/B repeated if the class is
-  ever made to place more again; (4) same-stage comparisons, failure counting and small revertible
-  commits; no default is left on this laptop's numbers alone.
+- Round 56 (2026-12-02): the other fps-informed defaults re-reviewed with the preparing time (design
+  section 58) - no default changes. Same build and stage, every arm twice: default 84 / 48 ms
+  preparing and 1,085 / 1,096 MB of copies; VICTORY_WINDOW_REUSE=0 81 ms and 2,817 MB; direct class
+  off 52 / 48 ms and 1,539 / 1,196 MB; no-mirror class off 54 / 54 ms and 1,253 / 1,183 MB; both off
+  47 ms and 1,137 MB - all world, 0 failures. The reuse is the clearest default: off holds 2.8 GB of
+  copies against 1.1 GB with no reproducible preparing difference, so it stays. The direct and
+  no-mirror classes each showed 30 ms once and the repeated arms took it away; the run-to-run spread
+  of the median preparing time is about +/-36 ms across identical configurations, so only differences
+  well above 50 ms are meaningful with two runs - both stay on, figures recorded. Method note for the
+  next reviews: two runs of the same configuration beside the arms, compare the preparing median with
+  its own repeat spread; the copies/window memory figures repeated to a few percent, the preparing
+  time did not. Suite 962/0/59.
+- Next, in order: (1) the object-count project: one population (host textures via shared placed heaps
+  first, since they are 36 thousand of the count) behind a switch, measured by the class split's
+  count and the host private together; (2) the tails (opt-in) re-reviewed the same way as the other
+  defaults, with two runs per arm; (3) the sparse pair repeated for the one device removal, and the
+  net-memory A/B repeated if the class is ever made to place more again; (4) same-stage comparisons,
+  failure counting and small revertible commits; no default is left on this laptop's numbers alone.

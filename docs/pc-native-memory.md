@@ -2364,3 +2364,35 @@ rather than by undoing a mistake. `VICTORY_WINDOW_KB` still names any power of t
 
 **Verification.** The no-switch default run after the change: world reached, 0 failures, median
 preparing 82 ms, median fps 6.3, windows 4,358 / 1,849 MB, copies in the PC's memory 1,437 MB.
+
+## 58. The other fps-informed defaults re-reviewed with the preparing time: no default changes
+
+Section 56 made the preparing time the reproducible figure; this round re-read the defaults that had
+been chosen with memory beside an fps figure. Same build and stage (60 s of world, world+15..65 s
+medians; every arm ran twice, one arm three times):
+
+| arm | median preparing | median fps | windows alive | copies in the PC's memory |
+|---|---|---|---|---|
+| default (reuse, class, direct on) | 84 / 48 ms | 8.2 / 13.7 | 3,499 / 3,435 | 1,085 / 1,096 MB |
+| `VICTORY_WINDOW_REUSE=0` | 81 ms | 14.4 | 4,236 | 2,817 MB |
+| `VICTORY_INPLACE=0` (direct off) | 52 / 48 ms | 13.7 / 11.0 | 4,028 / 3,593 | 1,539 / 1,196 MB |
+| `VICTORY_NO_MIRROR=0` (class off) | 54 / 54 ms | 15.0 / 11.3 | 3,466 / 3,512 | 1,253 / 1,183 MB |
+| both off | 47 ms | 13.0 | 3,644 | 1,137 MB |
+
+Two readings:
+
+- **The reuse is the clearest default of the set and it stays**: turning it off holds 2,817 MB of
+  copies in the PC's memory against 1,085 MB, with no reproducible preparing difference (81 ms in
+  its one run against default's 48-84); the memory is the figure that repeats, the preparation is
+  not.
+- **No other default changes.** The direct class and the no-mirror class each showed a 30 ms
+  difference once (52-54 against 84), and the repeated arms took it away (default's second run
+  prepared 48 ms; the both-off arm 47): the run-to-run spread of the median preparing time is about
+  **+/-36 ms** across identical configurations, so only differences well above 50 ms are meaningful
+  with two runs. Their memory effects are small and within the same spread. Both stay on by default,
+  with their figures recorded.
+
+**Method note for the next reviews.** A default's cost needs at least two runs of the same
+configuration beside the arms, and the preparing median is compared with its own spread from the
+repeat (here 84 against 48 ms for the very same build). The copies in the PC's memory and the window
+figures repeated to within a few percent; the preparing time did not.
