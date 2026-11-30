@@ -57,10 +57,13 @@ acceptance tests stay unmodified and the change is A/B-able without risking corr
    3,682 copies ever declaring shader writes, 4,918 pieces, 206 MB over the run (12.1 % of the copies'
    1,621 MB) - the sparse holder's worst case, and the transient holder is 21.7 MB in flight. The
    counters are in the tree beside `declared_stats` (shadow::pre_state_census);
-2. S1 `PreState` seam: a `piece()`/`put()`/`take()` API over the dense mirror, no behaviour change,
-   the merge reaches its reference through it; suite and A/B baseline;
-3. S2 the sparse holder behind `VICTORY_PRE_STATE`, with the dense fallback per copy; unit and WARP
-   tests that the merge's rule is unchanged; then the title A/B;
+2. S1 `PreState` seam (done, 2026-11-30): the merge's reference is behind `PreState` (dense today,
+   `bytes_mut`/`ptr`/`write`/`base`; `merge_under_writes`, `card_merge`, `card_merge_relay`,
+   `land_card`, `placed_copy` read it, `Shadow::data` is no longer touched by merge code), with the
+   `shadow::pre_state_tests` harness (dense holder bytes; the three-way rule through the seam); no
+   behaviour change, suite 951/0/57;
+3. S2 (next) the sparse holder behind `VICTORY_PRE_STATE`, with the dense fallback per copy; unit and
+   WARP tests that the merge's rule is unchanged; then the title A/B;
 4. S3 the default flip (one-commit rollback), S4 deletion of the dense mirror where the holder
    covers it, then phase 3 (sends from title memory) and the by-address arenas' mirror removal,
    which need no pre-state at all.

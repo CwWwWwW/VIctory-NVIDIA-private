@@ -36,6 +36,9 @@ pub(crate) struct Shadow {
     width: std::sync::OnceLock<u64>,
     pub(crate) buffer: ID3D12Resource,
     data: *mut u8,
+    /// The bytes the merge compares a fetched card byte against (see [`PreState`]): the copy's
+    /// CPU-side reference. Dense today; the store is behind this seam.
+    pre_state: PreState,
     gpu: u64,
     /// Where the title buffer starts and how long it is.
     start: u64,
@@ -474,6 +477,64 @@ fn buffer_sides(size: u64, make_card: fn(u64) -> Option<ID3D12Resource>, counted
     }
     let (buffer, data) = host.shared_buffer(size)?;
     Some((buffer, data, None))
+}
+
+/// Where a carded copy keeps the bytes the merge compares a fetched card byte against: the state
+/// the copy sent, which the card's side held when the flight's shaders started
+/// (docs/pc-native-memory.md section 21). Today dense - the whole copy, `Card::staging`, the bytes
+/// `Shadow::data` maps. The seam exists so a sparse holder (only the 64 KiB pieces a copy ever
+/// declares shader-written) can replace the storage without moving the merge
+/// (docs/research/pre-state-and-one-buffer.md, S1/S2).
+struct PreState {
+    /// The dense reference: `len` bytes of ours. (The sparse holder adds pieces here.)
+    dense: *mut u8,
+    len: usize,
+}
+
+impl PreState {
+    fn dense(dense: *mut u8, len: u64) -> PreState {
+        PreState { dense, len: usize::try_from(len).unwrap_or(usize::MAX) }
+    }
+
+    /// The dense storage's first byte: the whole copy's reference.
+    fn base(&self) -> *mut u8 {
+        self.dense
+    }
+
+    /// The bytes at offsets `[at, at + n)` of the copy.
+    #[allow(dead_code)] // (the tests' reader; the dense merge only stores through `bytes_mut`)
+    fn bytes(&self, at: usize, n: usize) -> &[u8] {
+        debug_assert!(at.saturating_add(n) <= self.len, "pre-state {at}+{n} of {}", self.len);
+        // SAFETY: inside the dense reference (the caller's bounds, debug-checked above).
+        unsafe { std::slice::from_raw_parts(self.dense.add(at).cast_const(), n) }
+    }
+
+    /// The same, writable.
+    fn bytes_mut(&self, at: usize, n: usize) -> &mut [u8] {
+        debug_assert!(at.saturating_add(n) <= self.len, "pre-state {at}+{n} of {}", self.len);
+        // SAFETY: inside the dense reference (the caller's bounds, debug-checked above); the
+        // caller's locks keep what else writes it out (the merge code's arguments, as before).
+        unsafe { std::slice::from_raw_parts_mut(self.dense.add(at), n) }
+    }
+
+    /// The pointer the landing writes the merged bytes through.
+    fn ptr(&self, at: usize) -> *mut u8 {
+        debug_assert!(at <= self.len, "pre-state offset {at} of {}", self.len);
+        // SAFETY: inside the dense reference (debug-checked above).
+        unsafe { self.dense.add(at) }
+    }
+
+    /// Puts `bytes` at `at` (inside the reference).
+    fn write(&self, at: usize, bytes: &[u8]) {
+        debug_assert!(at.saturating_add(bytes.len()) <= self.len, "pre-state write {at}+{} of {}", bytes.len(), self.len);
+        // SAFETY: inside the dense reference (debug-checked above).
+        unsafe { std::ptr::copy_nonoverlapping(bytes.as_ptr(), self.dense.add(at), bytes.len()) }
+    }
+
+    #[allow(dead_code)] // (the tests and the sparse holder of S2)
+    fn len(&self) -> usize {
+        self.len
+    }
 }
 
 /// What a copy in the card's memory ([`cards`]) has beside the buffer
@@ -5752,6 +5813,7 @@ impl Shadow {
             width: Default::default(),
             buffer,
             data,
+            pre_state: PreState::dense(data, len),
             gpu,
             start,
             len,
@@ -6495,7 +6557,7 @@ impl Shadow {
             let merging = self.merging.write().unwrap_or_else(|e| e.into_inner());
             let mut before = self.before.lock().unwrap_or_else(|e| e.into_inner());
             let held = if self.card.is_some() {
-                self.data as usize
+                self.pre_state.base() as usize
             } else {
                 before.as_mut().map_or(0, |snapshot| snapshot.as_mut_ptr() as usize)
             };
@@ -7339,7 +7401,7 @@ impl Shadow {
         if self.card.is_some() {
             // SAFETY: inside the mapping of the CPU's side, in a range no
             // refresh writes; the lock keeps the landing out.
-            unsafe { std::ptr::copy_nonoverlapping(bytes.as_ptr(), self.data.add(from), bytes.len()) };
+            self.pre_state.write(from, bytes);
         } else if let Some(snapshot) = self.before.lock().unwrap_or_else(|e| e.into_inner()).as_mut() {
             // SAFETY: the snapshot's allocation holds the copy's length.
             unsafe { std::ptr::copy_nonoverlapping(bytes.as_ptr(), snapshot.as_mut_ptr().add(from), bytes.len()) };
@@ -7524,7 +7586,7 @@ impl Shadow {
         }
         // SAFETY: inside the mapping (checked above); only the submitting
         // thread writes it.
-        let old = unsafe { std::slice::from_raw_parts_mut(self.data.add(at), gpu.len()) };
+        let old = self.pre_state.bytes_mut(at, gpu.len());
         let Some(first) = first_difference(gpu, old) else {
             return 0;
         };
@@ -7597,7 +7659,7 @@ impl Shadow {
         // range declared and not done with, which no refresh writes; what
         // does write it (the title's bytes put in under shader writes)
         // holds the lock held here.
-        let held = unsafe { std::slice::from_raw_parts_mut(self.data.add(at), gpu.len()) };
+        let held = self.pre_state.bytes_mut(at, gpu.len());
         let Some(first) = first_difference(gpu, held) else {
             return 0;
         };
@@ -7734,7 +7796,7 @@ impl Shadow {
             // Where title memory is not mapped the CPU's side keeps what
             // the card wrote, as before.
             let merged =
-                unsafe { crate::land::piece(self.start as usize + lo, now as *const u8, self.data.add(lo), slice, true, notes, self) };
+                unsafe { crate::land::piece(self.start as usize + lo, now as *const u8, self.pre_state.ptr(lo), slice, true, notes, self) };
             self.walls_merged(hi - lo, merged as usize);
             if merged > 0 {
                 self.check_gpu_ro_merge(self.start as usize + lo, hi - lo, "land_card");
@@ -10540,6 +10602,89 @@ mod declared_tests {
         // A bitset for a longer copy keeps the bits it already has.
         assert_eq!(note_pieces(&mut bits, 2, [(64, 64)].into_iter()), (1, 64));
         assert_eq!(bits, [0b1111, 0b1, 0, 0]);
+    }
+}
+
+#[cfg(test)]
+mod pre_state_tests {
+    use super::{PIECE, PreState};
+    use windows_sys::Win32::System::Memory::{MEM_COMMIT, MEM_RELEASE, MEM_RESERVE, PAGE_READWRITE, VirtualAlloc, VirtualFree};
+
+    /// A page of our own, as title memory would be (the merge reads and writes it by address;
+    /// nothing of the write watch is needed for the three-way rule).
+    struct Pages(*mut u8);
+
+    impl Pages {
+        fn new(len: usize) -> Pages {
+            // SAFETY: plain allocation of our own.
+            let at = unsafe { VirtualAlloc(std::ptr::null(), len, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE) };
+            assert!(!at.is_null());
+            Pages(at.cast())
+        }
+    }
+
+    impl Drop for Pages {
+        fn drop(&mut self) {
+            // SAFETY: our allocation.
+            unsafe { VirtualFree(self.0.cast(), 0, MEM_RELEASE) };
+        }
+    }
+
+    /// A dense holder's bytes are the copy's, its base is its first byte, and its writes land.
+    #[test]
+    fn the_dense_holder_is_the_copies_bytes() {
+        let mut cells = vec![0u8; 3 * PIECE];
+        let holder = PreState::dense(cells.as_mut_ptr(), cells.len() as u64);
+        assert_eq!(holder.len(), cells.len());
+        assert_eq!(holder.base(), cells.as_mut_ptr());
+        let data: Vec<u8> = (0..1000).map(|i| (i * 7 + 3) as u8).collect();
+        holder.write(123, &data);
+        assert_eq!(&cells[123..1123], &data[..]);
+        assert_eq!(holder.bytes(123, 1000), &data[..]);
+        holder.bytes_mut(123, 10)[0] ^= 0xFF;
+        assert_eq!(cells[123], data[0] ^ 0xFF);
+        assert_eq!(unsafe { *holder.ptr(5) }, 0);
+    }
+
+    /// The merge through the seam is still the three-way rule: a fetched byte the reference says
+    /// the card changed goes in, one it did not leaves the title's current byte, and the reference
+    /// ends as the card holds. (The sparse holder of S2 runs the same check.)
+    #[test]
+    fn the_merge_reads_its_reference_through_the_holder() {
+        assert!(crate::safecopy::on());
+        let title = Pages::new(PIECE);
+        let mut seed = 0x9e37_79b9_7f4a_7c15u64;
+        let mut random = || {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            (seed >> 8) as usize
+        };
+        for round in 0..300usize {
+            let len = 1 + random() % 4096;
+            let sent: Vec<u8> = (0..len).map(|_| random() as u8).collect();
+            let mut card = sent.clone();
+            let mut title_now = sent.clone();
+            for _ in 0..random() % 12 {
+                card[random() % len] = random() as u8;
+            }
+            for _ in 0..random() % 12 {
+                title_now[random() % len] = random() as u8;
+            }
+            // SAFETY: the title page, `len` bytes of it.
+            unsafe { std::ptr::copy_nonoverlapping(title_now.as_ptr(), title.0, len) };
+            let mut cells = vec![0u8; len];
+            let holder = PreState::dense(cells.as_mut_ptr(), cells.len() as u64);
+            holder.write(0, &sent);
+            // SAFETY: the title page; vectors of `len` bytes; the holder's memory.
+            let merged = unsafe { crate::safecopy::merge(title.0, card.as_ptr(), holder.ptr(0), len, false) };
+            assert!(merged.there, "round {round}");
+            for i in 0..len {
+                let expect_title = if card[i] != sent[i] { card[i] } else { title_now[i] };
+                assert_eq!(unsafe { *title.0.add(i) }, expect_title, "round {round}: byte {i}");
+                assert_eq!(cells[i], card[i], "round {round}: the holder takes what the card holds");
+            }
+        }
     }
 }
 

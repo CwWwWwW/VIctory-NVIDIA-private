@@ -809,10 +809,15 @@ Phases, each a commit of its own:
 
 1. *Take-mode merge* - **withdrawn (2026-11-30)**. It was implemented, A/B-tested, and removed with
    the negative result above; the branch history has it at de84575..6cb837b.
-2. *Pre-state budget and decision* (next): measure the declared shader-write ranges a frame (their
-   union, their overlap, their share of the copies) and the fetched-piece footprint, decide between
-   the transient per-submission pre-state and the sparse one with a written decision record, and add
-   the unit/WARP tests for the chosen holder of the pre-state - no behaviour change.
+2. *Pre-state budget and decision*: measured (the two runs above) and decided - the sparse
+   persistent holder first (S2 below), the transient one next, the GPU snapshot with an exact
+   per-dword mask as the true single-buffer target. **S1 landed**: the merge's reference is behind a
+   `PreState` seam (dense today, exactly the bytes it read before; `pre_state.bytes_mut`/`ptr`/
+   `write`/`base` replace the merge code's `Shadow::data` reads: `merge_under_writes`,
+   `card_merge`, `card_merge_relay`, `land_card`, `placed_copy`), with a unit test that the merge's
+   three-way rule runs unchanged through it. Next: S2, the sparse holder behind `VICTORY_PRE_STATE`
+   (pieces created at first declaration, file-backed arena, dense per-copy fallback), then the
+   title A/B; the staged plan is docs/research/pre-state-and-one-buffer.md section 5.
 3. *Sends from title memory*: refresh/`take` no longer write a mirror; what a submission sends is read
    from title memory at prepare time (the write-watch ranges), with the ordering rules; the mirror's
    byte source disappears from the send path. (Unchanged by the negative result: the send path needs
