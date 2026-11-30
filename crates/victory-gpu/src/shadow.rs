@@ -186,14 +186,20 @@ static MIRROR_ARENA: std::sync::OnceLock<Option<Mutex<MirrorArena>>> = std::sync
 // thread; the mirrors they hold are handed to one copy each.
 unsafe impl Send for MirrorArena {}
 
-/// The arena, made on first use from VICTORY_MIRROR_FILE_MB (0 or unset: none; the stock
-/// D3D12 system-memory mirror as before). VICTORY_MIRROR_FILE_DIR names the folder, the
+/// The arena, made on first use from [`mirror_budget_mb`]: a file's pages for the two-sided copies'
+/// CPU mirrors, by default on a host of 20 GB of RAM or less (the stock D3D12 system-memory mirror
+/// on a larger one, which has the commit to keep it). VICTORY_MIRROR_FILE_DIR names the folder, the
 /// process's temp folder by default.
 fn mirror_arena() -> Option<&'static Mutex<MirrorArena>> {
     MIRROR_ARENA
         .get_or_init(|| {
-            let mb = std::env::var("VICTORY_MIRROR_FILE_MB").ok().and_then(|v| v.trim().parse::<u64>().ok()).unwrap_or(0);
-            if mb == 0 {
+            let asked = std::env::var_os("VICTORY_MIRROR_FILE_MB");
+            let ram = crate::residency::memory_status().map(|m| m.ullTotalPhys as u64);
+            let mb = mirror_budget_mb(asked.as_deref(), ram);
+            // A test run is not a host: a six-gigabyte sparse file made for every test binary
+            // would only make the tests about copies slower and stranger. The file mirrors are
+            // tested where they are asked for by name.
+            if mb == 0 || (cfg!(test) && asked.is_none()) {
                 return None;
             }
             let size = mb.saturating_mul(1 << 20).next_multiple_of(MIRROR_PAGE);
@@ -202,7 +208,8 @@ fn mirror_arena() -> Option<&'static Mutex<MirrorArena>> {
                     MIRROR_FILE_CAPACITY.store(size, Ordering::Relaxed);
                     tracing::info!(
                         mb = size >> 20,
-                        "a two-sided copy's CPU mirror is file-backed (VICTORY_MIRROR_FILE_MB): its pages are the file cache, not commit"
+                        ram_mb = ram.map_or(0, |r| r >> 20),
+                        "a two-sided copy's CPU mirror is file-backed (VICTORY_MIRROR_FILE_MB; on by default on a small host): its pages are the file cache, not commit"
                     );
                     Some(Mutex::new(arena))
                 }
@@ -216,6 +223,44 @@ fn mirror_arena() -> Option<&'static Mutex<MirrorArena>> {
             }
         })
         .as_ref()
+}
+
+
+/// How many MB of file pages the two-sided copies' CPU mirrors may use: `VICTORY_MIRROR_FILE_MB`
+/// when named (0: the stock D3D12 system-memory mirrors); else 6144 MB on a host of 20 GB of RAM or
+/// less and 0 on a larger one. A two-sided copy is committed three times - title pages, CPU mirror,
+/// card side - and the mirror is the one that is only ever written and read by the CPU, so on the
+/// small hosts whose commit is what the driver's compiles need its pages are the file cache, not
+/// commit (sections 11 and 18 of docs/pc-native-memory.md). A larger host has the commit to keep
+/// the stock mirror, which is faster than a file's pages.
+fn mirror_budget_mb(asked: Option<&std::ffi::OsStr>, ram: Option<u64>) -> u64 {
+    if let Some(asked) = asked {
+        return asked.to_str().and_then(|v| v.trim().parse::<u64>().ok()).unwrap_or(0);
+    }
+    match ram {
+        Some(ram) if ram <= 20 << 30 => 6144,
+        _ => 0,
+    }
+}
+
+#[cfg(test)]
+mod mirror_budget_tests {
+    use super::mirror_budget_mb;
+    use std::ffi::OsStr;
+
+    #[test]
+    fn the_mirror_budget_is_the_switch_else_six_gigabytes_on_a_small_host() {
+        let small = Some(16 << 30);
+        let large = Some(64 << 30);
+        assert_eq!(mirror_budget_mb(None, small), 6144, "a small host's mirrors are file pages by default");
+        assert_eq!(mirror_budget_mb(None, large), 0, "a large host keeps the stock mirrors");
+        assert_eq!(mirror_budget_mb(None, None), 0, "an unknown host keeps the stock mirrors");
+        assert_eq!(mirror_budget_mb(Some(OsStr::new("0")), small), 0, "the switch turns it off");
+        assert_eq!(mirror_budget_mb(Some(OsStr::new("2048")), large), 2048, "and sets its size anywhere");
+        assert_eq!(mirror_budget_mb(Some(OsStr::new("not a number")), small), 0, "a value that is not a number is the stock mirror");
+        assert_eq!(mirror_budget_mb(None, Some(20 << 30)), 6144, "20 GB is still a small host");
+        assert_eq!(mirror_budget_mb(None, Some((20 << 30) + 1)), 0);
+    }
 }
 
 fn mirror_arena_make(size: u64) -> Option<MirrorArena> {

@@ -315,7 +315,8 @@ a step of the migration, not its destination: when D1 lands the mirror is gone a
    compiles then wait on commit and the game died in the opening cutscene with a Rust allocator OOM
    (8 MB) once the check was bypassed. A mirror is written and read every frame, but it is the PC's
    *commit* that the compiles need, and a file's pages are the system's cache, not commit.
-3. *New invariant*: with VICTORY_MIRROR_FILE_MB>0, a two-sided copy's mirror is a 64 KiB-aligned range
+3. *New invariant*: with VICTORY_MIRROR_FILE_MB>0 (on by default on a small host since section 18),
+   a two-sided copy's mirror is a 64 KiB-aligned range
    of one sparse file in the process's temporary folder (VICTORY_MIRROR_FILE_DIR overrides), mapped
    with FILE_MAP_READ|FILE_MAP_WRITE and returned to the arena when the copy goes. The copy's contents,
    ordering, sends, compare and copy-back are untouched: the mirror is the same bytes, elsewhere. The
@@ -585,3 +586,63 @@ pagefile, the process at 12.8 GB private and the census at 4.7 GB host private -
 switches had loaded and run minutes earlier. Nothing in this change runs differently for a play
 run (the launcher had already set the switch), so the exhaustion is recorded as unexplained rather
 than attributed: the next runs look at the commit limit and the pagefile before the title starts.
+
+## 18. Step M5: the CPU mirrors live in file pages by default on a small host
+
+Decision record on the mandate's six questions, for the small-host default of VICTORY_MIRROR_FILE_MB.
+
+1. *Assumption changed*: the two-sided copies' CPU mirrors are file pages only when the operator
+   sets VICTORY_MIRROR_FILE_MB (section 11). On the hosts that need it most - the 16 GB machines
+   whose commit is what the driver's compiles run out of - nothing asked for it unless the run was
+   tuned by hand.
+2. *Why undesirable*: a two-sided copy is committed three times: title pages, the CPU mirror, and
+   the card-side resource. The mirror is only ever written and read by the CPU, never by the GPU,
+   so its pages do not have to be commit at all; on this machine the measured run of section 11
+   kept 800-980 MB of mirrors alive in file pages with no refusal, while the stock mirrors are
+   D3D12 system-memory buffers of the same size in commit. On a 64 GB host the trade goes the other
+   way (a file's pages are slower than the stock buffer, and there is commit to spare), so the
+   default differs by host.
+3. *New invariant*: [`mirror_budget_mb`](crates/victory-gpu/src/shadow.rs) resolves the arena's
+   size as: VICTORY_MIRROR_FILE_MB when named (0: the stock mirrors; a value that is not a number
+   is the stock mirrors); else 6144 MB on a host of 20 GB of RAM or less, and 0 on a larger one or
+   an unknown one. The arena is made on the first two-sided copy that needs a mirror, the file is
+   delete-on-close, and a copy the arena cannot hold falls back to the stock mirror, counted in the
+   ledger as before. A test build keeps the stock mirrors unless the switch names the file: a test
+   binary must not make a six-gigabyte sparse file to run its copies' tests.
+4. *Dependents*: nothing but the default: the arena, the budget and the copies' path are the ones
+   section 11 describes, and the ledger line is unchanged. A unit test covers the resolution
+   (switch, boundary at 20 GB, unknown host, a value that is not a number).
+5. *Failure modes*: the same as section 11's - no file, a full temp volume, an arena that is full
+   (the stock mirror is made, per copy, counted); the file pages are cache, so a flooded cache
+   costs file I/O, not correctness. The size is a budget, not a reservation: only the ranges copies
+   hold are ever touched. A larger host is unaffected.
+6. *Verification*: the resolution's unit test passes; `cargo test -p victory-gpu --lib` passes with
+   the change; the game run of section 11 measured the class working (797-860 MB of mirrors live
+   in file pages, 0 allocations refused, the world reached and the credits sequence rendered); and
+   the default only changes runs on a host of 20 GB or less, where the measured evidence says the
+   commit saved is worth the file's pages.
+
+Note: the record of section 11 stands for the mechanism itself; the default is what this section
+changes. The next game runs on this machine need the environment restored first (section 19).
+
+## 19. Environment note: the test machine's commit is held by something outside the processes
+
+Not an architecture change: a measurement that the next runs depend on, kept here because it
+decides whether a title run can be made at all.
+
+On 2026-11-30 after several runs, `GetPerformanceInfo` reported a commit total of 27,733 MB against
+a limit of 33,806 MB (a 41,167 MB peak), while the sum of every process's private bytes was
+4,428 MB and the kernel's pools were 1,192 MB: about 22 GB of the commit charge is held by neither a
+process nor a kernel pool (pagefile-backed sections owned outside any process are the remaining
+kind). Nothing in the title's or the layer's accounting explains it, and it does not go away when
+the game processes end; the title now cannot allocate its own 15 GB and every run stops at its boot
+screen with pipeline creations failing 0x8007000e. The likely origin is the repeated GPU device
+removals of the earlier runs (the card's driver holding system-memory sections after a reset); a
+restart is the only way to find out and to restore the machine, and it is not done from inside this
+session because it would end it.
+
+Work done meanwhile: the memory scripts the next runs use no longer go through WMI/CIM, which began
+to hang on this machine - `memstat.ps1` (GlobalMemoryStatusEx), `perfinfo.ps1` (psapi's
+GetPerformanceInfo: commit total/limit/peak and the kernel's pools), `prepare-commit.ps1` (grows the
+system-managed pagefile by committing and releasing memory) and `commit-monitor2.ps1` (the 5-second
+samples). With them a run can be checked for commit headroom before it starts.
