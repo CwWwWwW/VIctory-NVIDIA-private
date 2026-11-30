@@ -307,10 +307,27 @@ has its fallback (design section 22), and the decisions replay in unit tests wit
   tree 954/2 where both failures (host::card_steps::places_written_after_sending_are_learned and
   pipeline::make::tests::a_pipeline_made_ready_is_the_one_the_title_gets) pass alone afterwards - the
   repo's known load-sensitive flakes, not the change.
-- Next, in order: (1) raise the sparse mirror reserve (6144 to 8192/12288 MB) and A/B it in the same
-  stage (handed-out, allocation, frame time, failure counts; on disc it costs only what is written);
-  (2) no-mirror-until-declared class behind an opt-in switch: differential tests (two sends, then a
-  declaration, then a merge against the dense-mirror oracle), Shadow state, sends reading title
-  memory for the class, promotion from the last send's bytes (card readback fallback); (3) keep the
-  same-stage comparison, failure counting and small revertible commits; do not generalise this
-  laptop's numbers to other hosts and do not change a default on an unmeasured trade.
+- Round 36 (2026-11-30, after the handoff first written): the sparse reserve is raised to 12288 MB
+  behind a disk-aware resolver (design section 41). `mirror_budget_mb` now takes the free space of
+  the volume holding the mirror file: half of what it has above 4 GiB, at most 12288 MB, at least
+  1024 MB, and the measured 6144 MB when the volume cannot be read; an explicit
+  `VICTORY_MIRROR_FILE_MB` still wins literally. The A/B, two runs back to back at the same stage,
+  the mirror file sampled every 3 s: 6144 MB reserve -> 995 MB mirrors alive/handed out, file
+  allocation 995.4 MB at the end, 15.17 fps (23 samples), copies 18.3 ms / 54.8 MB a frame, 0
+  failures; 12288 MB reserve -> 995 MB mirrors, 961.3 MB allocated, 15.14 fps (25 samples), copies
+  17.6 ms / 53.0 MB, 0 failures. Neither arm reached its reserve; the allocation follows the written
+  pages, so the reserve is headroom and not a memory or disk cost. The default-path run (no switch)
+  printed mb=12288 from this host's free space and reached the world with 0 failure lines. Suite on
+  the changed tree: 956 passed / 0 failed / 59 ignored.
+- Next, in order: (1) done above - the reserve was not a limit at 995 MB of mirrors, and the resolver
+  keeps it bounded by the volume's free space from here; (2) no-mirror-until-declared class behind an
+  opt-in switch: differential tests (two sends, then a declaration, then a merge against the
+  dense-mirror oracle), Shadow state, sends reading title memory for the class, promotion from the
+  last send's bytes (card readback fallback). Its send source is the phase 3 design
+  (docs/research/sends-from-title-memory.md, sections 3-4: the send number reserved before the read,
+  `Card::sent`/`SentRuns` and `QUEUE_ORDER` unchanged), and the class's own copies have no pending
+  flights by construction - the ordering question is the other copies' flights and the landings that
+  write the same title pages between the refresh and the prepare, which the write-watch journal and
+  the `merging`/`before` locks answer; measure it before claiming it; (3) keep the same-stage
+  comparison, failure counting and small revertible commits; do not generalise this laptop's numbers
+  to other hosts and do not change a default on an unmeasured trade.

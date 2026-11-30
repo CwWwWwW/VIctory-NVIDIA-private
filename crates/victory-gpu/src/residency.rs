@@ -154,6 +154,25 @@ fn parse_pagefile(entry: &str, system_drive: &str) -> Option<Pagefile> {
     Some(Pagefile { root: format!(r"{}\", drive.to_ascii_uppercase()), max_mb })
 }
 
+/// Free space the volume a file's path lies on has, in MB: what the file-backed mirror arena's
+/// virtual reserve may take. None when the path is not on a plain drive or the query fails.
+pub(crate) fn volume_free_mb(path: &std::path::Path) -> Option<u64> {
+    let mut parts = path.components();
+    let root = match parts.next()? {
+        std::path::Component::Prefix(prefix) => {
+            let mut root = prefix.as_os_str().to_string_lossy().into_owned();
+            if !root.ends_with('\\') {
+                root.push('\\');
+            }
+            root
+        }
+        // A path from its root without a drive: the system drive holds it.
+        std::path::Component::RootDir => std::env::var("SystemDrive").map_or_else(|_| "C:\\".to_string(), |d| format!("{d}\\")),
+        _ => return None,
+    };
+    volume_space(&root).map(|(_, free)| free >> 20)
+}
+
 /// A volume's size and its free space, in bytes.
 fn volume_space(root: &str) -> Option<(u64, u64)> {
     use windows_sys::Win32::Storage::FileSystem::GetDiskFreeSpaceExW;

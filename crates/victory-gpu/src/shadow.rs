@@ -198,7 +198,9 @@ fn mirror_arena() -> Option<&'static Mutex<MirrorArena>> {
         .get_or_init(|| {
             let asked = std::env::var_os("VICTORY_MIRROR_FILE_MB");
             let small = crate::residency::small_host_ram();
-            let mb = mirror_budget_mb(asked.as_deref(), small);
+            let dir = std::env::var_os("VICTORY_MIRROR_FILE_DIR").map_or_else(std::env::temp_dir, std::path::PathBuf::from);
+            let volume_free_mb = crate::residency::volume_free_mb(&dir);
+            let mb = mirror_budget_mb(asked.as_deref(), small, volume_free_mb);
             // A test run is not a host: a six-gigabyte sparse file made for every test binary
             // would only make the tests about copies slower and stranger. The file mirrors are
             // tested where they are asked for by name.
@@ -230,17 +232,36 @@ fn mirror_arena() -> Option<&'static Mutex<MirrorArena>> {
 
 
 /// How many MB of file pages the two-sided copies' CPU mirrors may use: `VICTORY_MIRROR_FILE_MB`
-/// when named (0: the stock D3D12 system-memory mirrors); else 6144 MB on a small host - the repo's
-/// one classification of one, `crate::residency::small_host_ram` - and 0 on a larger one. A two-sided copy is committed three times - title pages, CPU mirror,
+/// when named (0: the stock D3D12 system-memory mirrors); else 12288 MB on a small host - the
+/// repo's one classification of one, `crate::residency::small_host_ram` - and 0 on a larger one. A two-sided copy is committed three times - title pages, CPU mirror,
 /// card side - and the mirror is the one that is only ever written and read by the CPU, so on the
 /// small hosts whose commit is what the driver's compiles need its pages are the file cache, not
 /// commit (sections 11 and 18 of docs/pc-native-memory.md). A larger host has the commit to keep
 /// the stock mirror, which is faster than a file's pages.
-fn mirror_budget_mb(asked: Option<&std::ffi::OsStr>, small_host: bool) -> u64 {
+///
+/// The reserve is virtual on NTFS (the file is sparse-flagged, section 40): only the pages handed
+/// out and written cost clusters. A filesystem that does not keep the flag allocates it whole, and
+/// the reserve would then be as real as the disk is: so the resolver never asks for more than half
+/// of what the volume holding the mirror file has free above 4 GiB, and keeps the measured 6144 MB
+/// where the volume's free space cannot be read.
+fn mirror_budget_mb(asked: Option<&std::ffi::OsStr>, small_host: bool, volume_free_mb: Option<u64>) -> u64 {
     if let Some(asked) = asked {
         return asked.to_str().and_then(|v| v.trim().parse::<u64>().ok()).unwrap_or(0);
     }
-    if small_host { 6144 } else { 0 }
+    if !small_host {
+        return 0;
+    }
+    /// The reserve a small host gets when the disk can carry it.
+    const WANT_MB: u64 = 12288;
+    /// Left on the volume whatever the mirror reserve asks for.
+    const KEEP_MB: u64 = 4096;
+    /// Below this a file mirror saves little and can fail at the first large copy; the stock
+    /// mirror is the safer side there.
+    const LEAST_MB: u64 = 1024;
+    match volume_free_mb {
+        Some(free) => WANT_MB.min((free.saturating_sub(KEEP_MB) / 2).max(LEAST_MB)),
+        None => 6144,
+    }
 }
 
 #[cfg(test)]
@@ -249,12 +270,19 @@ mod mirror_budget_tests {
     use std::ffi::OsStr;
 
     #[test]
-    fn the_mirror_budget_is_the_switch_else_six_gigabytes_on_a_small_host() {
-        assert_eq!(mirror_budget_mb(None, true), 6144, "a small host's mirrors are file pages by default");
-        assert_eq!(mirror_budget_mb(None, false), 0, "a large host keeps the stock mirrors");
-        assert_eq!(mirror_budget_mb(Some(OsStr::new("0")), true), 0, "the switch turns it off");
-        assert_eq!(mirror_budget_mb(Some(OsStr::new("2048")), false), 2048, "and sets its size anywhere");
-        assert_eq!(mirror_budget_mb(Some(OsStr::new("not a number")), true), 0, "a value that is not a number is the stock mirror");
+    fn the_mirror_budget_is_the_switch_else_twelve_gigabytes_on_a_small_host() {
+        assert_eq!(mirror_budget_mb(None, true, Some(200_000)), 12288, "a small host's mirrors are file pages by default");
+        assert_eq!(mirror_budget_mb(None, true, Some(8192)), 2048, "a small volume halves what it has above 4 GiB");
+        assert_eq!(mirror_budget_mb(None, true, Some(5000)), 1024, "the least reserve is 1024 MB");
+        assert_eq!(mirror_budget_mb(None, true, None), 6144, "an unknown volume keeps the measured reserve");
+        assert_eq!(mirror_budget_mb(None, false, Some(200_000)), 0, "a large host keeps the stock mirrors");
+        assert_eq!(mirror_budget_mb(Some(OsStr::new("0")), true, Some(200_000)), 0, "the switch turns it off");
+        assert_eq!(mirror_budget_mb(Some(OsStr::new("2048")), false, Some(1)), 2048, "and sets its size anywhere");
+        assert_eq!(
+            mirror_budget_mb(Some(OsStr::new("not a number")), true, Some(200_000)),
+            0,
+            "a value that is not a number is the stock mirror"
+        );
     }
 
     /// The handed-out bytes are `next` minus what the free list gave back, never negative.

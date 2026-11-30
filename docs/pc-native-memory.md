@@ -1557,3 +1557,43 @@ rather than the handed-out bytes or the reserve, so the file backing is now genu
 reserve of 6 GB costs disk only as it is written, and a larger reserve is safe on that dimension.
 The flag is part of the mirror arena from this commit; the mirror line is the measurement. Suite on
 the final tree: 956 passed, 0 failed, 59 ignored.
+
+## 41. The sparse reserve raised to 12288 MB behind a disk-aware resolver, measured at the same stage
+
+Section 40.1 made the reserve's disk cost sparse; its remaining limit was the default, 6144 MB,
+chosen when the file was dense. This round raised the small host's default to 12288 MB and made the
+resolver read the volume's free space, so a filesystem that does not keep the sparse flag cannot be
+filled: `mirror_budget_mb` asks `residency::volume_free_mb` for the free space of the volume the
+mirror file will lie on (`VICTORY_MIRROR_FILE_DIR`, the process temp folder by default), takes half
+of what it has above 4 GiB, never more than 12288 MB and never less than 1024 MB, and keeps the
+measured 6144 MB when the volume cannot be read. An explicit `VICTORY_MIRROR_FILE_MB` still wins and
+is taken literally; the A/B's arms used it.
+
+The A/B, launcher configuration, the same stage, two runs back to back on the rested machine, the
+mirror file sampled every 3 s (its end of file and its allocated bytes):
+
+| arm | reserve | mirrors alive / handed out | file allocation at the end | frames (samples) | copy phase | failures |
+|---|---|---|---|---|---|---|
+| 6144 | 6144 MB | 995 / 995 MB | 995.4 MB | 15.17 fps (23) | 18.3 ms, 54.8 MB a frame | 0 |
+| 12288 | 12288 MB | 995 / 995 MB | 961.3 MB | 15.14 fps (25) | 17.6 ms, 53.0 MB a frame | 0 |
+
+Both arms' allocation grew with the pages written and settled at the handed-out size (the two
+curves differ only where they were sampled at different elapsed times), neither reached its reserve,
+and neither had an allocation refused. The reserve is therefore not a limit at this title's mirror
+footprint (995 MB), and raising it changed nothing else measurable: the copy phase and the frame
+rate are the same within the run-to-run spread (15.1-15.2 fps average, 17.6-18.3 ms of copies,
+53-55 MB a frame). What the raise buys is headroom: a title with three times the mirrors still stays
+file-backed instead of falling back to the stock D3D12 mirror and its commit. What it cannot cost is
+disk on a volume that keeps the sparse flag (allocation follows the written pages) or memory (the
+pages are the file cache, not commit); and on a volume that does not keep it, the resolver's
+half-of-free rule bounds it.
+
+The default-path run (no switch, the resolver choosing) printed `mb=12288` from this host's free
+space, reported the same 995 MB of file-backed mirrors of 12288 MB offered with 0 refused, reached
+the world with 0 failure lines, and the sampled file allocation ended at 979.1 MB of the 12288 MB
+reserve - again the written pages, not the reserve. Suite on the changed tree: 956 passed, 0 failed,
+59 ignored.
+
+**Evidence kept** in `C:/work/victory-test` (the working environment, not the repository):
+`run-res6144c.*`, `run-res12288b.*`, `mirror-alloc-res6144c.csv`, `mirror-alloc-res12288b.csv`,
+`run-default-r41.*`, `mirror-alloc-default-r41.csv`, and the run summaries.
