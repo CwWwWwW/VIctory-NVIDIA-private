@@ -1141,3 +1141,18 @@ has its fallback (design section 22), and the decisions replay in unit tests wit
   tables, XG computer oracle); (4) the adaptive default under a quiet machine and a heavy world;
   (5) slot-eviction design for the 17.7 thousand held copies; (6) same-stage comparisons, failure
   counting and small revertible commits; no default is left on this laptop's numbers alone.
+
+## Git access from this checkout (2026-12-01)
+
+The remote-touching git commands must never open a UI. A GitHub account-picker popup appeared in the
+GUI once during a push (Git Credential Manager's interactive flow); the fix is now in the
+repository-local config and must be kept:
+
+- `credential.helper` has an empty reset entry followed by `!C:/work/git-cred-helper.cmd`, which
+  serves `username=x-access-token` and the token from `C:\work\gh-token.txt` (both outside the
+  repository); the empty entry resets the system-level Git Credential Manager for this checkout.
+- Run remote git commands with `GIT_TERMINAL_PROMPT=0` and `GCM_INTERACTIVE=never` as a second
+  guard. Verify with `git push --dry-run userfork feat/pc-native-memory` (exit 0, ~1 s, no window).
+- If the token expires the owner refreshes the file; a session must not start an interactive GitHub
+  login. Owner fork only; never upstream trustno1-coder/VIctory-NVIDIA.
+
