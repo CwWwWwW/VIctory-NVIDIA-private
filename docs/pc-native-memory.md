@@ -2758,3 +2758,30 @@ with their host copies, and what a placed resource still costs the driver is sma
 references data says nothing else holds them) for a host that needs the object count lower, but on
 this title it buys no measured memory. The references census (8,924 / 0) and the release counters stay
 in the ledger.
+
+## 69. The sparse pre-state re-validated on 180-second runs: one device removal, and 5.5x the preparing time
+
+Handoff round 61 asked for the sparse pair repeated after the send fixes of section 56, with the one
+device removal of round 17 in mind. Two 180-second `VICTORY_PRE_STATE=sparse` runs and one dense run
+(default) under the same load:
+
+| arm | world | GPU failures | median preparing | median fps | process private / host private | local VRAM |
+|---|---|---|---|---|---|---|
+| sparse (a) | **no** | **2 (0x887A0006)** | - | - | - | - |
+| sparse (b) | yes | 0 | **243 ms** | 3.8 | 16,251 / 12,865 MB | 6,410 MB |
+| dense (default) | yes | 0 | **44 ms** | 15.6 | 16,867 / 13,499 MB | 6,530 MB |
+
+- The sparse run that reached the world prepared in **243 ms** against the dense run's 44 ms (5.5x):
+  its copies have no dense holder, so their sends read title memory range by range and its pre-state
+  pieces are filled on demand - the batched title reads of section 56 help, but the piece bookkeeping
+  and per-piece locking are the cost, which is exactly what the sparse holder trades for its memory
+  (the memory itself measured neutral in section 43).
+- The other sparse run lost its device (0x887A0006) during loading, right after a 1,479 ms frame;
+  the same class of removal seen in sections 54, 59, 61 and 62 under load, and with one in two runs
+  the sparse path cannot be called stable on this title either. The failure is recorded; the next
+  hypothesis, per the owner's rule, is the implementation (the sparse path is the only difference),
+  and the piece handling is where to look if it is ever to be made a default.
+
+**Decision.** The sparse pre-state stays opt-in and off: slower by 5.5x in preparation, and not
+demonstrated stable (1 of 2 runs lost the device while loading). The dense holder stays the default
+and the sparse mechanism keeps its record and its tests (section 43).

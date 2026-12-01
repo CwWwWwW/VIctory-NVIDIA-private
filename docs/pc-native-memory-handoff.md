@@ -739,12 +739,21 @@ has its fallback (design section 22), and the decisions replay in unit tests wit
   the object count lower; the references census and release counters stay in the ledger. Suite 964/0/59
   (two runs with a flake cluster in between: host::card_steps and watch::a_late_fault each failed once,
   both green on rerun - recorded, not attributed).
+- Round 67 (2026-12-02): the sparse pre-state re-validated on 180 s runs (design section 69). Two
+  VICTORY_PRE_STATE=sparse runs and one dense run: sparse (a) **lost its device during loading**
+  (0x887A0006, after a 1,479 ms frame), sparse (b) reached the world with 0 failures but prepared in
+  **243 ms against the dense run's 44 ms** (5.5x; process private 16,251 vs 16,867 MB, host private
+  12,865 vs 13,499 MB, local VRAM 6,410 vs 6,530 MB). The dense holder stays the default; sparse stays
+  opt-in and off: 5.5x the preparation and not demonstrated stable (1 of 2 runs lost the device - the
+  owner's rule says to look at the implementation first, and the piece handling is where). Suite
+  964/0/59.
 - Next, in order: (1) the object-count project's last untried lever: sharing objects for the layer's own
   populations (windows 3.4 thousand, host textures 27 thousand, placed 38-40 thousand) needs the per-
   object price of *our* objects now that the placed resources' release showed theirs is small: price
   host textures and windows the same way (release/free and measure) before designing a shared heap;
   (2) a slot-eviction design for the 17.7 thousand held copies (the existing opt-in eviction evicted
   nothing on this title - its conditions never held - the census's per-class count is the figure to move);
-  (3) the sparse pair repeated for the one device removal, and the net-memory A/B repeated if the class
-  is ever made to place more again; (4) same-stage comparisons, failure counting and small revertible
-  commits; no default is left on this laptop's numbers alone.
+  (3) the sparse path's preparation cost (243 ms against 44 ms) and its one device removal look like
+  implementation work on the piece handling: look there before any sparse-specific tuning;
+  (4) same-stage comparisons, failure counting and small revertible commits; no default is left on this
+  laptop's numbers alone.
