@@ -6187,6 +6187,18 @@ fn buffer_uav(
     // The patrol's view-side instrument (design section 103): a UAV descriptor over the target copy's
     // card buffer is how a title shader can write it with no `shader_writes` route in between.
     crate::host::upcheck::note_writer_shadow("descriptor uav view", &shadow, format!("{address:#x}+{len:#x}"));
+    // The patrol's materialisation instrument (design section 105): once, where this view is made - the
+    // host call path names the binding route that was missing from the per-draw table-entry walk.
+    if crate::host::upcheck::patrol_on() && crate::shadow::history_target(&shadow) {
+        static BACK: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+        if !BACK.swap(true, std::sync::atomic::Ordering::Relaxed) {
+            tracing::warn!(
+                copy = shadow.id(),
+                backtrace = %std::backtrace::Backtrace::force_capture(),
+                "patrol: where the target's UAV descriptor is materialised (design section 105)"
+            );
+        }
+    }
     // SAFETY: a live buffer.
     let flags = unsafe { shadow.buffer.GetDesc() }.Flags;
     if flags.0 & D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS.0 == 0 {
