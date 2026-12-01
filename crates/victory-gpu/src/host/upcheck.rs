@@ -52,6 +52,14 @@ pub(crate) fn mark(site: u64, copy: u64) {
     WHERE.store((site << 48) | (copy & 0xffff_ffff_ffff), Ordering::Relaxed);
 }
 
+/// [`mark`] while the check is on: for the sites that run whether or not it is (the design's
+/// default configuration has them in its hot paths, so there they must cost nothing).
+pub(crate) fn mark_if_on(site: u64, copy: u64) {
+    if on() {
+        mark(site, copy);
+    }
+}
+
 /// The site [`mark`] last recorded, and its copy.
 pub(crate) fn where_now() -> (u64, u64) {
     let packed = WHERE.load(Ordering::Relaxed);

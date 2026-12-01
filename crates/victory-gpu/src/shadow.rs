@@ -7277,7 +7277,7 @@ impl Shadow {
     /// cannot say what was written, a snapshot is missing, or `runs_left`
     /// ran out. Pages done before that stay done.
     pub(crate) fn merge_under_writes(&self, address: usize, len: usize, runs_left: &mut usize) -> bool {
-        crate::host::upcheck::mark(9, self.id);
+        crate::host::upcheck::mark_if_on(9, self.id);
         let (start, end) = (self.start as usize, (self.start + self.len) as usize);
         let (from, to) = (address.max(start), (address + len).min(end));
         if from >= to {
@@ -8061,7 +8061,7 @@ impl Shadow {
     /// Copies title memory `[from, to)` (inside the buffer) into the copy;
     /// `known`: the copy held it before ([`send_changed`]).
     fn take(&self, from: usize, to: usize, known: bool) -> usize {
-        crate::host::upcheck::mark(7, self.id);
+        crate::host::upcheck::mark_if_on(7, self.id);
         if self.title_sends() {
             // A copy whose sends read title memory has no CPU side to compare against: its refresh
             // notes the range and the send reads title memory for it.
@@ -8132,7 +8132,7 @@ impl Shadow {
 
     /// Copies title memory `[from, to)`, cut to the buffer, into the copy.
     fn copy(&self, from: usize, to: usize) -> usize {
-        crate::host::upcheck::mark(8, self.id);
+        crate::host::upcheck::mark_if_on(8, self.id);
         let (start, end) = (self.start as usize, (self.start + self.len) as usize);
         let (from, to) = (from.max(start), to.min(end));
         if self.title_sends() {
