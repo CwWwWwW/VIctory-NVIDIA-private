@@ -728,9 +728,9 @@ fn note_pre_state_miss(shadow: &Shadow, at: usize, n: usize, which: &str) {
 /// flight had declared and not landed, replacing that flight's merge reference with the title's
 /// bytes. The counters say whether the path is walked: declaration passes seen, pieces a declaration
 /// covered that the holder already had, of those the pieces that lie in an **earlier** flight's
-/// range (this submission's own declared ranges are pending too and are subtracted), the pieces
-/// whose bytes differed from title memory (the reference the old refill replaced), the bytes that
-/// differed, and declarations whose range lies under a flight's in-flight write (its own or an
+/// range (the relay's per-range flight counts unioned with `pending` minus this declaration), the
+/// pieces whose bytes differed from title memory (the reference the old refill replaced), the bytes
+/// that differed, and declarations whose range lies under a flight's in-flight write (its own or an
 /// earlier one's: where the pre-fix refill ran at all).
 static DECL_CHECK: [AtomicU64; 6] = [const { AtomicU64::new(0) }; 6];
 
@@ -2980,6 +2980,57 @@ impl Flights {
     }
 }
 
+/// The ranges of a copy an **earlier** flight has declared and not landed: a declaration's refill
+/// must leave those pieces alone (design sections 148 and 150). Two sources, unioned: the relay's
+/// per-range flight counts (a range two unlanded submissions declared, or one whose last declaration
+/// was another submission, is still an earlier flight's), and the copy's `pending` ranges with this
+/// submission's own `declared` ranges cut out (the fallback for a range the relay did not count).
+/// The union matters for a range this submission declares again while an earlier flight still holds
+/// it: `pending` holds such a range once (`Shadow::writing` dedups it), so cutting this
+/// submission's own ranges out of `pending` alone would hide the earlier flight.
+fn ranges_held_before(
+    current: u64,
+    flights: impl IntoIterator<Item = ((usize, usize), (u32, u64))>,
+    pending: &[(usize, usize)],
+    declared: &[(usize, usize)],
+) -> Vec<(usize, usize)> {
+    let mut out: Vec<(usize, usize)> =
+        flights.into_iter().filter(|&(_, (count, last))| count > 1 || last != current).map(|(range, _)| range).collect();
+    // This submission's own declared ranges, merged: the parts of `pending` they do not cover are
+    // an earlier flight's.
+    let mut own: Vec<(usize, usize)> = declared.iter().copied().filter(|&(a, b)| a < b).collect();
+    own.sort_unstable();
+    let mut merged: Vec<(usize, usize)> = Vec::new();
+    for (a, b) in own {
+        match merged.last_mut() {
+            Some(last) if a <= last.1 => last.1 = last.1.max(b),
+            _ => merged.push((a, b)),
+        }
+    }
+    for &(pa, pb) in pending {
+        let mut at = pa;
+        for &(oa, ob) in &merged {
+            if ob <= at {
+                continue;
+            }
+            if oa >= pb {
+                break;
+            }
+            if oa > at {
+                out.push((at, oa.min(pb)));
+            }
+            at = at.max(ob);
+            if at >= pb {
+                break;
+            }
+        }
+        if at < pb {
+            out.push((at, pb));
+        }
+    }
+    out
+}
+
 /// The relay's merge of a stretch of a copy ([`relay`]). `now` is what the
 /// card's memory holds, read once; `held` is the copy's reference for the
 /// stretch (its snapshot, or the CPU's side of a copy in the card's
@@ -3005,6 +3056,43 @@ fn merge_piece(now: &[u8], held: &mut [u8], title: &mut [u8]) -> bool {
     differs != 0
 }
 
+#[cfg(test)]
+mod ranges_held_before_tests {
+    use super::ranges_held_before;
+
+    /// An earlier flight that declared the very same range is named by the relay's counts even
+    /// though `pending` holds the range once (design section 150); a range only this submission
+    /// declares is not named, and a partial overlap is named through the pending fallback.
+    #[test]
+    fn an_earlier_flight_is_named_for_exact_repeats_and_overlaps() {
+        let current = 7u64;
+        let flights = vec![
+            (((100usize, 200usize), (2u32, 7u64))),
+            (((300, 400), (1, 6))),
+            (((500, 600), (1, 7))),
+            (((700, 800), (3, 5))),
+        ];
+        let pending = vec![(100usize, 200usize), (500, 600), (700, 800), (900, 1000), (1100, 1200)];
+        let declared = vec![(500usize, 600usize), (900, 1000), (100, 200), (1100, 1200)];
+        let got = ranges_held_before(current, flights.clone(), &pending, &declared);
+        let has = |r: (usize, usize)| got.contains(&r);
+        assert!(has((100, 200)), "an exact repeat of a range an earlier flight holds");
+        assert!(has((300, 400)), "a range only an earlier flight holds");
+        assert!(has((700, 800)), "a range held by two earlier flights");
+        assert!(!has((500, 600)), "this submission's own range");
+        assert!(!has((900, 1000)), "this submission's own pending range");
+        assert!(!has((1100, 1200)), "this submission's own range, no earlier flight");
+        assert!(!has((100, 100)), "nothing of a range's own declared span is named as earlier");
+        // A range this submission's declaration covers only in part: the rest is an earlier
+        // flight's and is named (the pending fallback, no relay count for it).
+        let partial_pending = vec![(2000usize, 2200usize), (2300, 2400)];
+        let partial_declared = vec![(2100usize, 2250)];
+        let got = ranges_held_before(current, Vec::new(), &partial_pending, &partial_declared);
+        assert!(got.contains(&(2000, 2100)), "the earlier flight's part before the declaration");
+        assert!(!got.contains(&(2100, 2250)), "the declaration's own part is not earlier");
+        assert!(got.contains(&(2300, 2400)), "a pending range this declaration does not cover");
+    }
+}
 /// `[from, to)` without the ranges of `skip`, in order.
 fn outside(from: usize, to: usize, mut skip: Vec<(usize, usize)>) -> Vec<(usize, usize)> {
     skip.sort_unstable();
@@ -8099,12 +8187,10 @@ impl Shadow {
 
     /// [`Shadow::take`] of `[from, to)`, which the copy held before and which
     /// is written since: where it may be only the landing that wrote it, the
-    /// 4 KiB that title memory and the CPU's side have alike are left as they
-    /// are, and nothing of them is sent ([`land_echo`]).
+    /// 4 KiB that title memory and the copy's reference (the dense mirror, or
+    /// the sparse piece) have alike are left as they are, and nothing of them
+    /// is sent ([`land_echo`], design section 150).
     fn take_landed(&self, from: usize, to: usize) -> usize {
-        if self.title_sends() {
-            return self.copy(from, to);
-        }
         thread_local! {
             static TITLE: std::cell::RefCell<Vec<u8>> = const { std::cell::RefCell::new(Vec::new()) };
         }
@@ -8143,18 +8229,43 @@ impl Shadow {
                 let mut at = from;
                 while at < to {
                     let next = ((at / KERNEL_PAGE + 1) * KERNEL_PAGE).min(to);
-                    let title = &title[at - from..next - from];
-                    // SAFETY: inside the mapping of the copy's CPU side, which
-                    // nothing else reads or writes there: no shader's range
-                    // holds it, and the parts of a refresh lie apart.
-                    let held = unsafe { std::slice::from_raw_parts_mut(self.data().add(at - start), next - at) };
-                    if title == held {
-                        ECHO[0].fetch_add((next - at) as u64, Ordering::Relaxed);
+                    let part = &title[at - from..next - from];
+                    let (a, b) = (at - start, next - start);
+                    // The reference there: the dense mirror's bytes (a slice of ours, stable for
+                    // the copy's life) or the sparse piece that holds the page, if one does.
+                    let mut differed = false;
+                    let mut no_reference = false;
+                    if self.pre_state.has_dense() {
+                        // SAFETY: inside the mapping of the copy's CPU side, which nothing else
+                        // reads or writes there: no shader's range holds it, and the parts of a
+                        // refresh lie apart.
+                        let held = unsafe { std::slice::from_raw_parts_mut(self.data().add(a), next - at) };
+                        if part == held {
+                            ECHO[0].fetch_add((next - at) as u64, Ordering::Relaxed);
+                        } else {
+                            ECHO[1].fetch_add((next - at) as u64, Ordering::Relaxed);
+                            held.copy_from_slice(part);
+                            differed = true;
+                        }
+                    } else if let Some(held) = self.pre_state.bytes_mut(a, next - at) {
+                        if part == held {
+                            ECHO[0].fetch_add((next - at) as u64, Ordering::Relaxed);
+                        } else {
+                            ECHO[1].fetch_add((next - at) as u64, Ordering::Relaxed);
+                            held.copy_from_slice(part);
+                            differed = true;
+                        }
                     } else {
-                        ECHO[1].fetch_add((next - at) as u64, Ordering::Relaxed);
-                        held.copy_from_slice(title);
-                        self.changed(at - start, next - start);
-                        self.card_changed(at - start, next - start);
+                        // No reference for the page (no piece, no mirror): it goes up whole, as
+                        // before.
+                        no_reference = true;
+                    }
+                    if differed {
+                        self.changed(a, b);
+                        self.card_changed(a, b);
+                    }
+                    if no_reference {
+                        self.copy(at, next);
                     }
                     at = next;
                 }
@@ -8168,8 +8279,14 @@ impl Shadow {
     fn take(&self, from: usize, to: usize, known: bool) -> usize {
         crate::host::upcheck::mark_if_on(7, self.id);
         if self.title_sends() {
-            // A copy whose sends read title memory has no CPU side to compare against: its refresh
-            // notes the range and the send reads title memory for it.
+            // A copy whose sends read title memory has no dense CPU side: the landing echo compares
+            // against the sparse pieces instead (design section 150). Without it the whole refreshed
+            // range goes up from title memory over whatever the card holds - the configuration a
+            // dense control with VICTORY_LAND_ECHO=0 lost the device in (same window as a clean
+            // dense default run), and sparse's own loss line.
+            if known && self.card.is_some() && self.landing.load(Ordering::Acquire) && land_echo() && !crate::host::upcheck::on() {
+                return self.take_landed(from, to);
+            }
             return self.copy(from, to);
         }
         thread_local! {
@@ -8482,60 +8599,36 @@ impl Shadow {
     /// it **already has is left as it is** (design section 148).
     ///
     /// The piece a range already had is the merge reference of the flight that declared that range
-    /// last, and a declaration for a new flight may arrive while that one is still in the air
-    /// (`Shadow::pending`). Filling it from title memory would replace the card's pre-state for the
-    /// flight in the air with the title's bytes; the dense holder has no such refill and its refresh
-    /// leaves the ranges of flights in the air alone (`Shadow::update_ranges`). The title's bytes
-    /// reach the card through the refresh's send, which reads title memory itself, and the refresh
-    /// fills the pieces of the free ranges it saw.
+    /// last, and a declaration for a new flight may arrive while that one is still in the air - also
+    /// when the new declaration repeats the very same range (`ranges_held_before` reads the relay's
+    /// per-range flight counts for that; `pending` alone dedups the range and would hide the earlier
+    /// flight). Filling it from title memory would replace the card's pre-state for the flight in the
+    /// air with the title's bytes; the dense holder has no such refill and its refresh leaves the
+    /// ranges of flights in the air alone (`Shadow::update_ranges`). The title's bytes reach the card
+    /// through the refresh's send, which reads title memory itself, and the refresh fills the pieces
+    /// of the free ranges it saw.
     fn ensure_declared(&self, declared: &[(usize, usize)]) -> bool {
         if !self.pre_state.is_sparse() {
             return true;
         }
         let (start, end) = (self.start as usize, (self.start + self.len) as usize);
         let check = sparse_decl_check();
-        // The parts of ranges a **flight in the air** has declared and not landed that this
-        // declaration does not itself declare: the pieces there are that flight's merge reference,
-        // and the pre-fix refill replaced them from title memory (design section 148).
+        // The ranges of this copy an **earlier** flight has declared and not landed: the pieces
+        // there are that flight's merge reference and must not be refilled (design sections 148 and
+        // 150). The relay's per-range counts are the authority - a range this submission declares
+        // again is counted twice there while pending holds it once - and pending minus this
+        // declaration covers what the counts missed.
         let pending: Vec<(usize, usize)> = if self.has_pending.load(Ordering::Acquire) {
             self.pending.lock().unwrap_or_else(|e| e.into_inner()).clone()
         } else {
             Vec::new()
         };
-        let mut earlier: Vec<(usize, usize)> = Vec::new();
-        if !pending.is_empty() {
-            let mut own: Vec<(usize, usize)> =
-                declared.iter().map(|&(a, b)| (a.max(start), b.min(end))).filter(|&(a, b)| a < b).collect();
-            own.sort_unstable();
-            let mut merged: Vec<(usize, usize)> = Vec::new();
-            for (a, b) in own {
-                match merged.last_mut() {
-                    Some(last) if a <= last.1 => last.1 = last.1.max(b),
-                    _ => merged.push((a, b)),
-                }
-            }
-            for &(pa, pb) in &pending {
-                let mut at = pa;
-                for &(oa, ob) in &merged {
-                    if ob <= at {
-                        continue;
-                    }
-                    if oa >= pb {
-                        break;
-                    }
-                    if oa > at {
-                        earlier.push((at, oa.min(pb)));
-                    }
-                    at = at.max(ob);
-                    if at >= pb {
-                        break;
-                    }
-                }
-                if at < pb {
-                    earlier.push((at, pb));
-                }
-            }
-        }
+        let flights: Vec<((usize, usize), (u32, u64))> = if relay() {
+            self.flights.lock().unwrap_or_else(|e| e.into_inner()).0.iter().map(|(&range, &count)| (range, count)).collect()
+        } else {
+            Vec::new()
+        };
+        let earlier = ranges_held_before(PREPARED.load(Ordering::Relaxed), flights, &pending, declared);
         if check {
             DECL_CHECK[0].fetch_add(1, Ordering::Relaxed);
         }
