@@ -1626,13 +1626,20 @@ struct PatrolObs {
     title_mapped: bool,
 }
 
+/// Whether the patrol's bind-side instruments are on (`VICTORY_UPCOPY_PATROL=1`, design section 96):
+/// the target copy's card side is read by the patrol of section 94, and every place that could bind
+/// the target to a shader logs itself once.
+pub(crate) fn patrol_on() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_UPCOPY_PATROL").is_some_and(|v| v == "1"))
+}
+
 /// `VICTORY_UPCOPY_PATROL=1` with `VICTORY_UPCOPY_CHECK=1` and `VICTORY_HISTORY_START=<hex>`: every
 /// at-rest pass reads the target copy's first sixteen bytes again and prints the two observations
 /// between which they changed, with the submission counters of both - so whatever writes the copy's
 /// card side is bracketed between two recorded instants instead of inferred (design section 93).
 fn patrol(host: &Host) {
-    static ON: OnceLock<bool> = OnceLock::new();
-    if !*ON.get_or_init(|| std::env::var_os("VICTORY_UPCOPY_PATROL").is_some_and(|v| v == "1")) {
+    if !patrol_on() {
         return;
     }
     static PATROL: std::sync::Mutex<Option<(PatrolObs, std::collections::VecDeque<PatrolObs>)>> =

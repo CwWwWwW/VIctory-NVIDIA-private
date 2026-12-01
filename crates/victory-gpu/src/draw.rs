@@ -3027,6 +3027,18 @@ impl State {
                 once!("a root UAV of a buffer whose host copy shaders cannot write");
                 return None;
             }
+            // The patrol's bind-side instrument (design section 96): is the target copy reachable
+            // through a root UAV at all, and is the write declared for it?
+            if crate::host::upcheck::patrol_on() && crate::shadow::history_target(&s) {
+                static SEEN: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+                if !SEEN.swap(true, Ordering::Relaxed) {
+                    tracing::warn!(
+                        at = format_args!("{a:#x}"),
+                        writes,
+                        "patrol: the target copy is bound through a ROOT UAV (design section 96)"
+                    );
+                }
+            }
             Some(s)
         };
         let pipeline = self.pipeline;
@@ -7425,6 +7437,20 @@ fn readable(list: &HostList, kind: ResourceType, view: &View) {
     // what shaders write through unordered access goes back to it after.
     if let Some((shadow, address, len)) = crate::descriptor::host::buffer_copy(view) {
         shadow.refresh(list, address, len);
+        // The patrol's bind-side instrument (design section 96): is the target copy reachable
+        // through a descriptor-table view, as what kind, and does the write declaration run?
+        if crate::host::upcheck::patrol_on() && crate::shadow::history_target(&shadow) {
+            static SEEN: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+            if !SEEN.swap(true, Ordering::Relaxed) {
+                tracing::warn!(
+                    kind = ?kind,
+                    at = format_args!("{address:#x}+{len:#x}"),
+                    stores = STORES.get(),
+                    write_skip = write_skip(),
+                    "patrol: the target copy is bound through a DESCRIPTOR-TABLE view (design section 96)"
+                );
+            }
+        }
         if kind == ResourceType::Uav {
             // A shader that cannot store to buffers leaves the range as
             // the title has it: nothing to find afterwards.
