@@ -1384,6 +1384,25 @@ process; **0 VA-range hits**; at-rest patrol 14 changes / 15 observations with t
 Together with Round 103 every UAV destination of the compare machinery is exonerated. Note: lib suite
 ran 963/1/59 with the known flake `host::card_steps::tests::places_written_after_sending_are_learned`,
 which passes alone (1/0) - documented flake, patrol off in tests.
+
+## Round 105 (2026-12-01): the view-side instrument finds a UAV descriptor over the target's whole card buffer
+
+Worklist round 76, design section 103. `descriptor/host.rs::buffer_uav` now logs once when the host copy
+resolved for an unordered-access view is the target (`route="descriptor uav view"`). Run
+`run-patrol8-r76` (120 s; CHECK=1, HISTORY_START=0xafa3d0000, PATROL=1, FRAMES=0; logs
+`C:\work\run-r273.log`, `run-patrol8-r76.err.log`): world_reached=True, failure_lines=0, no device
+removals, no leftover process; tests 964/0/59 clean; release build exit 0; the instrument fired exactly
+once with `detail=0xafa3d0000+0x800000` - a UAV descriptor over the whole 8 MB target buffer on its card
+buffer - while the at-rest patrol saw 13 changes / 16 observations with title_changed=0. So the writer
+is consistent with title shaders storing through that view; the missing piece is the store declaration
+for descriptor-table UAVs (`shader_writes`/`written` are called only for root views and the readable
+table path).
+- Next, in order (memory-only): (1) audit the descriptor-table UAV binding (`draw.rs` tables,
+  `descriptor::host` bookkeeping) and implement the missing store declaration (or the class-appropriate
+  written marking) with deterministic tests; (2) same-stage A/B confirming the target's at-rest report
+  is consistent with its class (exempt as written, or 0 differing); (3) class gate switch
+  (`VICTORY_UPCOPY_NO_MIRROR=1`), phase 4 S3/S4, adaptive-default review, slot eviction, final A/B and
+  obsolete-path cleanup. GDKX resumes only after memory workstreams 1-2 are complete (goal revision 4).
 - Next, in order (memory-only): (1) the submission-granularity ring (design section 100 second layer): a
   16-byte copy of the target appended after each recorded submission into a small shared ring, read at
   the next settled moment, bisecting the frame-level changes to one submission for matching with the

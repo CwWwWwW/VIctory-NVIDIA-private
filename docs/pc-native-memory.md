@@ -3746,3 +3746,35 @@ resource-typed own buffers and write only their own memory; the by-address raw-s
 resource-typed. If the ring shows the writer is a submission containing one of those passes, that pass's
 own buffer VA tracking becomes the suspect.
 
+## 103. The missing binding route found: a UAV descriptor over the target's whole card buffer
+
+Round 76 instrumented the **view-creation side**: `descriptor/host.rs` `buffer_uav` (the function that
+turns a title buffer address into an unordered-access view over its host copy) now calls
+`note_writer_shadow("descriptor uav view", ...)` when the resolved copy is the target. This is the
+route the earlier instruments could not see - it is neither a root UAV binding nor a descriptor-table
+read (round 98 instrumented only the readable-table path), and the descriptor points straight at the
+copy's card buffer instead of going through `Shadow::shader_writes`/`gpu_writes`.
+
+**Run (`run-patrol8-r76`, 120 s; CHECK=1, HISTORY_START=0xafa3d0000, PATROL=1, FRAMES=0; logs
+`C:\work\run-r273.log`, `run-patrol8-r76.err.log`).** world_reached=True, failure_lines=0, no device
+removals, no leftover process; `victory-gpu --lib` 964/0/59 clean; release build exit 0. The instrument
+fired exactly once:
+
+    patrol: ... route="descriptor uav view" detail=0xafa3d0000+0x800000
+
+- a UAV descriptor over the whole 8 MB target buffer, created on its card buffer - while the at-rest
+patrol saw 13 changes in 16 observations with `title_changed=0`.
+
+So the changing write is consistent with title shaders storing through that unordered-access view: the
+bytes live only in the card copy (by design for UAV-written buffers: `buffer_uav`'s comment says "what
+shaders write stays in the host copy; title memory ... does not see it"), and the up-copy check treats
+the copy as differing because the copy is not flagged `written`. The open question is now narrow and
+mechanical: **does the layer declare the stores made through a descriptor-table UAV**
+(`Shadow::shader_writes`/`written`)? `draw.rs` has `STORES`/`write_skip` and calls `shader_writes` only
+for root views (line 3049) and the readable table path (7458). The next step is the audit of the
+descriptor-table UAV binding path (`draw.rs` tables, `descriptor::host` view bookkeeping) for that
+declaration; if it is missing, that is the defect - the copy is legitimately GPU-written and must be
+exempt from the up-copy equality check and handled by merge (or the write must be declared per range).
+Acceptance: the at-rest report for the target becomes consistent with its class (exempt as written, or 0
+differing after the declarations), backed by the same-stage A/B.
+

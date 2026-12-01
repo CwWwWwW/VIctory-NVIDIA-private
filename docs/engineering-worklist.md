@@ -456,3 +456,18 @@ Verification (EXPERIMENTALLY-VERIFIED):
 
 Next, in order (memory-only): (1) implement the submission-granularity ring (design section 100 second layer): a 16-byte copy of the target appended after each recorded submission into a small shared ring, read at the next settled moment, so the frame-level changes bisect to one submission and can be matched with the layer's per-submission names; (2) name and fix the writer with a deterministic test + same-stage A/B (acceptance: 0 differing at-rest reports for the target); (3) class gate switch (`VICTORY_UPCOPY_NO_MIRROR=1`), phase 4 S3/S4, adaptive-default review, slot eviction, final A/B and obsolete-path cleanup. GDKX resumes only after memory workstreams 1-2 are done.
 
+
+## 2026-12-01, round 76: the view-side instrument finds a UAV descriptor over the target's whole card buffer
+
+Recovered state: branch `feat/pc-native-memory` at `9fa87cb` (clean). Priority: memory workstreams 1-2 before GDKX. Selected item: find the binding route that the root-UAV and readable-table instruments missed (handoff Round 104 next step).
+
+Change (`crates/victory-gpu/src/descriptor/host.rs`; diagnostics only, off by default via `VICTORY_UPCOPY_PATROL`): `buffer_uav` calls `note_writer_shadow("descriptor uav view", ...)` when the resolved host copy is the target, so the view-creation side of the descriptor path is covered.
+
+Verification (EXPERIMENTALLY-VERIFIED):
+- `cargo test -p victory-gpu --lib` = **964 passed / 0 failed / 59 ignored** (23.81 s, clean); release build exit 0.
+- Title run `run-patrol8-r76` (120 s; CHECK=1, HISTORY_START=0xafa3d0000, PATROL=1, FRAMES=0; logs `C:\work\run-r273.log`, `run-patrol8-r76.err.log`): world_reached=True, failure_lines=0, no device removals, no leftover process.
+- **The instrument fired exactly once**: `route="descriptor uav view" detail=0xafa3d0000+0x800000` - a UAV descriptor over the whole 8 MB target buffer created on its card buffer; the at-rest patrol still saw 13 changes / 16 observations with title_changed=0.
+
+So the writer is consistent with title shaders storing through that unordered-access view (the bytes live only in the card copy; UAV-written buffers are meant to keep title memory stale), and the remaining question is the write-declaration path for descriptor-table UAVs: `Shadow::shader_writes`/`written` are called only for root views (draw.rs 3049) and the readable table path (7458), so the descriptor-table UAV store declaration is the next audit (design section 103). Acceptance: the at-rest report for the target becomes consistent with its class (exempt as written, or 0 differing after declaring the writes), with a deterministic test and same-stage A/B.
+
+Next, in order (memory-only): (1) audit `draw.rs`'s descriptor-table UAV binding and `descriptor::host` view bookkeeping for the missing store declaration; implement it (or mark the copy written at view creation where the class requires it) with tests; (2) run the same-stage A/B and confirm the target's at-rest report is consistent/0; (3) class gate switch (`VICTORY_UPCOPY_NO_MIRROR=1`), phase 4 S3/S4, adaptive-default review, slot eviction, final A/B and obsolete-path cleanup. GDKX resumes only after memory workstreams 1-2 are done.
