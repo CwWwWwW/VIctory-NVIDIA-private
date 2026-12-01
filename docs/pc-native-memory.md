@@ -2629,3 +2629,39 @@ pipelines failed" line). The texture path was **not exercised**: the ledger's pu
 in both runs (no "no host texture" warning either), so this round verifies the code and its test, not
 the path under pressure. It is recorded as such; the next runs under heavier pressure are where the
 counter would show.
+
+## 65. Three minutes at the world: the caches plateau, the process keeps growing slowly
+
+The previous runs were a minute past the world; this round ran two 180-second ones under the same
+machine load. Every 10-30 s the ledgers print, so the shape over time is visible (world+20/60/100/
+140/180 s, one run each; the figures are medians of the few lines before each point):
+
+| after the world | copies in PC memory | windows | mirrors | host textures | process private / resident | host private | commit | local VRAM | preparing |
+|---|---|---|---|---|---|---|---|---|---|
+| 20 s (a) | 1,761 MB | 2,211 MB | 341 MB | 30,344 / 3,564 MB | 16,432 / 11,418 MB | 13,103 MB | 16,504 MB | 6,315 MB | 42 ms |
+| 60 s (a) | 965 MB | 1,420 MB | 347 MB | 28,457 / 3,290 MB | 16,331 / 10,252 MB | 12,928 MB | 16,294 MB | 6,382 MB | 50 ms |
+| 180 s (a) | 968 MB | 1,425 MB | 347 MB | 28,334 / 3,239 MB | 16,866 / 10,737 MB | 13,462 MB | 16,838 MB | 6,394 MB | 42 ms |
+| 20 s (b) | 1,354 MB | 1,963 MB | 341 MB | 32,284 / 3,728 MB | 16,294 / 9,759 MB | 12,985 MB | 16,376 MB | 6,526 MB | 50 ms |
+| 60 s (b) | 829 MB | 1,435 MB | 345 MB | 29,717 / 3,474 MB | 16,567 / 9,254 MB | 13,209 MB | 16,512 MB | 6,637 MB | 39 ms |
+| 180 s (b) | 835 MB | 1,438 MB | 345 MB | 29,627 / 3,432 MB | 16,898 / 9,725 MB | 13,545 MB | 16,957 MB | 6,656 MB | 39 ms |
+
+What the three minutes say:
+
+- **The copy machinery is stable, not leaking**: copies, windows, mirrors and the host textures
+  plateau by about a minute (the first samples are the world's own settling) and are flat to the end
+  within a few MB. The census of the live host textures is flat too (freeable 10.9-12.0 thousand /
+  760-895 MB, held 17.4-19.9 thousand / 2.4-2.7 GB), and the frame line's preparing time is steady at
+  39-50 ms.
+- **No device was removed in either run** (0 failures, 180 s each), and the pipeline out-of-memory
+  recovery of section 63 kept working over the whole time: 391 / 267 "put off for the PC's memory"
+  lines, **no** "host pipelines failed" line.
+- **The process still grows slowly after the plateau**: host private +534 / +336 MB and commit
+  +544 / +445 MB over the last 120 s, while every cache of ours was flat. One run's free memory fell
+  from 1,191 MB to 525 MB over the same stretch, the other stayed at 1.4-1.6 GB. That growth is in
+  the driver and in the title's own resource population (the world keeps streaming), not in the copy
+  machinery - the same attribution sections 54, 55 and 61 reached from the object side.
+
+**What to measure next.** A time series of the object count itself (pipelines made since the start,
+live host resources, descriptor heaps, placed resources) beside the host private, to attribute the
+last 300-500 MB a minute to a population rather than to "the driver". The copy architecture is
+verified stable for three minutes as it stands.

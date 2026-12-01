@@ -694,13 +694,25 @@ has its fallback (design section 22), and the decisions replay in unit tests wit
   "no host texture" warning appeared - so this round verifies the code and its test, not the path
   under pressure; recorded. Suite 963/0/59 after a rerun (the known load-sensitive
   host::card_steps flake failed once).
-- Next, in order: (1) a slot-eviction design for the 17.7 thousand held copies (the object population
-  the census leaves): the existing opt-in slot eviction evicted nothing on this title (its conditions
-  - only slots a draw makes again, none shown by a table lately - never held), so either its
-  conditions are wrong for the bindless tables this title keeps or the copies are genuinely live; the
-  census's per-class count is the figure to move, measured with two runs per arm; (2) the same
-  deferral treatment for the other host creations that can return E_OUTOFMEMORY (descriptor heaps,
-  command lists, queue allocations, the remaining uncached creation sites); (3) the sparse pair
-  repeated for the one device removal, and the net-memory A/B repeated if the class is ever made to
-  place more again; (4) same-stage comparisons, failure counting and small revertible commits; no
-  default is left on this laptop's numbers alone.
+- Round 63 (2026-12-02): three minutes at the world, twice, to verify the copy architecture over time
+  (design section 65). Both runs reached the world and lasted 180 s with **0 GPU failures**. The copy
+  machinery plateaued by about a minute and was flat to the end within a few MB: copies 965-968 /
+  829-835 MB, windows 1,420-1,438 MB, mirrors 341-347 MB, host textures 28.3-29.7 thousand / 3.24-3.47
+  GB, process resident 9.3-10.7 GB, preparing 39-50 ms. The live-texture census was flat too
+  (freeable 10.9-12.0 thousand / 760-895 MB, held 17.4-19.9 thousand / 2.4-2.7 GB). Section 63's
+  pipeline out-of-memory recovery kept working the whole time (391 / 267 put-off lines, no "host
+  pipelines failed" line). What still grows after the plateau is the process: host private +534 / +336
+  MB and commit +544 / +445 MB over the last 120 s while every cache of ours was flat; one run's free
+  memory fell 1,191 -> 525 MB, the other stayed at 1.4-1.6 GB - the driver and the title's own resource
+  population, not the copy machinery (the same attribution as sections 54, 55 and 61 from the object
+  side). Suite 964/0/59 after a rerun (the known load-sensitive host::card_steps flake failed once).
+- Next, in order: (1) a time series of the object count itself (pipelines made since the start, live
+  host resources, descriptor heaps, placed resources) beside the host private, to attribute the last
+  300-500 MB a minute to a population rather than to "the driver"; (2) a slot-eviction design for the
+  17.7 thousand held copies (the object population the census leaves): the existing opt-in slot
+  eviction evicted nothing on this title (its conditions - only slots a draw makes again, none shown
+  by a table lately - never held), so either its conditions are wrong for the bindless tables this
+  title keeps or the copies are genuinely live; the census's per-class count is the figure to move,
+  measured with two runs per arm; (3) the sparse pair repeated for the one device removal, and the
+  net-memory A/B repeated if the class is ever made to place more again; (4) same-stage comparisons,
+  failure counting and small revertible commits; no default is left on this laptop's numbers alone.
