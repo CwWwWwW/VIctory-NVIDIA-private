@@ -747,13 +747,25 @@ has its fallback (design section 22), and the decisions replay in unit tests wit
   opt-in and off: 5.5x the preparation and not demonstrated stable (1 of 2 runs lost the device - the
   owner's rule says to look at the implementation first, and the piece handling is where). Suite
   964/0/59.
-- Next, in order: (1) the object-count project's last untried lever: sharing objects for the layer's own
-  populations (windows 3.4 thousand, host textures 27 thousand, placed 38-40 thousand) needs the per-
-  object price of *our* objects now that the placed resources' release showed theirs is small: price
-  host textures and windows the same way (release/free and measure) before designing a shared heap;
-  (2) a slot-eviction design for the 17.7 thousand held copies (the existing opt-in eviction evicted
-  nothing on this title - its conditions never held - the census's per-class count is the figure to move);
-  (3) the sparse path's preparation cost (243 ms against 44 ms) and its one device removal look like
-  implementation work on the piece handling: look there before any sparse-specific tuning;
-  (4) same-stage comparisons, failure counting and small revertible commits; no default is left on this
-  laptop's numbers alone.
+- Round 68 (2026-12-02): the sparse pre-state's preparing cost located (design section 70). The sparse
+  holder's operations are now timed (SPARSE_TIME: calls/microseconds for fill, bytes, write, ptr) and
+  printed in the host ledger. A 120 s sparse run: the sends' pre-state fill was 324 thousand calls in
+  about 40 s - ~8 thousand a second - and 31.5 s of fill time, about 0.7 s of CPU a second, 80-100 µs
+  a call (the per-copy pieces' mutex, the piece index arithmetic, and lock contention on a copy sent by
+  several lists at once). Filling once a copy (Shadow::fill_pre_state_many / Sparse::fill_many) did
+  not reduce the call count (about one run a copy) and a 120 s run after it still showed ~8 thousand
+  fills a second at ~80 µs; a guard (Shadow::fills_pre_state) skips building the runs for a class copy
+  with no holder. The default (dense) run after both: world, 0 failures, 40 ms median preparing (the
+  44 ms of the round before) - no regression. Where the fix must go: fill the sparse pieces at
+  *refresh* (where the dense mirror is written) so the lock comes off the sending threads, or piece
+  access without the mutex. Until then the sparse holder stays opt-in and off; its three runs this
+  round (two device removals, one slow) stand as the record. Suite 964/0/59 (host::card_steps flaked
+  once and the suite was green on rerun).
+- Next, in order: (1) the sparse fill at refresh (or lock-free piece access): the concrete fix the
+  instrumentation points at, to be measured the same way (fills a second, fill time, median preparing);
+  (2) the object-count project's last untried lever: price the layer's own populations (windows 3.4
+  thousand, host textures 27 thousand) the way the placed resources were priced before any shared-heap
+  design; (3) a slot-eviction design for the 17.7 thousand held copies (the existing opt-in eviction
+  evicted nothing on this title - its conditions never held - the census's per-class count is the figure
+  to move); (4) same-stage comparisons, failure counting and small revertible commits; no default is
+  left on this laptop's numbers alone.

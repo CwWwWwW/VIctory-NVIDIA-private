@@ -425,14 +425,14 @@ pub(super) fn take(host: &Host, dirty: &[(std::sync::Arc<Shadow>, crate::shadow:
         // title memory into a mirror, so this is where its pre-state is kept equal to what the card
         // receives (the sparse holder's pieces that exist, or the dense fallback's bytes).
         for ((shadow, _), copy) in dirty.iter().zip(&copies) {
-            if !copy.title || !shadow.title_sends() {
+            if !copy.title || !shadow.fills_pre_state() {
                 continue;
             }
-            for &(a, to, n) in &copy.runs {
-                // SAFETY: the send's own memory, and `to` is an offset of it (its runs were packed
-                // there); the holder's piece or bytes are its own.
-                shadow.fill_pre_state(unsafe { (memory.data as *mut u8).add(to as usize) }, a, n);
-            }
+            // One call a copy: the sparse holder takes one lock for all its runs (design section 70).
+            let runs: Vec<(usize, u64, usize)> = copy.runs.iter().map(|&(to, a, n)| (to, a, n)).collect();
+            // SAFETY: the send's own memory, and `to` is an offset of it (its runs were packed
+            // there); the holder's pieces or bytes are its own.
+            shadow.fill_pre_state_many(unsafe { memory.data as *const u8 }, &runs);
         }
     }
     let work: Vec<(usize, &[(usize, usize)], usize)> = chunk_plans

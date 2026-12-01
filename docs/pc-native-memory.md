@@ -2785,3 +2785,32 @@ device removal of round 17 in mind. Two 180-second `VICTORY_PRE_STATE=sparse` ru
 **Decision.** The sparse pre-state stays opt-in and off: slower by 5.5x in preparation, and not
 demonstrated stable (1 of 2 runs lost the device while loading). The dense holder stays the default
 and the sparse mechanism keeps its record and its tests (section 43).
+
+## 70. The sparse pre-state's preparing cost located: the piece fill, about 80 us a call
+
+Section 69 found the sparse holder preparing a frame in 243 ms where the dense holder needs 44 ms, and
+a device removal in one of two runs. Per the owner's rule the implementation came first: the sparse
+holder's operations are now timed (`SPARSE_TIME`: calls and microseconds for fill, bytes, write, ptr),
+printed in the host ledger, and a 120-second sparse run was read against them.
+
+**What the counters said.** The sends' pre-state fill on that run: 324 thousand calls in about 40 s -
+**about 8 thousand a second** - and 31.5 s of fill time, i.e. **about 0.7 s of CPU a second** across the
+threads, 80-100 us a call. The calls are one per copy's send with the title as its source (there is
+about one run a copy), so the cost is the call: the per-copy pieces' mutex, the piece index arithmetic
+and the lock contention between the threads sending the same copy (a copy can be sent by several lists
+at once; each thread measures the wait, so the summed time overstates the wall time).
+
+**What was tried.** (1) The fill is now one call a copy (`Shadow::fill_pre_state_many` /
+`Sparse::fill_many`) with one lock for all its runs - it does not reduce the call count (one run a
+copy), and the 120-second run after it still showed ~8 thousand fills a second and ~80 us a call; the
+call, not the run count, is the cost. (2) A guard (`Shadow::fills_pre_state`) skips building the runs
+for a class copy with no holder at all, which is the default path's lazy copies. The default (dense)
+run after both: world reached, 0 failures, **40 ms** median preparing (the 44 ms of section 69) - no
+regression from the batching.
+
+**Where the fix has to go (next work on the sparse path, not a default to take now).** The fill at
+send time is what the dense holder does at refresh time without a lock. Filling the sparse pieces at
+**refresh** (where the dense mirror is written) would take the lock off the sending threads; the
+alternative is piece access without the mutex (pieces are stable once made; only the map's growth
+needs it). Until one of those is done, the sparse holder stays opt-in and off, and its three runs this
+round (two device removals, one slow) stand as the record.

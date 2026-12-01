@@ -773,6 +773,18 @@ impl Drop for PrePiece {
     }
 }
 
+/// Time the sparse holder's operations cost, for the preparing time the sparse pre-state was
+/// measured to add (design section 70): (calls, microseconds) for fill, bytes/bytes_mut, write and
+/// ptr - the busy wait-free dense holder has none of this.
+pub(crate) static SPARSE_TIME: [std::sync::atomic::AtomicU64; 8] =
+    [const { std::sync::atomic::AtomicU64::new(0) }; 8];
+
+/// Adds one sparse operation's time to [`SPARSE_TIME`].
+fn sparse_took(slot: usize, began: std::time::Instant) {
+    SPARSE_TIME[slot].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    SPARSE_TIME[slot + 1].fetch_add(began.elapsed().as_micros() as u64, std::sync::atomic::Ordering::Relaxed);
+}
+
 /// The sparse holder: only the 64 KiB pieces a copy ever declares shader-written
 /// (docs/research/pre-state-and-one-buffer.md H2; docs/pc-native-memory.md section 45). The
 /// merge's fetched piece is exactly one piece, so `bytes_mut` of a piece is contiguous.
@@ -840,6 +852,7 @@ impl Sparse {
     }
 
     fn bytes(&self, at: usize, n: usize) -> Option<&[u8]> {
+        let began = std::time::Instant::now();
         let index = self.index(at);
         let (lo, hi) = self.span(index);
         if at < lo || at.saturating_add(n) > hi {
@@ -847,6 +860,7 @@ impl Sparse {
         }
         let pieces = self.pieces.lock().unwrap_or_else(|e| e.into_inner());
         let piece = pieces.get(&index)?;
+        sparse_took(2, began);
         // SAFETY: inside the piece's mapping, as above.
         Some(unsafe { std::slice::from_raw_parts(piece.view.add(at - lo).cast_const(), n) })
     }
@@ -884,6 +898,7 @@ impl Sparse {
     /// Copies `[at, at + n)` from `src` into the pieces that exist, leaving the ones that do not
     /// (a range no shader write has declared keeps no pre-state). Returns the bytes copied.
     fn fill(&self, src: *const u8, at: usize, n: usize) -> usize {
+        let began = std::time::Instant::now();
         let (first, last) = (self.index(at), self.index(at + n - 1));
         let mut pieces = self.pieces.lock().unwrap_or_else(|e| e.into_inner());
         let mut copied = 0;
@@ -900,9 +915,40 @@ impl Sparse {
             unsafe { std::ptr::copy_nonoverlapping(src.add(from - at), piece.view.add(from - lo), to - from) };
             copied += to - from;
         }
+        sparse_took(0, began);
         copied
     }
 
+    /// Fills many runs with one lock: the sends of a sparse copy used to take the pieces' lock and
+    /// walk the map for every run (measured at 324 thousand calls and 31.5 s of one run's 40 s, design
+    /// section 70); a run is `(to, at, n)` - source offset, copy offset, bytes.
+    fn fill_many(&self, src: *const u8, runs: &[(usize, u64, usize)]) -> usize {
+        let began = std::time::Instant::now();
+        let mut pieces = self.pieces.lock().unwrap_or_else(|e| e.into_inner());
+        let mut copied = 0;
+        for &(to, at, n) in runs {
+            let at = at as usize;
+            if n == 0 {
+                continue;
+            }
+            let (first, last) = (self.index(at), self.index(at + n - 1));
+            for index in first..=last {
+                let (lo, hi) = self.span(index);
+                let (from, end) = (at.max(lo), (at + n).min(hi));
+                if from >= end {
+                    continue;
+                }
+                let Some(piece) = pieces.get_mut(&index) else {
+                    continue;
+                };
+                // SAFETY: inside the piece's mapping and inside the caller's source run.
+                unsafe { std::ptr::copy_nonoverlapping(src.add(to + (from - at)), piece.view.add(from - lo), end - from) };
+                copied += end - from;
+            }
+        }
+        sparse_took(0, began);
+        copied
+    }
     fn clear(&self) {
         self.pieces.lock().unwrap_or_else(|e| e.into_inner()).clear();
     }
@@ -1000,6 +1046,24 @@ impl PreState {
         }
     }
 
+    /// Fills many runs into the reference with one lock for the sparse holder (dense: one memcpy a
+    /// run, no lock). A run is `(to, at, n)` into `src`.
+    fn fill_many(&self, src: *const u8, runs: &[(usize, u64, usize)]) -> usize {
+        let dense = self.base();
+        if !dense.is_null() {
+            let mut copied = 0;
+            for &(to, at, n) in runs {
+                // SAFETY: inside the dense reference and the caller's source.
+                unsafe { std::ptr::copy_nonoverlapping(src.add(to), dense.add(at as usize), n) };
+                copied += n;
+            }
+            return copied;
+        }
+        match self.sparse.get() {
+            Some(sparse) if !runs.is_empty() => sparse.fill_many(src, runs),
+            _ => 0,
+        }
+    }
     /// Gives the dense holder back to a copy whose sparse pieces could not be made: the sparse
     /// holder's pieces go to the arena and the dense bytes become the reference.
     fn demote_to_dense(&self, dense: *mut u8) {
@@ -8232,6 +8296,17 @@ impl Shadow {
         self.pre_state.fill(src, at, n)
     }
 
+    /// The holder takes the bytes many sends made, with one lock for the sparse holder (design
+    /// section 70): a run is `(to, at, n)` - source offset into `src`, copy offset, bytes.
+    pub(crate) fn fill_pre_state_many(&self, src: *const u8, runs: &[(usize, u64, usize)]) -> usize {
+        self.pre_state.fill_many(src, runs)
+    }
+    /// Whether a send of this copy has pre-state to take: the no-mirror class's title sends with a
+    /// holder that keeps bytes (a promoted dense mirror, or the sparse pieces). Saves building the
+    /// runs for a lazy class copy that has no holder at all (design section 70).
+    pub(crate) fn fills_pre_state(&self) -> bool {
+        self.title_sends() && !self.pre_state.is_none()
+    }
     /// Whether this copy was made in the no-mirror class.
     pub(crate) fn class_no_mirror(&self) -> bool {
         self.class_no_mirror
