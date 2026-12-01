@@ -27,8 +27,9 @@ Done and measured (each with its decision record in the design doc):
   `land::tests::a_landing_keeps_a_title_write_the_card_did_not_write` now pins the rule, and section
   21 has the six-question record plus the three options for a replacement pre-state.
 
-Current test state: `cargo test -p victory-gpu --lib` = 966 passed / 0 failed / 59 ignored on the
-GNU toolchain (round 122 added the in-flight reset check's test; design section 120). The only flake is the tree's known
+Current test state: `cargo test -p victory-gpu --lib` = 967 passed / 0 failed / 59 ignored on the
+GNU toolchain (round 122 added the in-flight reset check's test, design section 120; round 123 added
+the send-source bisect's test, design section 121). The only flake is the tree's known
 `host::card_steps::tests::places_written_after_sending_are_learned` (about one run in three under
 load; passes alone). Build:
 `$env:RUSTUP_TOOLCHAIN='1.98.1-x86_64-pc-windows-gnu'` and winlibs MinGW
@@ -1754,3 +1755,31 @@ resource, while a sparse promotion has no staging and its sends are snapshots fr
   a run that lost the device - the driver resets several times and the next run can inherit a TDR
   (`s4-dense-check-r106`); a lost-device run also leaves the harness's own kill looking like an early stop,
   so read `failure_lines`/`last_err_line` in the summary, never only `world_reached`.
+
+## Round 123 (2026-12-01): the send-source bisect - forcing 19,855 title-memory sends in the dense config does not reproduce the sparse hang
+
+Worklist round 94, design section 121. Ran the send-source bisect the last round specified. Source audit
+first: the send source is chosen in the packed send path `send::take` (host/send.rs 350, via
+`shadow.title_sends()`), not in `card_record`'s `snapshot_title_ranges` fallback (host.rs 7251) - so design
+section 116's wording there holds only of the fallback (corrected in section 121). The switch was first put
+in the fallback; the runs (r110/r111) were clean but the new counter showed **0 forced sends**, so they are
+recorded as a rejected instrument placement, not as evidence. Moved to `send::take` with a counter on the
+memory line; `send_from_title` test; `cargo test -p victory-gpu --lib` = **967 passed / 0 failed / 59
+ignored**.
+
+Runs (one plain release build): `s5-send-title-r109` dense control clean; `s5-send-title-r112` dense +
+`VICTORY_SEND_TITLE=1`, **19,855 forced title-memory sends / 5,023 MB**, **clean** (world_reached=True,
+failure_lines=0, full 60 s gameplay). The class copy's send source is **not** the sparse defect; with
+section 120's negative (no in-flight reset) both cheap hypotheses are now refuted.
+- Next, in order (memory-only): (1) build the **sparse-against-dense verifier** of design section 121: at
+  a sparse promotion install a dense shadow mirror of the copy (diagnostic switch; ~268 MB of promoted
+  copies), keep it current with the dense holder's rules and compare the sparse holder's bytes against it
+  at every `fill`/`write`/`bytes_mut`/`ptr`/refresh touch, warning once with copy id, offset, both byte
+  runs and the call site; run sparse with it - a divergence names the semantic defect directly; (2) with
+  no divergence, the remaining difference is the absent staging resource (population/timing): attack the
+  compare/`before`-buffer path and submission timing; (3) fix, rerun sparse-vs-dense A/B, retry S3;
+  (4) S4 (dense-mirror deletion / by-address one-buffer rewrite); (5) adaptive-default review, slot
+  eviction, final A/B and obsolete-path cleanup. GDKX resumes only after memory workstreams 1-2 complete
+  (goal revision 4). Repository: HEAD `ce4c689` before this round's commit; keep the run discipline note
+  of round 122 (a control run must not follow a TDR closely) and always check the forced-send counter when
+  `VICTORY_SEND_TITLE` is used.
