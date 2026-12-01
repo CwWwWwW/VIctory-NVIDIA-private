@@ -1793,13 +1793,49 @@ fn patrol(host: &Host) {
     }
     *last = obs;
 }
+
+/// `VICTORY_UPCOPY_PATROL=1`: a root UAV is about to be set over the GPU virtual address range
+/// `[gpu, gpu + len)` (design section 101). Logs once per route if that range overlaps the target
+/// copy's card buffer - a cached, stale or aliased GPU virtual address, whichever code produced it.
+pub(crate) fn note_uav_va(route: &'static str, gpu: u64, len: u64) {
+    if !patrol_on() {
+        return;
+    }
+    let mut target: Option<(u64, u64, u64)> = None;
+    for shadow in crate::shadow::carded_copies() {
+        if !crate::shadow::history_target(&shadow) {
+            continue;
+        }
+        // SAFETY: a live resource's GPU virtual address (a query).
+        let at = unsafe { shadow.buffer.GetGPUVirtualAddress() };
+        target = Some((at, crate::shadow::card_size(&shadow).unwrap_or(0), shadow.id()));
+        break;
+    }
+    let Some((at, size, id)) = target else {
+        return;
+    };
+    if gpu < at.saturating_add(size) && at < gpu.saturating_add(len.max(1)) {
+        static SAID: std::sync::Mutex<Option<std::collections::BTreeSet<&'static str>>> =
+            std::sync::Mutex::new(None);
+        let mut said = SAID.lock().unwrap_or_else(|e| e.into_inner());
+        if said.get_or_insert_with(std::collections::BTreeSet::new).insert(route) {
+            tracing::warn!(
+                route,
+                gpu = format_args!("{gpu:#x}+{len:#x}"),
+                target = format_args!("{at:#x}+{size:#x}"),
+                copy = id,
+                "patrol: a root UAV is set over a GPU address range that overlaps the target copy (design section 101)"
+            );
+        }
+    }
+}
 /// `VICTORY_UPCOPY_PATROL=1`: the frame-granularity half of the patrol (design section 99). At every
 /// settled moment (once a present at most) the target copy's first sixteen bytes are read back and
 /// dated: an `info` line every 120 looks keeps it alive, a `warn` is printed whenever they change, with
 /// the frame numbers and the submission counters on both sides - so the write is dated to a frame, not
 /// to a ten-second interval.
 pub(crate) fn patrol_frame(host: &Host) {
-    if !patrol_on() {
+    if !patrol_on() || std::env::var_os("VICTORY_UPCOPY_FRAMES").is_some_and(|v| v == "0") {
         return;
     }
     static LAST: std::sync::Mutex<Option<(u64, [u8; 16], u64, u64)>> = std::sync::Mutex::new(None);

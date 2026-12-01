@@ -7267,6 +7267,7 @@ impl Host {
                                 bound_batch = Some(true);
                             }
                             list.SetComputeRootShaderResourceView(1, shadow.buffer_gpu());
+                            upcheck::note_uav_va("compare before (batch)", before_gpu, u64::from(size));
                             list.SetComputeRootUnorderedAccessView(3, before_gpu);
                             let mut out = (shared.jobs.1 as *mut [u32; 2]).add(first_job as usize);
                             for run in &runs {
@@ -7285,6 +7286,7 @@ impl Host {
                                 bound_batch = Some(false);
                             }
                             list.SetComputeRootShaderResourceView(1, shadow.buffer_gpu());
+                            upcheck::note_uav_va("compare before", before_gpu, u64::from(size));
                             list.SetComputeRootUnorderedAccessView(2, before_gpu);
                             CARD_PASSES[0].fetch_add(runs.len() as u64, Ordering::Relaxed);
                             for run in runs {
@@ -7505,6 +7507,7 @@ impl Host {
                                 }
                                 if last_bound != (key.buf_gpu, key.before_gpu) {
                                     list.SetComputeRootShaderResourceView(1, key.buf_gpu);
+                                    upcheck::note_uav_va("compare before (plan, batch)", key.before_gpu, u64::from(key.size));
                                     list.SetComputeRootUnorderedAccessView(3, key.before_gpu);
                                     last_bound = (key.buf_gpu, key.before_gpu);
                                 }
@@ -7529,6 +7532,7 @@ impl Host {
                                 }
                                 if last_bound != (key.buf_gpu, key.before_gpu) {
                                     list.SetComputeRootShaderResourceView(1, key.buf_gpu);
+                                    upcheck::note_uav_va("compare before (plan)", key.before_gpu, u64::from(key.size));
                                     list.SetComputeRootUnorderedAccessView(2, key.before_gpu);
                                     last_bound = (key.buf_gpu, key.before_gpu);
                                 }
@@ -7551,6 +7555,7 @@ impl Host {
                             let buf_gpu = r.shadow.buffer_gpu();
                             if last_bound != (buf_gpu, before_gpu) {
                                 list.SetComputeRootShaderResourceView(1, buf_gpu);
+                                upcheck::note_uav_va("compare before (ranges)", before_gpu, u64::from(size));
                                 list.SetComputeRootUnorderedAccessView(2, before_gpu);
                                 last_bound = (buf_gpu, before_gpu);
                             }
