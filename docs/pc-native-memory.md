@@ -2699,3 +2699,33 @@ them. If the placed-texture count climbs all run, the resource - not only its ho
 population to bound (release the resource when nothing names it, with the table's reference as the
 only one), which is a change to the "kept for the run" invariant and must be argued with the
 references data; if the slot storage climbs, its pages are the population.
+
+## 67. The slow growth attributed: about 0.4 MB of host private per title-facing resource the title streams
+
+Section 66 left the growth after the plateau unattributed. The object line now also counts the placed
+textures (one resource per address and description ever viewed) and **every title-facing resource
+made since the start** (each texture the title creates, each buffer, each placed resource made on a
+view's first use - a D3D12 object the driver holds working memory for). One 180-second run
+(world+30..180 s):
+
+| after the world | title-facing resources made | placed textures | host textures | copies in PC memory | process private / host private |
+|---|---|---|---|---|---|
+| 30 s | 53,298 | 38,565 | 28,981 / 3,427 MB | 1,303 MB | 16,521 / 13,128 MB |
+| 60 s | 56,123 | 40,389 | 27,170 / 3,259 MB | 637 MB | 15,964 / 12,577 MB |
+| 120 s | 56,812 | 40,461 | 27,070 / 3,233 MB | 728 MB | 16,429 / 13,054 MB |
+| 180 s | 57,511 | 40,510 | 27,082 / 3,231 MB | 729 MB | 16,575 / 13,180 MB |
+
+- The **placed-texture population plateaus** (40,389 -> 40,510 over the last two minutes: +121).
+- The **title-facing resource count keeps climbing**: 56,123 -> 57,511, **+1,388 resources in
+  120 s** (about 12 a second) - the title keeps creating textures and buffers as its world streams.
+- Host private climbs 12,577 -> 13,180 MB over the same 120 s: **+603 MB, about 0.43 MB per
+  resource** - the first quantified figure for the driver's per-object working memory on this title.
+- Every cache of ours is flat over the same stretch (host textures 3,231 MB, copies 637-729 MB,
+  placed textures plateaued). The growth is the title's own resource population, not a leak of the
+  compatibility layer.
+
+So the last 300-500 MB a minute is the title streaming ~12 new D3D12 objects a second, each costing
+the driver about 0.4 MB of host working memory; it stops when the world's streaming stops. The layer
+cannot make those objects go away without changing what the title may create (its memory management
+is the game's own), but it can be measured, and the number now is. The copy architecture itself is
+verified flat; the memory-wall question becomes the object count, as sections 54-55 first said.

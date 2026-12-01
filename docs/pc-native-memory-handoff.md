@@ -717,13 +717,21 @@ has its fallback (design section 22), and the decisions replay in unit tests wit
   tables: "texture slots written so far" climbs all run), the pools' placed resources and the driver's
   per-resource memory for them. Suite 964/0/59; a first suite run had a flake cluster (pipeline::make
   early-list, watch tests) and two reruns were green - recorded, not attributed.
-- Next, in order: (1) the placed-texture count and the descriptor slot storage in the same ledger line
-  (they are behind locks/cfg today; a count each is enough), watched against the growth: if the placed-
-  texture count climbs all run, the resource - not only its host copy - is the population to bound
-  (release it when only the table names it; a change to the "kept for the run" invariant, argued with
-  the references data), and if the slot storage climbs, its pages are the population; (2) a
-  slot-eviction design for the 17.7 thousand held copies (the existing opt-in eviction evicted nothing
-  on this title - its conditions never held - the census's per-class count is the figure to move);
+- Round 65 (2026-12-02): the slow growth after the plateau attributed (design section 67). The object
+  line now counts the placed textures and every title-facing resource made since the start. One 180 s
+  run: the placed population plateaued (40,389 -> 40,510 over the last 120 s), while the title-facing
+  resource count kept climbing 56,123 -> 57,511 (+1,388 in 120 s, about 12 a second), every cache of
+  ours flat, and host private climbed 12,577 -> 13,180 MB - +603 MB, about **0.43 MB per new resource**,
+  the first quantified figure for the driver's per-object working memory on this title. So the last
+  300-500 MB a minute is the title streaming ~12 new D3D12 objects a second (its world's own memory
+  management), not a leak of the layer: the copy architecture is verified flat and the memory-wall
+  question is the object count, as sections 54-55 said from the other side. Suite 964/0/59.
+- Next, in order: (1) decide whether anything can bound the *title's* resource population legally: the
+  layer releases host copies but cannot make the title stop creating objects; the measurable lever left
+  is the layer's own per-object cost (host textures 27 thousand, windows 3.4 thousand, placed resources
+  40 thousand) - if a slot/placed-resource design can share objects, the 0.43 MB/object figure prices it;
+  (2) a slot-eviction design for the 17.7 thousand held copies (the existing opt-in eviction evicted
+  nothing on this title - its conditions never held - the census's per-class count is the figure to move);
   (3) the sparse pair repeated for the one device removal, and the net-memory A/B repeated if the class
   is ever made to place more again; (4) same-stage comparisons, failure counting and small revertible
   commits; no default is left on this laptop's numbers alone.

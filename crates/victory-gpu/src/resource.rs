@@ -4081,11 +4081,19 @@ fn take_texture_oom() -> bool {
     TEXTURE_OOM_THREAD.with(|oom| oom.replace(false))
 }
 
+/// How many placed textures (address and description) have a resource of ours, for the memory
+/// ledger's object population (design section 67): a resource is a D3D12 object the driver holds
+/// working memory for, and the table's entries are kept for the run today.
+#[cfg(windows)]
+pub(crate) fn placed_texture_count() -> u64 {
+    PLACED_TEXTURES.lock().unwrap_or_else(|e| e.into_inner()).len() as u64
+}
+
 /// How many textures placed in title memory have a resource of ours
 /// (never released), for the memory line.
 #[cfg(all(windows, feature = "diagnostics"))]
 pub(crate) fn placed_textures() -> u64 {
-    PLACED_TEXTURES.lock().unwrap_or_else(|e| e.into_inner()).len() as u64
+    placed_texture_count()
 }
 
 /// Moves the host texture to `wanted` (a host texture state); the host
@@ -4459,6 +4467,13 @@ fn resource<'a>(this: This) -> &'a Resource {
     unsafe { &*this.cast::<Resource>() }
 }
 
+/// Title-facing resources made since the start, and the placed textures among them: the object
+/// population the memory ledger's growth is attributed against (design section 67). Textures the
+/// title creates, buffers, and the placed resources made on a view's first use - each is a D3D12
+/// object the driver holds working memory for.
+#[cfg(windows)]
+pub(crate) static RESOURCES_MADE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
 // The creation methods' own arguments, passed on.
 #[allow(clippy::too_many_arguments)]
 fn hand_out_resource(
@@ -4498,6 +4513,8 @@ fn hand_out_resource(
             twin_tried: std::sync::atomic::AtomicBool::new(false),
         },
     });
+    #[cfg(windows)]
+    RESOURCES_MADE.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     // The host copy waits for the texture's first use ([`Hosted`]).
     #[cfg(windows)]
     if desc.dimension != BUFFER {
