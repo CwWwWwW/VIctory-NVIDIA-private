@@ -33,6 +33,24 @@ unsafe extern "system" {
     fn RtlAddVectoredExceptionHandler(first: u32, handler: unsafe extern "system" fn(*mut ExceptionPointers) -> i32) -> *mut core::ffi::c_void;
     fn RtlCaptureStackBackTrace(skip: u32, capture: u32, frames: *mut *mut core::ffi::c_void, hash: *mut u32) -> u16;
     fn GetModuleHandleW(name: *const u16) -> *mut core::ffi::c_void;
+    fn RtlPcToFileHeader(pc: *mut core::ffi::c_void, base: *mut *mut core::ffi::c_void) -> *mut core::ffi::c_void;
+    fn GetModuleFileNameW(module: *mut core::ffi::c_void, name: *mut u16, size: u32) -> u32;
+}
+
+/// An address as its module's name and its offset in it (empty if no module holds it).
+fn module_of(address: usize) -> String {
+    let mut base: *mut core::ffi::c_void = std::ptr::null_mut();
+    // SAFETY: RtlPcToFileHeader fills the base of the module holding the address, or leaves it null.
+    let got = unsafe { RtlPcToFileHeader(address as *mut core::ffi::c_void, &mut base) };
+    if got.is_null() || base.is_null() {
+        return String::new();
+    }
+    let mut name = [0u16; 260];
+    // SAFETY: the buffer is the size given.
+    let n = unsafe { GetModuleFileNameW(base, name.as_mut_ptr(), name.len() as u32) } as usize;
+    let full = String::from_utf16_lossy(&name[..n.min(name.len())]);
+    let short = full.rsplit(['\\', '/']).next().unwrap_or("").to_string();
+    format!("{short}+{:#x}", address.wrapping_sub(base as usize))
 }
 
 /// How many faulting instructions are kept.
@@ -192,6 +210,13 @@ unsafe extern "system" fn note_last(info: *mut ExceptionPointers) -> i32 {
         if write { "write" } else { "read" },
     );
     text.push_str("(a data page that is not committed, or is no-access or guarded, is one no page handler can fix)\n");
+    text.push_str("its stack, by module:\n");
+    // SAFETY: up to 20 addresses are written into the array.
+    let mut frames = [std::ptr::null_mut::<core::ffi::c_void>(); 20];
+    let count = unsafe { RtlCaptureStackBackTrace(0, frames.len() as u32, frames.as_mut_ptr(), std::ptr::null_mut()) } as usize;
+    for (i, frame) in frames[..count].iter().enumerate() {
+        text.push_str(&format!("  frame {i}: {}\n", module_of(*frame as usize)));
+    }
     text.push_str("\nfaulting instructions kept:\n");
     for entry in &TABLE_ENTRIES {
         let at = entry.at.load(Ordering::Relaxed);

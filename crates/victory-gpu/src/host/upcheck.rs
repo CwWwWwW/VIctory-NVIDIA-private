@@ -32,7 +32,8 @@ pub(crate) fn on() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| {
         let on = std::env::var_os("VICTORY_UPCOPY_CHECK").is_some_and(|v| v == "1");
-        if on {
+        // (The account is opt-in by its path: a plain gated run keeps the handlers out of its way.)
+        if on && std::env::var_os("VICTORY_CRASH_NOTE").is_some() {
             super::crashnote::arm();
         }
         on

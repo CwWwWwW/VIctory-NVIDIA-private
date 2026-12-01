@@ -2379,10 +2379,13 @@ pub(crate) fn stale_pages(most: usize, say: &mut dyn FnMut(&Shadow, usize, usize
             if !crate::host::read_into(lo as *const u8, title) {
                 continue;
             }
+            // The CPU side's bytes of this page: the dense holder's, or - of a sparse holder - only
+            // what a piece holds (design section 126). A copy in the no-mirror class with a sparse
+            // holder has no base pointer at all: taking one here was the r115/r117 crash.
+            let Some(held) = shadow.pre_state_bytes(lo - start, hi - lo) else {
+                continue;
+            };
             done += hi - lo;
-            // SAFETY: inside the mapping; nothing is in the air and the
-            // submission lock is held.
-            let held = unsafe { std::slice::from_raw_parts(shadow.data().add(lo - start).cast_const(), hi - lo) };
             if held == title {
                 continue;
             }
