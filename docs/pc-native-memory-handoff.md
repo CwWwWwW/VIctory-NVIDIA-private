@@ -1042,17 +1042,18 @@ has its fallback (design section 22), and the decisions replay in unit tests wit
   - their behaviour is undocumented, so no stub was invented. Verification: the new test 1 passed;
   earlier this round full hle suite 423 passed / 1 known xmem load flake, formats 81 passed / 3
   pre-existing bcpack oracle_parity failures.
-- Round 91 (2026-12-02): the BCPack oracle-parity failures reduced to a one-block case (docs/engineering-
-  worklist.md round 61). Diagnostics added to the tests (first_mismatch/same: first differing byte with
-  block and offset), no decoder semantics touched: BC7 differs first at byte 12 of a 16-byte block
-  (bytes 0-11 agree), and the all-formats sweep reproduces it with **builtin tables, one block**, so the
-  minimal case is complete. INFERRED cause: the low-order index/weight-bit decoding path (bytes 12-15),
-  not the mode/partition/endpoint header. Next: instrument both decoders on that one block (mode and
-  partition from its ctrl7 code, indices written, bits consumed), find the first differing semantic
-  step, fix the wrong side (the oracle defines the contract), add the one-block vector as a regression
-  test, re-run the three parity tests + full formats suite + same-stage title run. Build at the round's
-  end: exit 0.
-- Next, in order: (1) fix the BCPack BC7 one-block divergence (above), then the GDKX corpus factory
+- Round 92 (2026-12-02): the BC7 divergence pinned to mode 7 (docs/engineering-worklist.md round 62).
+  An ignored diagnostic test `find_bc7_divergence` prints the exact one-block case: **ctrl7 0x0, mode 7,
+  subsets 2, columns 8, idx_bits [2,0], anchor_mask 0x8001, header_len 14**, record
+  `[0a,07,04,03,8e,cf,ca,89,7e,26,d4,9b,26,22,72,1d,4a,3f,01,0c,11,11,50,ac,2d,f1,72,14,fe,35,00,00]`;
+  optimized `80,ff,e4,19,53,85,40,c3,b3,18,b7,45,f7,d6,8c,fa` vs oracle
+  `80,ff,e4,19,53,85,40,c3,b3,18,b7,45,f3,56,d1,fc` - **first difference at block byte 12** (index
+  bits); bytes 0-11 agree. So the defect is in the index-bit decoding of BC7 mode 7 with two subsets
+  (2-bit indices, anchor bits), not the header/partition/endpoint path. Next: print both decoders' read
+  indices and consumed bit positions for this ctrl code; fix the wrong side (oracle defines the
+  contract); add the one-block vector as a regression test; run the three parity tests + full formats +
+  same-stage title run. Decoder untouched this round.
+- Next, in order: (1) fix the BC7 mode-7 index-bit divergence (above), then the GDKX corpus factory
   (C1/C2) and the remaining header calibrations (d3d12_xs.h/d3d12shader_xs.h vs victory-gpu tables, XG
   computer oracle); (2) the patrol instrument for the post-send writer of the one memory copy, then
   split the class gate into its own switch (VICTORY_UPCOPY_NO_MIRROR=1); (3) watch the adaptive default

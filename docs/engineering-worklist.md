@@ -234,3 +234,18 @@ Results (EXPERIMENTALLY-VERIFIED, same command): `cargo test -p victory-formats 
 Diagnosis so far (INFERRED, to confirm next round): a difference at bytes 12-15 of a 16-byte BC7 block points at the **low-order index bits** (weight/index decoding) rather than the mode/partition/endpoint headers (bytes 0-11 agree in the one-block case); the one-block builtin case is the exact case to step through. Candidate code paths: the BC7 index-unpacking branch in `decode` versus `ref_oracle::decode` (2/3/4-bit indices by mode and partition), the partition tables the optimized path uses (builtin vs synthetic), and any vectorized/bit-sliced index extraction.
 
 Next (selected): fix the divergence using the one-block case - instrument `decode` and `ref_oracle::decode` for that block (mode and partition from its ctrl7 code, indices written, bits consumed), find the first differing *semantic* step, correct the wrong side (the oracle defines the contract; if the oracle is wrong the document/spec must say so before changing it), add the one-block vector as a regression test, then re-run all three parity tests + the full formats suite + a same-stage title run (the BC7 decoder is on the title's texture path).
+
+## 2026-12-01, round 62: the BC7 one-block divergence pinned to mode 7, ctrl 0x0, byte 12 (index bits)
+
+Recovered state: branch `feat/pc-native-memory` at `1e05869` (clean). Continued the selected item: the BCPack BC7 divergence. Added an ignored diagnostic test `find_bc7_divergence` (run with `--ignored --nocapture`) that rebuilds exactly the record the parity tests use for the one-block case and prints the ctrl7 meta and both outputs.
+
+**The minimal case (EXPERIMENTALLY-VERIFIED, printed by the test):**
+- ctrl7 code **0x0**, **mode 7**, **subsets 2**, **columns 8**, `idx_bits [2, 0]`, `anchor_mask 0x8001`, `header_len 14`;
+- record bytes: `[0a,07,04,03,8e,cf,ca,89,7e,26,d4,9b,26,22,72,1d,4a,3f,01,0c,11,11,50,ac,2d,f1,72,14,fe,35,00,00]`;
+- `decode` (optimized): `80,ff,e4,19,53,85,40,c3,b3,18,b7,45,f7,d6,8c,fa`;
+- `ref_oracle::decode`: `80,ff,e4,19,53,85,40,c3,b3,18,b7,45,f3,56,d1,fc`;
+- **first difference at block byte 12** (index bits); bytes 0-11 (mode/partition/endpoint header and p-bits) agree.
+
+So the divergence is confined to the **index-bit decoding of BC7 mode 7 with two subsets** (the second subset's 0-bit entries in the meta show the mode-7 index layout), not to the header, the partition tables or the endpoint interpolation (the first six output bytes agree). Note the outputs agree through byte 11 and part of byte 12 - the difference is in the low index/weight bits, which matches a bit-order/offset or anchor-bit-skip difference between the two index unpackers.
+
+Next (selected, with the exact case in hand): compare the optimized decoder's BC7 index unpacking with `ref_oracle`'s for ctrl 0x0 mode 7 (two subsets, 2-bit indices, anchor bits at mask 0x8001): print, for both, the index values it reads and the bit position each consumes; the first step that differs is the defect. Fix the wrong side (the oracle defines the contract; if the oracle is wrong the bit-layout must be documented before changing it), keep the one-block vector as a regression test, run the three parity tests + full formats + a same-stage title run. The record and both outputs above are the fixture; nothing was changed in the decoder this round.

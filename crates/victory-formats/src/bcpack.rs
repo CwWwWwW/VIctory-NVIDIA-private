@@ -3351,6 +3351,35 @@ mod tests {
             );
         }
     }
+    /// Diagnostic (ignored by default): the one-block BC7 record the oracle-parity tests fail on,
+    /// with its ctrl7 code, mode/partition/rotation and the first differing byte (worklist round 61-62).
+    #[test]
+    #[ignore = "diagnostic: run with --ignored --nocapture"]
+    fn find_bc7_divergence() {
+        let builtin = Tables::builtin().unwrap();
+        let builtin_ref = ref_oracle::RefTables::builtin().unwrap();
+        let seed = 0x1234_5678_9abc_def0u64 ^ 7 ^ (1u64.rotate_left(17));
+        let recs = valid_records_for(7, &builtin, 1, seed);
+        let ctrl = u16::from(recs[0][30]) | (u16::from(recs[0][31]) << 5);
+        let meta = builtin.ctrl7_meta[usize::from(ctrl)];
+        let src = stream(&builtin_ref, &BC7_WIDTHS, 2, &recs);
+        let mut got = vec![0u8; 16];
+        let mut want = vec![0u8; 16];
+        decode(7, &src, &mut got, &builtin).unwrap();
+        ref_oracle::decode(7, &src, &mut want, &builtin_ref).unwrap();
+        eprintln!(
+            "record {:02x?} ctrl {ctrl:#x} mode {} subsets {} columns {} idx {:?} anchor {:#x} header_len {} first {:?}\n  src {:02x?}\n  got  {got:02x?}\n  want {want:02x?}",
+            recs[0],
+            meta.mode,
+            meta.subsets,
+            meta.columns,
+            meta.idx_bits,
+            meta.anchor_mask,
+            meta.header_len,
+            first_mismatch(&got, &want, 16),
+            src,
+        );
+    }
     /// Bit-exact oracle parity across all 6 formats (`BC1`, `BC3`, `BC4`, `BC5`, `BC6H`, `BC7`),
     /// both `Tables::builtin()` and synthetic tables, at strip-boundary block counts and with
     /// short, long, and reset multi-fragment streams.
