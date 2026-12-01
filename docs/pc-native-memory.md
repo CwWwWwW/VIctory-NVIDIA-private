@@ -4191,3 +4191,23 @@ the sparse configuration with it on: the section-115/116 hang (our own lists sto
 BEGIN_COMMAND_LIST with empty breadcrumbs) should either trip it (the lifetime hole is real, named
 exactly) or not (the lead moves to list/allocator *creation* under contention, or to a GPU-side stall
 the DRED report cannot name).
+
+## 118. The dense control under the same diagnostics build + DRED is clean: the sparse defect stands 3/3
+## against 2/2 clean controls
+
+Round 91 completed the A/B baseline that section 115 asked for. With the same diagnostics build and DRED
+on (`s3-dense-dred-r104`: 120 s, `VICTORY_PRE_STATE=full`, `VICTORY_D3D12_DRED=1`; logs
+`C:\work\s3-dense-dred-r104.log`, `run-s3-dense-dred-r104.err.log`): world_reached=True,
+failure_lines=0 - clean, so neither the diagnostics build nor DRED is the trigger.
+
+Cumulative sparse-vs-dense evidence:
+
+| setting | runs | outcome |
+| --- | --- | --- |
+| sparse | `s3-sparse-r100`, `s3-sparse-r102`, `s3-sparse-dred-r103` | **3/3 device lost** (0x887A0006) |
+| dense | `s3-dense-r101` (plain), `s3-dense-dred-r104` (diagnostics+DRED) | 2/2 clean (world reached, failure_lines=0) |
+
+So the sparse pre-state path's hang is real and reproducible in both builds, with a clean control each
+time. The next step remains the in-flight reset instrument of section 117: it is now the most direct way
+to distinguish "a lifetime hole exposed by sparse timing" from "a GPU-side stall that sparse timing
+triggers", and the dense control shows the run to instrument can be made cleanly comparable.

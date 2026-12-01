@@ -1677,3 +1677,20 @@ change this round; sparse stays opt-in.
   by-address one-buffer rewrite) with the attempt/control discipline; (3) adaptive-default review, slot
   eviction, final A/B and obsolete-path cleanup. GDKX resumes only after memory workstreams 1-2 are
   complete (goal revision 4). Repository: HEAD `55bfdbd` before this round's commit; clean after it.
+
+## Round 120 (2026-12-01): dense control under diagnostics+DRED is clean (sparse 3/3 vs dense 2/2)
+
+Worklist round 91, design section 118. Completed the A/B baseline: `s3-dense-dred-r104` (120 s,
+diagnostics build, VICTORY_PRE_STATE=full, VICTORY_D3D12_DRED=1) was clean (world_reached=True,
+failure_lines=0), so neither the diagnostics build nor DRED is the trigger. Cumulative: sparse
+(s3-sparse-r100, s3-sparse-r102, s3-sparse-dred-r103) = 3/3 device lost (0x887A0006); dense
+(s3-dense-r101 plain, s3-dense-dred-r104 diagnostics+DRED) = 2/2 clean. The sparse hang is real and
+reproducible in both builds with a clean control each time. No code change this round.
+- Next, in order (memory-only): (1) implement the in-flight reset instrument of design section 117
+  (list/prelude/allocator reset while a submission naming it may still be in the air; flag set at
+  submit, cleared by the landing/recycle, checked in reset, give_prelude and every allocator.Reset); run
+  it on the sparse configuration - it either names a lifetime hole (fix it) or moves the lead to a
+  GPU-side stall; (2) rerun the sparse-vs-dense A/B, retry S3; then S4 (dense-mirror deletion /
+  by-address one-buffer rewrite); (3) adaptive-default review, slot eviction, final A/B and
+  obsolete-path cleanup. GDKX resumes only after memory workstreams 1-2 are complete (goal revision 4).
+  Repository: HEAD `3f2c2e9` before this round's commit; clean after it.
