@@ -3249,3 +3249,44 @@ taken from `card_dirty` against the bytes and ranges the plan actually schedules
 the frame line already does), and print a non-zero difference - a lost range would then name the copy
 and range. If the plan is complete, the same counter runs on the refresh side (bytes a refresh wrote
 into the mirror against bytes it marked dirty).
+
+## 84. The send plan carries every byte, and 97.7% of the at-rest report was the declared-write copies' expected pre-merge state
+
+Two instruments this round, one per remaining reading from section 83.
+
+**The send plan is complete.** `host::send::take` now compares, for every copy it plans, the bytes taken
+from `card_dirty` against the bytes the plan carries (joined runs' bytes + pairs' words: a short range
+is whole words, so the two are equal exactly when nothing is dropped), and warns with the copy and the
+two figures when they differ. A 120 s sparse-with-check run: **0 warnings**. A lost range in the batched
+title-move merge is ruled out as the mass explanation.
+
+**The differing copies are overwhelmingly the declared-write ones.** The check now also splits the
+copies whose pieces differ by whether any shader was ever declared to write them, and reports what
+they are:
+
+```
+up-copy check at rest: 866 copies, 763 MB; 20810384 words in 1561 pieces differ ...
+the differing copies' history: sent=46 never=1 dirty_now=0 unmapped=0 written=45 unwritten=2
+differing copies: 0xafb8d0000+0x1800000 card=25165824 written=true changes_only=false title_sends=false ...
+```
+
+45 of 47 differing copies are `written=true`: shaders were declared to write them, so their card bytes
+are shader output and **legitimately differ** from the CPU side until the merge has run - that is the
+merge's own path, with its own checks, and the at-rest equality is not its invariant. (The earlier
+section-80 reading "no shader was declared to write the buffer" came from the check's older knowledge
+map, not from this flag.)
+
+**So the check now compares only the copies the invariant is for** - `written() == false` - and reports
+how many it skips. Same 120 s run, same stage:
+
+| | before the filter | after |
+|---|---|---|
+| words differing at rest | 20,810,384 | **483,998** |
+| pieces | 1,561 | **39** |
+| copies | 47 | **1** |
+| compared copies / bytes | 866 / 763 MB | 873 / 122 MB (466 written copies skipped) |
+
+97.7% of the report was the expected pre-merge state. **One copy still differs**: title buffer
+`0xafa3d0000+0x800000` (8 MB), not written by shaders, no dirty ranges now, sent once, title memory
+mapped - a concrete lead for the next round (the card side holds bytes from a send, the reference does
+not, and nothing is pending: the same shape section 83 described, now on a single identifiable copy).

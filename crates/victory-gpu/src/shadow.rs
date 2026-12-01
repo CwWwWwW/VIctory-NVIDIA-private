@@ -1398,6 +1398,21 @@ static TOUCHED: Mutex<Vec<std::sync::Weak<Shadow>>> = Mutex::new(Vec::new());
 /// `shadow`, just made with a card side, is noted among the copies in the
 /// card's memory; the copies let go are dropped from the list once it has
 /// doubled since that was last done.
+/// A one-line description of what the copy is, for the up-copy check's history instrument (design
+/// section 84): span, card size, whether shaders were declared to write it, whether only changed
+/// stores go up, whether its sends read title memory, and whether it is in the no-mirror class.
+pub(crate) fn upcheck_info(shadow: &Shadow) -> String {
+    let card = shadow.card.as_ref().map_or(0, |c| c.size);
+    format!(
+        "{:#x}+{:#x} card={card} written={} changes_only={} title_sends={} no_mirror={}",
+        shadow.start,
+        shadow.len,
+        shadow.written(),
+        shadow.changes_only.load(Ordering::Relaxed),
+        shadow.title_sends(),
+        shadow.class_no_mirror,
+    )
+}
 /// Whether any of the copy's bytes ever went up to the card (the up-copy check's history instrument,
 /// design section 83).
 pub(crate) fn sent_once(shadow: &Shadow) -> bool {

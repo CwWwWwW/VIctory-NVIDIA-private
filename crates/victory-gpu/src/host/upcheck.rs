@@ -531,8 +531,16 @@ fn look(host: &Host) -> Option<u64> {
     let pass = pass(host)?;
     // (copy, offset, bytes)
     let mut pieces: Vec<(std::sync::Arc<Shadow>, usize, usize)> = Vec::new();
-    let (mut dense, mut sparse, mut no_cpu, mut dirty_skipped) = (0u64, 0u64, 0u64, 0u64);
+    let (mut dense, mut sparse, mut no_cpu, mut dirty_skipped, mut written_skipped) = (0u64, 0u64, 0u64, 0u64, 0u64);
     for shadow in &copies {
+        // The at-rest equality "card side = CPU side" is only the invariant for a copy whose shaders
+        // were never declared to write it: once they were, the card's bytes are the merge's business
+        // (that path has its own checks) and differ rightly until the merge has run (design section
+        // 84). Comparing them made 95% of the old report.
+        if shadow.written() {
+            written_skipped += 1;
+            continue;
+        }
         // What has not gone up yet differs rightly.
         let dirty = shadow.card_dirty_now();
         let len = shadow.span().1 as usize & !3;
@@ -572,6 +580,7 @@ fn look(host: &Host) -> Option<u64> {
         dense,
         sparse,
         no_cpu,
+        written_skipped,
         dirty_skipped,
         "up-copy check: the look's pieces before the empty return (design section 78)"
     );
@@ -665,10 +674,16 @@ fn look(host: &Host) -> Option<u64> {
     // The history instrument (design section 83): of the differing pieces' copies, how many ever sent
     // bytes up, how many have dirty ranges now, how many have title memory mapped.
     let (mut sent, mut never, mut dirty_now, mut unmapped) = (0u64, 0u64, 0u64, 0u64);
+    let (mut written, mut unwritten) = (0u64, 0u64);
     let mut seen: BTreeMap<u64, ()> = BTreeMap::new();
     for d in &differs {
         if seen.insert(d.shadow.id(), ()).is_some() {
             continue;
+        }
+        if d.shadow.written() {
+            written += 1;
+        } else {
+            unwritten += 1;
         }
         if crate::shadow::sent_once(&d.shadow) {
             sent += 1;
@@ -689,8 +704,20 @@ fn look(host: &Host) -> Option<u64> {
         never,
         dirty_now,
         unmapped,
+        written,
+        unwritten,
         "up-copy check at rest: the differing copies' history (design section 83)"
     );
+    // What the differing copies are, up to a few, for the next question (design section 84).
+    let mut sample: Vec<String> = Vec::new();
+    let mut sampled: BTreeMap<u64, ()> = BTreeMap::new();
+    for d in &differs {
+        if sample.len() >= 8 || sampled.insert(d.shadow.id(), ()).is_some() {
+            continue;
+        }
+        sample.push(crate::shadow::upcheck_info(&d.shadow));
+    }
+    tracing::warn!("up-copy check at rest, differing copies: {}", sample.join("; "));
     tracing::info!(
         frame = crate::frame::current(),
         "up-copy check at rest: {} copies, {} MB; {words} words in {} pieces of them differ from the CPU's side",

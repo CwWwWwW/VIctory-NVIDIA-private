@@ -373,6 +373,26 @@ pub(super) fn take(host: &Host, dirty: &[(std::sync::Arc<Shadow>, crate::shadow:
                 chunk_start = idx + 1;
             }
         }
+        // The plan's completeness (design section 84): the bytes taken from `card_dirty` against
+        // the bytes this copy's plan carries. A range lost in the joined runs leaves the card side
+        // old with nothing dirty to send later.
+        let taken: u64 = ranges.iter().map(|&(a, b)| (b - a) as u64).sum();
+        let scheduled = runs.iter().map(|&(_, _, len)| len as u64).sum::<u64>() + words as u64 * 4;
+        if taken != scheduled {
+            static LOST: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+            let n = LOST.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
+            if n <= 8 || n.is_power_of_two() {
+                tracing::warn!(
+                    copy = shadow.id(),
+                    start = format_args!("{:#x}", shadow.span().0),
+                    len = shadow.span().1,
+                    taken,
+                    scheduled,
+                    title,
+                    "a send's plan does not carry the bytes its dirty ranges took (design section 84)"
+                );
+            }
+        }
         total_moves += runs.len();
         total_pair_words += words as u64;
         copies.push(Copy { runs, pairs: (at, words as u32), title });

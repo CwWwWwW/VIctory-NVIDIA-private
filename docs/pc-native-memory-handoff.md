@@ -918,10 +918,24 @@ has its fallback (design section 22), and the decisions replay in unit tests wit
   frame line does), naming the copy and range lost; then the same on the refresh side. Code kept:
   `sent_once`, `title_mapped`, the overlap instrument. Suite 964 on rerun (host::card_steps parallel-load
   flake failed twice, passes alone; recorded).
-- Next, in order: (1) the send-plan completeness counter above (a lost range names itself); then split
-  the class gate (its own switch, `VICTORY_UPCOPY_NO_MIRROR=1`) so a sparse-capable check can watch the
-  sparse path; (2) watch the adaptive default under a quiet machine and a heavy world (it is the first
-  default that reads the card's own budget); (3) a slot-eviction design for the 17.7 thousand held
-  copies (the existing opt-in eviction evicted nothing on this title - its conditions never held - the
-  census's per-class count is the figure to move); (4) same-stage comparisons, failure counting and
-  small revertible commits; no default is left on this laptop's numbers alone.
+- Round 82 (2026-12-02): the send plan is complete; 97.7% of the at-rest report was the
+  declared-write copies' expected pre-merge state (design section 84). `host::send::take` now compares
+  per copy the bytes taken from `card_dirty` against the bytes the plan carries (runs + pairs' words)
+  and warns on a difference: 120 s sparse-with-check run, **0 warnings** - a lost range in the batched
+  title-move merge is ruled out. The check now also splits differing copies by whether a shader was
+  declared to write them: **written=45 unwritten=2** of 47; a written copy's card bytes are shader
+  output and differ rightly until the merge has run (the merge's own path, with its own checks). The
+  check now compares only `written()==false` copies and reports the skips: same stage, differences go
+  **20,810,384 words / 1,561 pieces / 47 copies -> 483,998 words / 39 pieces / 1 copy** (466 written
+  copies skipped; 873 copies / 122 MB compared). **One copy still differs**: title buffer
+  `0xafa3d0000+0x800000` (8 MB), not written by shaders, no dirty ranges, sent once, title memory
+  mapped - the concrete lead for the next round. Suite 964/0/59.
+- Next, in order: (1) the one remaining differing copy (0xafa3d0000+0x800000, 8 MB): what wrote its
+  card side after the send, and where its reference went - the check now names it every pass, and its
+  per-word detail line says which value stands where; then split the class gate (own switch,
+  `VICTORY_UPCOPY_NO_MIRROR=1`) so a sparse-capable check can watch the sparse path; (2) watch the
+  adaptive default under a quiet machine and a heavy world (it is the first default that reads the
+  card's own budget); (3) a slot-eviction design for the 17.7 thousand held copies (the existing opt-in
+  eviction evicted nothing on this title - its conditions never held - the census's per-class count is
+  the figure to move); (4) same-stage comparisons, failure counting and small revertible commits; no
+  default is left on this laptop's numbers alone.
