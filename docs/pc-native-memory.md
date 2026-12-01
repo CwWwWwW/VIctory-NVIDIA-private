@@ -4167,3 +4167,27 @@ only be reset after the fence that follows its last submission has signalled; a 
 while in flight), add a diagnostics counter/assertion for "a list or its allocator reset while its
 submission may still be in the air", reproduce the sparse event with that instrument on, fix the
 lifetime hole, then rerun the sparse-vs-dense A/B and only then retry S3. Keep sparse opt-in until then.
+
+## 117. The prelude/allocator lifetime, first audit: the guards read correct, so the next step is an
+## instrument, not more reading
+
+Round 90 read the three places section 116 named, with their guards:
+
+* `HostList::give_prelude` (host.rs 10015) - documented "Only after the list's last submission
+  finished"; callers are `HostList::reset` (10055, "Only after the list's last submission finished (every
+  one is waited for)") and `list::recycle` (list.rs 422), which runs only for the lists whose submission
+  `ran` (the landing names them after the wait) and otherwise keeps/reset them;
+* `HostList::reset` recycles read-backs, scratch chunks, batch clamp buffers and the prelude under the
+  same documented precondition, and the prelude's reset/re-record path (10711-10715) runs under "the
+  prelude is not executing (every submission is waited for)";
+* allocator resets in the host's own list paths (7150, 7440, 7922, 8303, 10143, 10714) are each placed
+  at reset/re-record points whose comments carry the same "submissions waited for" condition.
+
+No violation is visible in the guards themselves. That makes the next step empirical: add a cheap
+diagnostic assertion/counter for the invariant they rely on - a list, its prelude or its allocator reset
+while a submission that names it may still be in the air (a flag set at submit and cleared only by the
+landing/recycle for that list, checked in `reset`, `give_prelude` and every `allocator.Reset`) - and run
+the sparse configuration with it on: the section-115/116 hang (our own lists stopped at
+BEGIN_COMMAND_LIST with empty breadcrumbs) should either trip it (the lifetime hole is real, named
+exactly) or not (the lead moves to list/allocator *creation* under contention, or to a GPU-side stall
+the DRED report cannot name).

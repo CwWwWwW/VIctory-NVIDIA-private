@@ -636,3 +636,11 @@ Audit (SOURCE-CONFIRMED):
 - The DRED evidence (our lists stopped at BEGIN_COMMAND_LIST with empty breadcrumbs) fits a list/allocator lifetime race: command memory reset/reused under the GPU, or an allocator reset while its list may still execute. The prelude pool (`PRELUDES`/`VICTORY_PRELUDE_POOL`, 256 kept) and every allocator reset are the places to audit.
 
 Next: audit prelude give-back/reset conditions and list-in-flight tracking; add a diagnostics counter/assertion for "a list or allocator reset while its submission may still be in the air"; reproduce the sparse event with it on; fix the lifetime hole; rerun sparse-vs-dense A/B; then retry S3. Recorded in design section 116.
+
+## 2026-12-01, round 90: prelude/allocator lifetime audit - guards read correct, next step is an instrument
+
+Recovered state: branch `feat/pc-native-memory` at `55bfdbd` (clean). Priority: memory workstreams 1-2 before GDKX. Selected item: audit prelude/allocator lifetime for the section-116 timing-race lead (handoff Round 118 next step). No code change this round - source audit only; no title run.
+
+Audit (SOURCE-CONFIRMED): `HostList::give_prelude` and `HostList::reset` carry the documented precondition "only after the list's last submission finished (every one is waited for)"; callers are `HostList::reset` and `list::recycle`, which runs only for the lists whose submission `ran` (named by the landing after the wait); the prelude reset/re-record path carries "the prelude is not executing (every submission is waited for)"; every `allocator.Reset` in the host's list paths sits at a reset/re-record point with the same condition. No violation visible in the guards.
+
+Next: add a cheap diagnostic assertion/counter for that invariant - a list, its prelude or its allocator reset while a submission naming it may still be in the air (flag set at submit, cleared only by the landing/recycle for that list; checked in `reset`, `give_prelude` and every `allocator.Reset`) - and run the sparse configuration with it on. It either trips (lifetime hole named exactly) or not (move to list/allocator creation under contention, or a GPU-side stall DRED cannot name). Then the fix, the sparse-vs-dense A/B and S3. Recorded in design section 117.

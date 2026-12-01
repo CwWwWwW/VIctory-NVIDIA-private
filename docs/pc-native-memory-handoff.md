@@ -1657,3 +1657,23 @@ allocator reset are the places to audit. No code change this round; sparse stays
   attempt/control discipline; (3) adaptive-default review, slot eviction, final A/B and obsolete-path
   cleanup. GDKX resumes only after memory workstreams 1-2 are complete (goal revision 4). Repository:
   HEAD `e1128a5` before this round's commit; clean after it.
+
+## Round 119 (2026-12-01): prelude/allocator lifetime audit - guards read correct; instrument next
+
+Worklist round 90, design section 117. Audited the prelude/allocator lifetime for the section-116
+timing-race lead: `HostList::give_prelude` and `HostList::reset` carry the documented condition "only
+after the list's last submission finished (every one is waited for)"; callers are `HostList::reset` and
+`list::recycle` (only for the lists whose submission `ran`, named by the landing after the wait); the
+prelude reset/re-record path carries "the prelude is not executing"; every `allocator.Reset` in the
+host's list paths sits at a reset/re-record point with the same condition. No violation is visible in
+the guards themselves. Therefore the next step is an instrument, not more reading: a cheap diagnostic
+assertion/counter for "a list/prelude/allocator reset while a submission naming it may still be in the
+air" (flag set at submit, cleared only by the landing/recycle; checked in `reset`, `give_prelude` and
+every `allocator.Reset`), run on the sparse configuration - it either trips (hole named exactly) or
+moves the lead to list/allocator creation under contention or a GPU-side stall DRED cannot name. No code
+change this round; sparse stays opt-in.
+- Next, in order (memory-only): (1) implement the instrument above; run the sparse configuration with it;
+  fix whatever it names; rerun the sparse-vs-dense A/B; retry S3; (2) S4 (dense-mirror deletion /
+  by-address one-buffer rewrite) with the attempt/control discipline; (3) adaptive-default review, slot
+  eviction, final A/B and obsolete-path cleanup. GDKX resumes only after memory workstreams 1-2 are
+  complete (goal revision 4). Repository: HEAD `55bfdbd` before this round's commit; clean after it.
