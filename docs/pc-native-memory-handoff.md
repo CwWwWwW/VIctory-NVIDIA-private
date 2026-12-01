@@ -1060,3 +1060,26 @@ has its fallback (design section 22), and the decisions replay in unit tests wit
   under a quiet machine and a heavy world; (4) a slot-eviction design for the 17.7 thousand held
   copies; (5) same-stage comparisons, failure counting and small revertible commits; no default is
   left on this laptop's numbers alone.
+- Round 93 (2026-12-01): the BC7 oracle-parity item is closed against the **official BCPack codec**
+  (docs/research/bcpack-oracle.md, worklist round 64). The 2026.10 GDKX toolchain's read-only
+  BCPack.dll (Python ctypes, outside the repository) compresses 37 synthetic BCn streams and
+  round-trips every one bit-exactly (BC1/3/4/5 x 64/256/300 blocks, BC6H modes 1-14 + mixed 2048,
+  BC7 modes 0-7 + mixed 2048, 189,504 raw bytes); the shipped decoder reproduces the official blocks
+  on **all 37**. The in-repo reference oracle was the wrong side: its BC7 dictionary parse skipped the
+  widths word Microsoft's decoder treats as pixel 0's index (the quirk Tables::parse already
+  documented and bc7_dictionary_indices_line_up locked). ref_oracle is cfg(test), so the fix is
+  test-only and the title path is unchanged. Tests: `cargo test -p victory-formats --lib` -> 84
+  passed / 0 failed / 9 ignored (was 81/3/7), the three oracle_parity_* tests plus
+  bc7_dictionary_indices_line_up pass, and the ignored external_packed_streams diagnostic prints
+  our==official: None for 37/37. Release build exit 0; same-stage title run `run-bcpack-r64`
+  (120 s gameplay, exe 2026-12-01 13:46:36, log C:\work\run-r240.log): world_reached=True,
+  failure_lines=0, no device removals, screenshot kept, no leftover process. The corpus is
+  regenerable and not committed (asset policy; only method + results are recorded).
+- Next, in order: (1) the GDKX corpus factory for the shader path (XBCH v3 / FSSM 0x101 containers
+  from the official dxc; the BCPack oracle is now the working pattern for official-reference
+  comparison) and the remaining header calibrations (d3d12_xs.h/d3d12shader_xs.h vs victory-gpu
+  tables, XG computer oracle); (2) the patrol instrument for the post-send writer of the one memory
+  copy, then split the class gate into its own switch (VICTORY_UPCOPY_NO_MIRROR=1); (3) watch the
+  adaptive default under a quiet machine and a heavy world; (4) a slot-eviction design for the 17.7
+  thousand held copies; (5) same-stage comparisons, failure counting and small revertible commits; no
+  default is left on this laptop's numbers alone.
