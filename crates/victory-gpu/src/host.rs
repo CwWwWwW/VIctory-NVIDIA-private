@@ -100,6 +100,56 @@ fn retired_shard() -> &'static Mutex<std::collections::VecDeque<(u64, Retired)>>
 static STARTED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 static FINISHED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
+/// The in-flight reset check ([HostList::check_in_flight],
+/// `VICTORY_IN_FLIGHT_CHECK`, on by default): how many checks were made, how
+/// many found a list being reset (or a prelude given back or re-recorded)
+/// while the submission that named it may still be in the air, and the first
+/// such finding, for the memory line.
+static IN_FLIGHT_CHECKED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static IN_FLIGHT_VIOLATIONS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static IN_FLIGHT_FIRST: Mutex<Option<String>> = Mutex::new(None);
+
+/// Whether a list whose newest submission is `submitted` (0: never submitted)
+/// may still be in the air, when `finished` is the newest submission whose
+/// every predecessor has run ([FINISHED]).
+fn in_the_air(submitted: u64, finished: u64) -> bool {
+    submitted > finished
+}
+
+/// The in-flight reset check's line, for the memory report: the checks made and
+/// the findings, or none when `VICTORY_IN_FLIGHT_CHECK=0`.
+pub(crate) fn in_flight_line() -> Option<String> {
+    if !crate::toggled!("VICTORY_IN_FLIGHT_CHECK") {
+        return None;
+    }
+    let checked = IN_FLIGHT_CHECKED.load(Ordering::Relaxed);
+    let violations = IN_FLIGHT_VIOLATIONS.load(Ordering::Relaxed);
+    let first = IN_FLIGHT_FIRST.lock().unwrap_or_else(|e| e.into_inner()).clone();
+    Some(match first {
+        None => format!(
+            "in-flight resets (VICTORY_IN_FLIGHT_CHECK): {checked} checks, none found a list reset, a prelude given back or a prelude re-recorded while its submission may still be in the air"
+        ),
+        Some(first) => format!(
+            "in-flight resets (VICTORY_IN_FLIGHT_CHECK): {checked} checks, {violations} findings; the first: {first}"
+        ),
+    })
+}
+
+#[cfg(test)]
+#[test]
+fn a_list_is_in_the_air_until_a_landing_reaches_its_submission() {
+    // Never submitted: nothing names it, it may be reset.
+    assert!(!in_the_air(0, 0));
+    assert!(!in_the_air(0, 7));
+    // Its own submission landed (FINISHED is the number of the newest landing,
+    // and every one before it landed too).
+    assert!(!in_the_air(7, 7));
+    assert!(!in_the_air(6, 7));
+    // Its submission is newer than the newest landing: it may still be in the air.
+    assert!(in_the_air(8, 7));
+    assert!(in_the_air(1, 0));
+}
+
 /// A retired object, dropped on whatever thread finishes the submission.
 #[allow(dead_code)]
 enum Retired {
@@ -1955,6 +2005,13 @@ pub(crate) struct HostList {
     epoch: std::sync::atomic::AtomicU64,
     /// The title calls that may record into the list ([`HostList::title_call`]).
     title_calls: std::sync::atomic::AtomicU64,
+    /// The number of the newest submission that named this list (0: never;
+    /// [`STARTED`]'s numbers, compared against [`FINISHED`]), set when the
+    /// list joins its flight ([`Host::send_late`], [`Host::execute_own`]).
+    /// [`HostList::reset`] and [`HostList::give_prelude`] may only run once
+    /// this is not greater than [`FINISHED`]; `VICTORY_IN_FLIGHT_CHECK` (on
+    /// by default) counts and warns once if one does not.
+    submitted_upto: std::sync::atomic::AtomicU64,
     /// The run of indirect executions the list's last one belongs to
     /// ([`crate::indirect::merge`]), and its execution if it is held back.
     indirect_run: Mutex<Option<(crate::indirect::merge::Run, Option<crate::indirect::merge::Held>)>>,
@@ -6870,6 +6927,7 @@ impl Host {
                 coming: Mutex::default(),
                 epoch: std::sync::atomic::AtomicU64::new(next_epoch()),
                 title_calls: std::sync::atomic::AtomicU64::new(0),
+                submitted_upto: std::sync::atomic::AtomicU64::new(0),
                 indirect_run: Mutex::default(),
                 holding: std::sync::atomic::AtomicBool::new(false),
                 has_placed: std::sync::atomic::AtomicBool::new(false),
@@ -8476,6 +8534,14 @@ impl Host {
             let Line { line: items, lists: flying, target, .. } = &mut *line;
             *flying += order.len();
             *target = *submitted;
+            // The lists join the flight: from here until the landing's FINISHED
+            // reaches its number they may not be reset or give a prelude back
+            // ([HostList::check_in_flight]). The steps list goes back to its pool
+            // at the landing itself, before FINISHED moves, so it is not marked
+            // (its pool's taker resets it, as the code documented before).
+            for detached in &lists {
+                detached.host().mark_submitted(sent.number);
+            }
             items.push(Late::Run(Flight {
                 number: sent.number,
                 fence: *target,
@@ -8528,6 +8594,7 @@ impl Host {
             return 0;
         };
         let number = sent.number;
+        list.mark_submitted(number);
         {
             let mut line = line();
             line.joined(&sent.back, &sent.texture_back_ranges);
@@ -10012,9 +10079,51 @@ impl HostList {
         false
     }
 
+    /// The submission `number` ([`STARTED`]'s) names this list from now on:
+    /// until [`FINISHED`] reaches it the card may still be running it, so the
+    /// list may not be reset or give its prelude back. Called when the list
+    /// joins its flight ([`Host::send_late`], [`Host::execute_own`]).
+    pub(crate) fn mark_submitted(&self, number: u64) {
+        self.submitted_upto.store(number, Ordering::Release);
+    }
+
+    /// Checked before a reset, a prelude given back or a prelude re-recorded:
+    /// `what` names the caller in the report. The list may not be touched
+    /// while a submission that named it is in the air (design section 116):
+    /// this counts the checks and, if one finds the rule broken, counts it,
+    /// warns once and keeps the first for the memory line. The call sites are
+    /// the ones the audit of design section 117 named: [`HostList::reset`],
+    /// [`HostList::give_prelude`] and the prelude's re-recording.
+    /// `VICTORY_IN_FLIGHT_CHECK=0`: no check.
+    fn check_in_flight(&self, what: &str) {
+        if !crate::toggled!("VICTORY_IN_FLIGHT_CHECK") {
+            return;
+        }
+        IN_FLIGHT_CHECKED.fetch_add(1, Ordering::Relaxed);
+        let submitted = self.submitted_upto.load(Ordering::Acquire);
+        let finished = FINISHED.load(Ordering::Acquire);
+        if !in_the_air(submitted, finished) {
+            return;
+        }
+        IN_FLIGHT_VIOLATIONS.fetch_add(1, Ordering::Relaxed);
+        let found = format!(
+            "{what} host list {:#x} of submission {submitted} while FINISHED is {finished}: it may still be in the air",
+            std::ptr::from_ref(self) as usize
+        );
+        {
+            let mut first = IN_FLIGHT_FIRST.lock().unwrap_or_else(|e| e.into_inner());
+            if first.is_none() {
+                *first = Some(found.clone());
+            }
+        }
+        static ONCE: std::sync::Once = std::sync::Once::new();
+        ONCE.call_once(|| tracing::warn!("{found} (VICTORY_IN_FLIGHT_CHECK)"));
+    }
+
     /// Its prelude to [`PRELUDES`] (or gone, past [`PRELUDES_KEPT`]). Only
     /// after the list's last submission finished.
     pub(crate) fn give_prelude(&self) {
+        self.check_in_flight("giving back the prelude of");
         if !prelude_pool() {
             return;
         }
@@ -10053,6 +10162,7 @@ impl HostList {
     /// Only after the list's last submission finished (every one is waited
     /// for).
     pub(crate) fn reset(&self) {
+        self.check_in_flight("resetting");
         // Before the epoch moves on below.
         let left_open = self.still_left_open();
         self.changed_something();
@@ -10695,6 +10805,7 @@ impl HostList {
         if barriers.is_empty() && syncs.is_empty() && uploads.is_empty() && detiles.is_empty() && aliasing.is_empty() {
             return None;
         }
+        self.check_in_flight("re-recording the prelude of");
         let mut held = self.prelude.lock().unwrap_or_else(|e| e.into_inner());
         if held.is_none() {
             let kept = if prelude_pool() { PRELUDES.lock().unwrap_or_else(|e| e.into_inner()).pop() } else { None };

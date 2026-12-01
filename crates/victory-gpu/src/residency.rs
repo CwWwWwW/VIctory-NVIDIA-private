@@ -798,6 +798,10 @@ pub(crate) fn placement_line(memory: Option<[[u64; 4]; 2]>) {
     let placement = crate::placement::line();
     let mirrors = crate::shadow::mirror_line();
     let mapped_readonly = crate::shadow::mapped_readonly_line();
+    // The in-flight reset check of design section 119 (host.rs): how many
+    // resets, preludes given back and preludes re-recorded were checked, and
+    // whether any found the submission that names the list still in the air.
+    let in_flight = crate::host::in_flight_line().map_or_else(String::new, |line| format!("; {line}"));
     let allocator_trims = format!(
         "allocators taken anew {} (lists) + {} (preludes)",
         crate::host::ALLOCATOR_TRIMS[0].load(std::sync::atomic::Ordering::Relaxed),
@@ -808,7 +812,7 @@ pub(crate) fn placement_line(memory: Option<[[u64; 4]; 2]>) {
          device-local {dl_n} ({dl_mb} MB), CPU-visible {cv_n} ({cv_mb} MB), staging {up_n} ({up_mb} MB), \
          readback {rb_n} ({rb_mb} MB), CPU-mapped VRAM {mv_n} ({mv_mb} MB), other {ot_n} ({ot_mb} MB); copies whose \
          GPU-visible side is system memory, alive {live_count} ({live_mb} MB){detail}, {total_count} ({total_mb} MB) \
-         made since the start{direct_detail}; DXGI local {local_used}/{local_budget} MB, shared {shared_used}/{shared_budget} MB; {placement}; {mirrors}; {mapped_readonly}; {allocator_trims}"
+         made since the start{direct_detail}; DXGI local {local_used}/{local_budget} MB, shared {shared_used}/{shared_budget} MB; {placement}; {mirrors}; {mapped_readonly}; {allocator_trims}{in_flight}"
     );
 }
 

@@ -4236,3 +4236,79 @@ DRED cannot name).
 
 This round's context ran out before the change could be written, tested and run; the specification above
 is the exact next action, and the repository state (handoff Round 121) carries it.
+
+## 120. The in-flight reset check: built on submission numbers (not fence values), and the sparse run made
+## 151,035 checks with no finding while still losing the device
+
+Round 93 built the section-117/119 instrument. Reading the counters first (SOURCE-CONFIRMED) corrected one
+point of section 119's specification, which is recorded here rather than rewritten:
+
+* **The comparison is in submission numbers, not host-fence values.** `STARTED`/`FINISHED` are submission
+  numbers: `submit` takes `this_submission = STARTED.fetch_add(1)` (host.rs 9046), the landings store
+  `flight.number` (8151, 8792), the synchronous path stores `this_submission` (9401), and everything that
+  asks "has this been waited for" compares numbers - `retire`/`retire_resource` (`started <= FINISHED`,
+  804/820), the present's own-list reuse (`*flown <= finished`, 15197), `bury(last)`. The flight's `fence`
+  is the host-fence value, which advances more than once per submission: the card's fetch signals
+  `*submitted += 1` (8312), and `VICTORY_GPU_TIMING` signals once a group (9349). A landed list marked with
+  a fence value can therefore compare greater than `FINISHED` (a submission number) and the check would
+  fire on correct code. So `submitted_upto` holds the submission number; section 119's hypothesis and its
+  three call sites are unchanged.
+* **The instrument.** `HostList.submitted_upto: AtomicU64` (host.rs 2008), the number of the newest
+  submission that named the list (0: never submitted), set by `HostList::mark_submitted`. It is set in
+  `Host::send_late` for every detached list of the flight, before the flight is pushed into the line, and
+  in `Host::execute_own` for the present's copy list. `HostList::check_in_flight(what)` compares it
+  against `FINISHED` through the pure `in_the_air(submitted, finished) = submitted > finished`, at the
+  three places section 117 named: `HostList::reset` (before anything), `HostList::give_prelude` (before
+  giving the prelude back) and the prelude's re-recording (before its allocator is reset). It counts every
+  check; on a finding it counts it, warns once with the path, the host list's address, the submission
+  number and `FINISHED`, and keeps the first finding for the memory line. `VICTORY_IN_FLIGHT_CHECK=0`
+  turns it off; it is on by default, being an assertion of a rule the code already documents (and one that
+  should fail closed, not need an opt-in).
+  The steps list (`Flight.own`) is deliberately not marked: `Taken::landed` returns it to `POOL` inside
+  the landing before `FINISHED` moves, and its pool's taker resets it there (card_steps 1468-1477);
+  marking it would fire on that documented order. The `CARD_WORK`/fetch preludes and `Own` lists are
+  likewise out of the check's scope: each is taken again only after its submission landed (card_done /
+  POOL push at the landing). If a later lead needs them, they need their own fence bookkeeping.
+* **The report.** Every `memory placement:` line now ends with `in-flight resets
+  (VICTORY_IN_FLIGHT_CHECK): N checks, none found a list reset, a prelude given back or a prelude
+  re-recorded while its submission may still be in the air` (residency::placement_line; the harness
+  always passes `VICTORY_MEMORY_REPORT=1`), so a run's own log proves the instrument ran and what it saw.
+* **Test.** `host::a_list_is_in_the_air_until_a_landing_reaches_its_submission` pins the comparison
+  (0 never submitted; `== FINISHED` landed; `> FINISHED` in the air). `cargo test -p victory-gpu --lib` =
+  **966 passed / 0 failed / 59 ignored** on the GNU toolchain (one new test; the 966 are the suite at
+  this commit).
+
+Runs (EXPERIMENTALLY-VERIFIED; one plain release build `cargo build --release -p victory`, the same
+binary for all runs; the harness is `C:\work\victory-test\run-arm.ps1`, logs kept there):
+
+| run (local time) | config | in-flight check | outcome |
+| --- | --- | --- | --- |
+| `s4-sparse-check-r105` (20:43-20:45) | `VICTORY_PRE_STATE=sparse` | 21,052 -> 151,035 checks, **0 findings** | **device lost**, 0x887A0006, fence 6474; world at 20:44:19, lost 48 s after it |
+| `s4-dense-check-r107` (20:48-20:50) | `VICTORY_PRE_STATE=full` | 21,080 -> 432,840 checks, **0 findings** | **clean**: world_reached=True, world at 20:49:32, failure_lines=0, the full 60 s gameplay |
+| `s4-sparse-check-r108` (20:50-20:52) | `VICTORY_PRE_STATE=sparse` | 21,113 -> 64,046 checks, **0 findings** | **device lost**, 0x887A0006, fence 4353; world at 20:52:06, lost 18 s after it |
+
+Sparse is now **5/5** device-lost (r100, r102, r103, r105, r108) against dense **3/4** clean overall
+(r101, r104, r107 clean; see the caveat below). `s4-dense-check-r106` (20:45-20:47), started ~20 s after
+r105's device loss, also lost the device (fence 4058), with the driver's own event log showing three
+resets at 20:47:05/07/10 local - the driver was still recovering from the sparse run's TDR. It is
+recorded here as a trace and is **not** a control run; r107, with the machine settled, is the control.
+
+**The negative result**: the section-116 lead - a list, its prelude or its allocator reset while the
+submission that names it may still be in the air - did **not** happen through the three paths the audit
+named, in 151,035 + 64,046 checks over two runs that each lost the device. So the sparse event is not
+that lifetime hole (that claim is now refuted for these paths, not merely unproven).
+
+Next lead (INFERRED, to be tested): the one *GPU-visible* difference left between the configurations is
+the no-mirror class's send source. A dense promotion gives the copy `card.staging`, so its sends are
+`CopyBufferRegion` from that resource; a sparse promotion has no staging, so the send is taken from title
+memory through a snapshot upload buffer (`snapshot_title_ranges`, host.rs 7678), and `card_record`'s
+branch is chosen by `shadow.class_no_mirror()` (7251). The DRED shape of sections 114/115 - the last
+commands that ran were `DispatchMesh` draws, our lists stopped at `BEGIN_COMMAND_LIST` - is a hang inside
+commands the card did start, which a data-dependent shader loop fits. The bisect separates the two sparse
+changes with the smallest possible edit: keep the dense holder (`VICTORY_PRE_STATE=full`) and add a
+diagnostic switch that takes the send from title memory for the class copies that have a dense holder
+(`VICTORY_SEND_TITLE=1`, the `class_no_mirror` branch condition in `card_record`). Dense + title-send
+failing names the send source; dense + title-send clean names the sparse holder/merge side. The latter
+then has its own audit: `PreState::write`/`fill`/`fill_from_title`/`bytes_mut` (shadow.rs 1045-1146), the
+sparse pieces' refill after a landing, and whether a piece the merge leaves unfilled is later sent or
+merged as zeros. The counters for it exist (`VICTORY_UPCOPY`, the sparse adapter of design section 78).
