@@ -947,6 +947,11 @@ impl Sparse {
         sparse_took(4, began);
         copied
     }
+    /// The existing pieces' copy offsets, for the up-copy check's sparse adapter (design section 78).
+    fn spans(&self) -> Vec<(usize, usize)> {
+        let pieces = self.pieces.lock().unwrap_or_else(|e| e.into_inner());
+        pieces.keys().map(|&index| self.span(index)).collect()
+    }
     fn clear(&self) {
         self.pieces.lock().unwrap_or_else(|e| e.into_inner()).clear();
     }
@@ -1003,6 +1008,11 @@ impl PreState {
         self.base().is_null() && self.sparse.get().is_some()
     }
 
+    /// The sparse holder's existing piece spans (copy offsets), for the up-copy check's sparse
+    /// adapter (design section 78). None for a copy without a sparse holder.
+    fn sparse_pieces(&self) -> Option<Vec<(usize, usize)>> {
+        self.sparse.get().map(|sparse| sparse.spans())
+    }
     /// Publishes the dense store a promoted copy was given: its bytes are in place before this.
     fn set(&self, dense: *mut u8) {
         self.dense.store(dense, Ordering::Release);
@@ -1061,8 +1071,8 @@ impl PreState {
         self.dense.store(dense, Ordering::Release);
     }
 
-    /// The bytes at offsets `[at, at + n)` of the copy, when the holder has them.
-    #[allow(dead_code)] // (the tests' reader)
+    /// The bytes at offsets `[at, at + n)` of the copy, when the holder has them (the tests' reader,
+    /// and the up-copy check's sparse adapter, design section 78).
     fn bytes(&self, at: usize, n: usize) -> Option<&[u8]> {
         debug_assert!(at.saturating_add(n) <= self.len, "pre-state {at}+{n} of {}", self.len);
         let dense = self.base();
@@ -8339,6 +8349,18 @@ impl Shadow {
         Some((card.staging.get().and_then(|cpu| cpu.shared()), before, card.size))
     }
 
+    /// The sparse holder's existing piece spans (copy offsets), for the up-copy check's sparse
+    /// adapter (design section 78); None for a copy without a sparse holder.
+    pub(crate) fn sparse_pieces(&self) -> Option<Vec<(usize, usize)>> {
+        self.pre_state.sparse_pieces()
+    }
+
+    /// The CPU side's bytes at copy offsets `[at, at + n)` of the pre-state, when the holder keeps
+    /// them (the sparse pieces, or the dense mirror) - the up-copy check's sparse adapter reads the
+    /// pieces through this (design section 78).
+    pub(crate) fn pre_state_bytes(&self, at: usize, n: usize) -> Option<&[u8]> {
+        self.pre_state.bytes(at, n)
+    }
     /// Lock-free check for whether this card copy has its hash-comparison
     /// `before` buffer created.
     #[inline]

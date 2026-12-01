@@ -846,11 +846,22 @@ has its fallback (design section 22), and the decisions replay in unit tests wit
   piece by piece) and bind that where staging is bound today - the tool's own missing adapter. Suite
   964/0/59 on a rerun (two parallel-load flakes recorded: host::card_steps and
   host::menu::a_change_is_saved_at_once_however_the_game_was_started, both pass on rerun and alone).
-- Next, in order: (1) the up-copy check's sparse adapter (scratch buffer from the pieces) and a sparse
-  run with it: do the pieces hold what the card holds, piece by piece? (2) watch the adaptive default
-  under a quiet machine and a heavy world (it is the first default that reads the card's own budget):
-  re-run the two 180 s runs when the desktop is quiet, and a run with the card at a different fill to
-  see the switch flip; (3) a slot-eviction design for the 17.7 thousand held copies (the existing
-  opt-in eviction evicted nothing on this title - its conditions never held - the census's per-class
-  count is the figure to move); (4) same-stage comparisons, failure counting and small revertible
-  commits; no default is left on this laptop's numbers alone.
+- Round 76 (2026-12-02): the up-copy check's sparse adapter built (design section 78). Shadow gained
+  sparse_pieces() and pre_state_bytes(at, n); upcheck::look builds a sparse copy's piece list from
+  those spans, allocates one scratch shared buffer per sparse copy, zero-fills it and copies the
+  pieces' bytes in, and binds it where it binds the staging buffer today. Compiles, suite 964/0/59; a
+  sparse run with the check on was clean (0 removals; the check's extra GPU passes still change the
+  timing, recorded). But the at-rest look printed no "look's pieces" line (added for exactly that
+  count) while "the look at rest is done" fired 22 times: look returned Some(0) before making any
+  pieces on every pass - the piece list came out empty, which is what the dirty ranges being
+  everywhere at that moment would do. What is in the tree: the adapter, the counter line and the two
+  Shadow accessors, diagnostics only (behind VICTORY_UPCOPY_CHECK), no default-path behavior.
+- Next, in order: (1) the next sparse run with the check on reads the new counter line and says why the
+  pieces are empty (copies skipped by the new match, or every piece dirty at rest in sparse mode); if
+  dirty, compare only the pieces no send has in flight; (2) watch the adaptive default under a quiet
+  machine and a heavy world (it is the first default that reads the card's own budget): re-run the two
+  180 s runs when the desktop is quiet, and a run with the card at a different fill to see the switch
+  flip; (3) a slot-eviction design for the 17.7 thousand held copies (the existing opt-in eviction
+  evicted nothing on this title - its conditions never held - the census's per-class count is the figure
+  to move); (4) same-stage comparisons, failure counting and small revertible commits; no default is
+  left on this laptop's numbers alone.

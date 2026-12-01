@@ -535,10 +535,16 @@ fn look(host: &Host) -> Option<u64> {
         // What has not gone up yet differs rightly.
         let dirty = shadow.card_dirty_now();
         let len = shadow.span().1 as usize & !3;
-        for at in (0..len).step_by(PIECE) {
-            let n = PIECE.min(len - at);
-            if !dirty.iter().any(|&(a, b)| a < at + n && b > at) {
-                pieces.push((shadow.clone(), at, n));
+        // The sparse holder's CPU side is the pieces it made, not the whole copy (design section 78).
+        let spans: Vec<(usize, usize)> = match (shadow.card_sides(), shadow.sparse_pieces()) {
+            (Some((None, ..)), Some(spans)) => spans,
+            (Some((Some(_), ..)), _) => (0..len).step_by(PIECE).map(|at| (at, PIECE.min(len - at))).collect(),
+            // No CPU side yet: nothing to compare against.
+            _ => continue,
+        };
+        for (at, n) in spans {
+            if at < len && !dirty.iter().any(|&(a, b)| a < at + n && b > at) {
+                pieces.push((shadow.clone(), at, n.min(len - at)));
             }
         }
     }
@@ -547,6 +553,32 @@ fn look(host: &Host) -> Option<u64> {
     }
     let size = (pieces.len() as u64 * ANSWER).next_multiple_of(256);
     let (found, answers) = host.shared_buffer(size)?;
+    // Sparse copies have no staging: one scratch buffer each holds their CPU side, filled from the
+    // pieces (design section 78).
+    let mut scratches: Vec<(u64, ID3D12Resource, *mut u8)> = Vec::new();
+    for shadow in &copies {
+        if !shadow.card_sides().is_some_and(|(staging, ..)| staging.is_none()) {
+            continue;
+        }
+        let Some(spans) = shadow.sparse_pieces() else { continue };
+        let len = (shadow.span().1 as usize).min(u32::MAX as usize);
+        let Some((scratch, data)) = host.shared_buffer(len as u64) else { continue };
+        // SAFETY: the mapping holds `len` bytes; zeroed first, then the pieces' bytes.
+        unsafe { std::ptr::write_bytes(data, 0, len) };
+        for (lo, hi) in spans {
+            if let Some(bytes) = shadow.pre_state_bytes(lo, hi - lo) {
+                // SAFETY: inside the scratch's `len` bytes and the piece's own bytes.
+                unsafe { std::ptr::copy_nonoverlapping(bytes.as_ptr(), data.add(lo), hi - lo) };
+            }
+        }
+        scratches.push((shadow.id(), scratch, data));
+    }
+    tracing::info!(
+        pieces = pieces.len(),
+        sparse_scratches = scratches.len(),
+        copies = copies.len(),
+        "up-copy check: the look's pieces (design section 78's sparse adapter)"
+    );
     // SAFETY: a mapping of that size.
     unsafe { std::ptr::write_bytes(answers, 0, size as usize) };
     run(host, |list| {
@@ -557,13 +589,20 @@ fn look(host: &Host) -> Option<u64> {
             list.SetComputeRootUnorderedAccessView(3, found.GetGPUVirtualAddress());
             let mut bound = 0;
             for (i, (shadow, at, n)) in pieces.iter().enumerate() {
-                let Some((Some(staging), ..)) = shadow.card_sides() else {
-                    continue;
+                let cpu_gpu = match shadow.card_sides() {
+                    Some((Some(staging), ..)) => staging.GetGPUVirtualAddress(),
+                    _ => scratches
+                        .iter()
+                        .find(|(id, ..)| *id == shadow.id())
+                        .map_or(0, |(_, scratch, _)| scratch.GetGPUVirtualAddress()),
                 };
+                if cpu_gpu == 0 {
+                    continue;
+                }
                 if bound != shadow.id() {
                     bound = shadow.id();
                     list.SetComputeRootShaderResourceView(1, shadow.buffer.GetGPUVirtualAddress());
-                    list.SetComputeRootShaderResourceView(2, staging.GetGPUVirtualAddress());
+                    list.SetComputeRootShaderResourceView(2, cpu_gpu);
                 }
                 let at = *at as u32;
                 let constants = [at, (*n / 4) as u32, at, at, (i as u64 * ANSWER) as u32];

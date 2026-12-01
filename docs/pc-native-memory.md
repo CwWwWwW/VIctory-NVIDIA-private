@@ -3048,3 +3048,29 @@ the tool's own missing adapter, not a new mechanism.
 \`host::card_steps\`: \`host::menu::tests::a_change_is_saved_at_once_however_the_game_was_started\`
 failed once (a full rerun was 964/0/59 and another only the card_steps one): both pass on rerun and
 alone - load-sensitive parallel tests, recorded, not attributed.
+
+## 78. The up-copy check's sparse adapter: built, and its at-rest look finds no pieces yet
+
+Section 77 found the up-copy check skips sparse copies because it binds the copy's staging buffer as
+the CPU side. This round gave it the adapter: a sparse copy's CPU side is its **pieces**, so
+
+- `Shadow::sparse_pieces()` (the holder's existing piece spans) and `Shadow::pre_state_bytes(at, n)`
+  (the holder's bytes, dense or sparse) were added;
+- `upcheck::look` builds its piece list per copy from those spans for a sparse copy (the whole copy
+  for a dense one; a copy with neither CPU side is skipped), allocates one **scratch shared buffer per
+  sparse copy**, zero-fills it and copies each piece's bytes in, and binds that where it binds the
+  staging buffer today.
+
+It compiles and the suite passes (964/0/59), and a sparse run with the check on was clean (0
+removals - the check's extra GPU passes still change the timing, recorded as before). But the at-rest
+look printed **no** "look's pieces" line: a line was added in `look` for exactly that count
+(pieces, sparse scratches, copies) and it never appeared while "the look at rest is done" fired 22
+times, so `look` returned **Some(0) before making any pieces** on every pass (the only early return
+that prints nothing: the piece list came out empty, which is what the dirty ranges being everywhere at
+that moment would do). The next round's first run with the new line says which: the counts will show
+whether copies are being skipped by the new match or every piece is dirty at rest in sparse mode.
+
+**What is in the tree now**: the adapter, the counter line, the two `Shadow` accessors - diagnostics
+only (behind `VICTORY_UPCOPY_CHECK`), no behavior on the default path. If the counts show the pieces
+are being filtered as dirty, the fix is to compare only the pieces no send has in flight (what the check
+already tries to do with `card_dirty_now`, which sparse mode evidently reports differently).
