@@ -3021,3 +3021,30 @@ mistake the event log's GPU error would not show by itself.
 
 The suite after the revert: 964 passed; the load-sensitive `host::card_steps` test failed in the
 parallel run twice and passes alone (recorded, not attributed).
+
+## 77. The sparse removal: compare-limited and up-copy check, and why the check cannot see sparse copies
+
+Section 76 left two evidence paths: the up-copy check (`VICTORY_UPCOPY_CHECK=1`) on the sparse pieces,
+and a compare-limited run. This round ran both, and read the check's code.
+
+**The compare-limited run** (`VICTORY_LAZY_COMPARE_MB=64`, which makes compares of big copies cover
+fewer pieces): lost its device as before (0x887A0006). The compare's coverage is not what removes the
+device (or the threshold does not reach the copies that matter).
+
+**The up-copy check does not check sparse copies at all.** Its at-rest pass walks every carded copy but
+its inner loop needs the copy's **staging buffer** (`let Some((Some(staging), ..)) = shadow.card_sides()
+else { continue };`, upcheck.rs) to bind the CPU side as a shader resource - and the sparse holder is
+exactly the copy with **no staging**. So the pieces, which are CPU memory scattered in 64 KiB views, are
+skipped: with the switch on, a sparse run showed 648 check lines (of the other, dense copies) and 0
+about sparse ones. (That run itself was clean, 0 removals - the check's extra GPU passes change the
+timing, recorded but not attributed.)
+
+**Next for the pieces, concretely**: make the check see sparse copies by copying their pieces into one
+scratch buffer per copy (a `shared_buffer` of the copy's length, filled from `pre_state.bytes` piece by
+piece) and binding that where it binds staging today; then a sparse run tells whether the pieces hold
+what the card holds, piece by piece. That is the piece-level evidence section 76 asked for, and it is
+the tool's own missing adapter, not a new mechanism.
+**Suite note.** After the game runs of the day, two parallel-suite flakes were seen besides
+\`host::card_steps\`: \`host::menu::tests::a_change_is_saved_at_once_however_the_game_was_started\`
+failed once (a full rerun was 964/0/59 and another only the card_steps one): both pass on rerun and
+alone - load-sensitive parallel tests, recorded, not attributed.

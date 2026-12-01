@@ -834,12 +834,23 @@ has its fallback (design section 22), and the decisions replay in unit tests wit
   reference, piece by piece) - if the pieces hold bytes the card never received, the compare writes
   back wrong bytes and the GPU fault follows. Suite 964 passed; the load-sensitive host::card_steps
   test failed twice in parallel and passes alone (recorded).
-- Next, in order: (1) VICTORY_UPCHECK=1 on a sparse run (the piece bytes against what the card received)
-  and, if the pieces are right, a compare-limited run (VICTORY_LAZY_COMPARE_MB) to separate the merge
-  from the send; (2) watch the adaptive default under a quiet machine and a heavy world (it is the
-  first default that reads the card's own budget): re-run the two 180 s runs when the desktop is quiet,
-  and a run with the card at a different fill to see the switch flip; (3) a slot-eviction design for
-  the 17.7 thousand held copies (the existing opt-in eviction evicted nothing on this title - its
-  conditions never held - the census's per-class count is the figure to move); (4) same-stage
-  comparisons, failure counting and small revertible commits; no default is left on this laptop's
-  numbers alone.
+- Round 75 (2026-12-02): compare-limited and up-copy check on the sparse removal (design section 77).
+  VICTORY_LAZY_COMPARE_MB=64 (fewer compared pieces of big copies) still lost the device: the compare's
+  coverage is not what removes it. The up-copy check (VICTORY_UPCOPY_CHECK=1) **does not see sparse
+  copies at all**: its at-rest pass binds the copy's staging buffer as the CPU side and skips a copy
+  without one (upcheck.rs: `let Some((Some(staging), ..)) = shadow.card_sides() else { continue }`),
+  and the sparse holder is exactly the copy with no staging - with the switch on, a sparse run had 648
+  check lines about the dense copies and none about sparse ones (that run was clean, 0 removals - the
+  check's extra passes change the timing, recorded not attributed). Next for the pieces, concretely:
+  copy a sparse copy's pieces into one scratch shared_buffer per copy (filled from `pre_state.bytes`
+  piece by piece) and bind that where staging is bound today - the tool's own missing adapter. Suite
+  964/0/59 on a rerun (two parallel-load flakes recorded: host::card_steps and
+  host::menu::a_change_is_saved_at_once_however_the_game_was_started, both pass on rerun and alone).
+- Next, in order: (1) the up-copy check's sparse adapter (scratch buffer from the pieces) and a sparse
+  run with it: do the pieces hold what the card holds, piece by piece? (2) watch the adaptive default
+  under a quiet machine and a heavy world (it is the first default that reads the card's own budget):
+  re-run the two 180 s runs when the desktop is quiet, and a run with the card at a different fill to
+  see the switch flip; (3) a slot-eviction design for the 17.7 thousand held copies (the existing
+  opt-in eviction evicted nothing on this title - its conditions never held - the census's per-class
+  count is the figure to move); (4) same-stage comparisons, failure counting and small revertible
+  commits; no default is left on this laptop's numbers alone.
