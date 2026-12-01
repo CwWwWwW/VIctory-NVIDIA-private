@@ -1244,4 +1244,17 @@ see). Tests: suite 1023: 963 passed / 1 failed / 59 ignored, the failure the kno
   next action, and continue in a new session; never compress away repository traces) are recorded in
   the goal; the same four-workstream section is above in this file (commit `0b04d7d`).
 
+## Git network note (2026-12-01, after a failed push)
+
+The direct route to github.com failed once with `Failed to connect to github.com:443 after 21064 ms`
+while a local Clash proxy listens on `127.0.0.1:7897` (direct `curl` returns 000, `curl -x
+http://127.0.0.1:7897 https://github.com` returns 200). The verified workaround for remote git
+operations is:
+
+    git -c http.proxy=http://127.0.0.1:7897 -c https.proxy=http://127.0.0.1:7897 push userfork feat/pc-native-memory
+
+It is a workaround, not a repository setting: retry the direct route first, use the proxy when the
+direct route fails, and never push anywhere but the owner's fork. `git ls-remote` through the same
+flags verified the remote head after the push.
+
 
