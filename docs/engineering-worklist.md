@@ -416,3 +416,17 @@ Verification (EXPERIMENTALLY-VERIFIED):
 
 Next, in order (memory-only): (1) submission-granularity patrol: append a 64-byte copy of the target to a small shared ring in each recorded submission's list (or a sampled subset), read the ring at the next settled moment and identify the submission index where the bytes changed, then correlate that index with the submission's recorded contents/name (the layer's per-submission diagnostics already name submissions); (2) fix the root cause with a deterministic test and a same-stage A/B (acceptance: at-rest differing copies for the target 0), then the class gate switch (`VICTORY_UPCOPY_NO_MIRROR=1`), phase 4 S3/S4, adaptive-default review, slot eviction, final A/B and obsolete-path cleanup. GDKX resumes only after memory workstreams 1-2 are done.
 
+## 2026-12-01, round 73: the remaining write forms audited - WriteBufferImmediate, timestamps, fills and upq are not the writer
+
+Recovered state: branch `feat/pc-native-memory` at `b5ce124` (clean). Priority: memory workstreams 1-2 before GDKX. Selected item: continue naming the target copy's writer (handoff Round 101 next step), starting with a source audit of the write forms not yet instrumented. No code change this round; the audit is source-confirmed.
+
+Audit (SOURCE-CONFIRMED):
+- `WriteBufferImmediate`: only for the layer's own indirect-budget buffer (`host.rs` `zero_card_budget`/`make_card_budget`, a `uav_pool` buffer), five zero u64s at offsets 0/4/8/12/16 - never a title copy;
+- timestamp commands: console `TIMESTAMP` becomes `Late::Write(Written::GpuTimestamp|SystemTimestamp, 8)`, executed at landing as a CPU write into title memory, not a card copy; title memory stays zeros in the patrol;
+- title UAV clears/fills: `ClearUnorderedAccessView*`/fills become `Step::Fill` -> `card_steps` -> `To::Buffer` -> the recorded `CopyBufferRegion` loop already instrumented (round 70 route "card step", 0 hits);
+- upq (`VICTORY_UPLOAD_QUEUE`, default off): only bounces uploads on the copy queue; copies into title card buffers still go through `Own::record`'s `CopyBufferRegion` loop, which wrote zeros for the target (round 71).
+
+So the write must come through a **GPU virtual address the layer did not intend** - a stale/aliased descriptor in one of our own passes (cached VA in a plan/view heap slot) or a title command path writing through such a VA (UNKNOWN). The next instrument is two-layered: (1) VA-range check at every root-UAV set, comparing against the target buffer range and naming the route on overlap; (2) submission-granularity patrol: a ring of 16-byte copies of the target appended after each recorded submission (one 64-byte copy per submission, read at the next settled moment), bisecting the section-99 frame-level changes to the exact submission and matching it with the layer's per-submission names. Recorded in design section 100.
+
+Next, in order (memory-only): (1) implement the VA-range check (helper in `upcheck` + call sites at the layer's own and title root-UAV sets) and the submission-granularity ring; (2) run the title with both, name the writer, fix the root cause with a deterministic test and a same-stage A/B (acceptance: 0 differing at-rest reports for the target); (3) class gate switch (`VICTORY_UPCOPY_NO_MIRROR=1`), phase 4 S3/S4, adaptive-default review, slot eviction, final A/B and obsolete-path cleanup. GDKX resumes only after memory workstreams 1-2 are done.
+

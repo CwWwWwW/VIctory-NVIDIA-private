@@ -3659,3 +3659,37 @@ between adjacent frames**, with **9-180 submissions between the two frames (medi
 21 at-rest looks still reported the copy as differing. So the write happens essentially every frame
 among a few dozen submissions, not in a rare phase, and the next granularity is the submission.
 
+## 100. The remaining write forms audited: WriteBufferImmediate, timestamp commands, fills and upq are not the writer
+
+Round 73 audited, in the source, every remaining way a value can reach a carded copy's buffer that is
+not one of the routes instrumented in sections 96-99:
+
+* **`WriteBufferImmediate`**: the layer uses it only for its own indirect-budget buffer (`host.rs`
+  `zero_card_budget`, `make_card_budget`: a `uav_pool` buffer, not a title copy; the writes are five
+  zero u64s at offsets 0/4/8/12/16). No path calls it with a title copy's buffer, so it cannot be the
+  writer (SOURCE-CONFIRMED).
+* **timestamp commands**: the console `TIMESTAMP` list commands become `Late::Write(Written::GpuTimestamp
+  | SystemTimestamp, 8)` (list.rs), executed at landing as a **CPU write into title memory**
+  (`host.rs` `what.write(at as *mut u8, bytes)`), not into a card copy; and title memory stays zeros in
+  the patrol's reads. So timestamps are not the card-side writer either (SOURCE-CONFIRMED).
+* **title UAV clears/fills**: `ClearUnorderedAccessViewUint/Float` and fills become `Step::Fill` ->
+  `card_steps` -> `To::Buffer` -> the recorded `CopyBufferRegion` loop, which is instrumented (round 70,
+  route "card step", 0 hits). The fill path therefore also cannot write the target without the route
+  firing (SOURCE-CONFIRMED).
+* **upq**: the opt-in `VICTORY_UPLOAD_QUEUE` path only bounces uploads on the copy queue; the copies
+  into title card buffers still happen on the direct queue through `Own::record`'s
+  `CopyBufferRegion` loop (section 98: the only send for the target wrote zeros). Disabling upq (its
+  default is off) would not change that (SOURCE-CONFIRMED).
+
+With sections 96-99 (no root-UAV or descriptor-table binding of the target to a shader; the one send
+for it wrote zeros; the layer's write routes 0 hits) this leaves the write forms that no current
+instrument covers: a **GPU pass of our own writing through a GPU virtual address that is not the one
+the pass was built for** (a stale/aliased descriptor, including a cached VA in a plan or a view heap
+slot), or a title command path whose translation writes through such a VA (UNKNOWN). The next
+instrument is therefore two-layered: (1) a VA-range check at every place the layer sets a root UAV,
+comparing the range against the target copy's buffer range and naming the route on overlap; (2) a
+submission-granularity patrol - a ring of 16-byte copies of the target appended after each recorded
+submission (a 64-byte copy per submission, read back at the next settled moment), so the frame-level
+changes of section 99 can be bisected to the exact submission, then matched with the layer's
+per-submission names.
+

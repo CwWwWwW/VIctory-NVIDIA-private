@@ -1337,4 +1337,22 @@ looks still report the copy differing. The instrument costs frame rate in diagno
   adaptive-default review, slot eviction, final A/B and obsolete-path cleanup. GDKX resumes only after
   memory workstreams 1-2 are complete (goal revision 4).
 
+## Round 102 (2026-12-01): the remaining write forms audited - none of them is the writer
+
+Worklist round 73, design section 100. Source audit of every write form not yet instrumented:
+`WriteBufferImmediate` is only used for the layer's own indirect-budget buffer; timestamp commands land
+as CPU writes into title memory; title UAV clears/fills go through the instrumented `card_steps` write
+loop; upq (off by default) does not write title card buffers directly. Together with Rounds 96-101 this
+leaves a GPU virtual address the layer did not intend - a stale/aliased descriptor (cached VA in a plan
+or view heap slot) or a title path writing through one (UNKNOWN). No code change this round.
+Repository state: HEAD `b5ce124` before this round's docs commit; last tests 964/0/59 clean; last title
+run run-patrol5-r72 world reached, failure_lines=0.
+- Next, in order (memory-only): (1) VA-range check at every root-UAV set (compare with the target
+  buffer's VA range, name the route on overlap) + a submission-granularity ring (16-byte copies of the
+  target appended after each recorded submission, read at the next settled moment) to bisect the
+  frame-level changes to one submission; (2) name and fix the writer with a deterministic test + A/B
+  (acceptance: 0 differing at-rest reports for the target); (3) class gate switch
+  (`VICTORY_UPCOPY_NO_MIRROR=1`), phase 4 S3/S4, adaptive-default review, slot eviction, final A/B and
+  obsolete-path cleanup. GDKX resumes only after memory workstreams 1-2 are complete (goal revision 4).
+
 
