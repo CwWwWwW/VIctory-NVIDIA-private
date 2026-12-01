@@ -2923,10 +2923,30 @@ fn soft_keep(filled: u64, soft: u64, kept: (u64, u64)) -> (u64, u64) {
 /// driver-side memory of its resource (about 130 KB a copy at world, section 53), what it costs is the
 /// upload that re-makes it. The figure is the age past which a copy is not worth keeping mapped.
 fn old_mapped_ms() -> u64 {
-    static MS: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
-    *MS.get_or_init(|| {
-        std::env::var("VICTORY_TEXTURE_OLD_MS").ok().and_then(|v| v.trim().parse::<u64>().ok()).unwrap_or(0)
-    })
+    // `VICTORY_TEXTURE_OLD_MS` names it; unset, it is on when the CARD is pressured and off when it is
+    // not - a default from the host's own measured figures, not from a fixed age (design section 72).
+    match std::env::var("VICTORY_TEXTURE_OLD_MS").ok().and_then(|v| v.trim().parse::<u64>().ok()) {
+        Some(ms) => ms,
+        None => card_pressured_old_ms(),
+    }
+}
+
+/// The age past which a mapped-but-idle host copy may go while the card is near its budget (30 s),
+/// or 0 when it is not: looked at once every five seconds (`crate::host::video_memory` is a query to
+/// the adapter). A card under pressure is where releasing cache copies costs nothing and buys the
+/// VRAM a page-in needs; on a card with room the copies stay as the cache they are.
+fn card_pressured_old_ms() -> u64 {
+    static LAST: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    static MS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let now = crate::host::coarse_ms();
+    let last = LAST.load(std::sync::atomic::Ordering::Relaxed);
+    if now >= last.saturating_add(5_000) && LAST.compare_exchange(last, now, std::sync::atomic::Ordering::Relaxed, std::sync::atomic::Ordering::Relaxed).is_ok() {
+        let pressured = crate::host::host()
+            .and_then(|h| h.video_memory())
+            .is_some_and(|[budget, used, ..]| budget > 0 && used >= budget / 10 * 9);
+        MS.store(u64::from(pressured) * 30_000, std::sync::atomic::Ordering::Relaxed);
+    }
+    MS.load(std::sync::atomic::Ordering::Relaxed)
 }
 
 /// Lets go of the host copies of textures the title fills that nothing

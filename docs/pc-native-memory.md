@@ -2479,6 +2479,9 @@ arms, about 0.7-1.2 GB less host private and 0.2-0.6 GB less local VRAM. Prepare
 the spread (49 ms final against 40-76 for the off arms; all arms world, 0 failures). The release is a
 cache change with no new global state beyond its counters.
 
+> **Annotated by section 72:** the switch stayed off then; since section 72 it is on by default (30 s)
+> when the card is at 90% of its own budget or more, and off on a card with room. The measurements
+> below stand as the reason it was not made a fixed default.
 ## 61. What holds the live host textures: a census, and the 30-second release re-measured with the fixed build
 
 **The census.** The host ledger now says, of the live host textures, how many the sweep *could* take
@@ -2858,3 +2861,37 @@ in the whole suite's parallel run another test's `note_used` on that key made th
 consistently (it passed alone). It now gives its pipelines keys of their own. Two full runs after:
 964 passed (one of them had the known load-sensitive `host::card_steps` flake, which passes alone -
 recorded, not attributed).
+
+## 72. The 30-second release is on by default when the card is near its budget
+
+Section 61 left `VICTORY_TEXTURE_OLD_MS` off with its numbers: releasing mapped-but-idle host copies
+empties the freeable class (about 12 thousand copies, 0.7-0.9 GB) but does not move the host private
+memory, so it was not taken as a default. What it does buy, though, is **VRAM** - and the card is the
+other wall (6.3-6.6 GB of a 7.1 GB budget in these runs, with the allocation pressure that comes with
+it). The owner's rule is that a default may depend on the host's own measured figures: so it does.
+
+**What changed.** `VICTORY_TEXTURE_OLD_MS` still overrides everything when set (0: never). Unset, the
+first call in each five seconds asks the adapter for the card's budget and use
+(`host::video_memory`): **at 90% of the budget or more the age is 30 s, below it 0** - a card with room
+keeps its copies as the cache they are, a pressured card lets the mapped-but-idle ones go (the sweep's
+own guards apply: a fill of title memory, nothing but its resource naming it, the host did not write
+it). A host whose adapter query answers nothing keeps the old behavior (off).
+
+**Verification**, two 180-second runs with no switch set (same machine, same load):
+
+| arm | world | GPU failures | median preparing | fps | live host textures | local VRAM | host private |
+|---|---|---|---|---|---|---|---|
+| adaptive (a) | yes | 0 | 43 ms | 15.1 | 21,211 (3,018 MB, device-local 20,910) | 6,455 MB | 13,260 MB |
+| adaptive (b) | yes | 0 | 44 ms | 14.3 | (same shape; 3,990 placed copies superseded) | 6,582 MB | 13,381 MB |
+
+Against the 180-second default runs before it (section 66: 27-30 thousand live host textures /
+3.2-3.5 GB, preparing 40-44 ms, host private 12.6-13.5 GB): the adaptive default releases about six
+to nine thousand copies, holds **about 0.3-0.7 GB less VRAM in host textures**, keeps the preparing
+time and fps where they were, and does not move the host private figure. The freeable class is
+emptied at the world (1,436 copies / 201 MB left against 11-13 thousand before).
+
+**Assumption and trade-off.** A copy idle for 30 s whose title memory is still mapped is cache: if the
+title reads it again the copy is re-made and uploaded (that was the cost the switch was kept off for;
+in these runs it did not show in the preparing time). The pressure test is on the host's own budget,
+so any card near its own wall takes the same default; a card with room keeps the cache. The query is
+once per five seconds, and a host without the DXGI query keeps the old behavior.

@@ -777,11 +777,21 @@ has its fallback (design section 22), and the decisions replay in unit tests wit
   the_title_gets built empty-shader pipelines (empty key) and collided with the global early list in the
   parallel suite - it now uses keys of its own; two full runs 964 passed (one with the known
   host::card_steps flake, green alone).
+- Round 70 (2026-12-02): the 30-second release on by default when the card is near its budget (design
+  section 72; section 61 annotated). VICTORY_TEXTURE_OLD_MS still overrides; unset, the first call in
+  each 5 s asks the adapter for the card's budget and use: at 90% or more the age is 30 s, below it 0 -
+  a card with room keeps its copies, a pressured one lets the mapped-but-idle ones go (the sweep's own
+  guards). Two 180 s runs with no switch: world, **0 GPU failures**, preparing 43 / 44 ms, 15.1 / 14.3
+  fps, live host textures **21,211 (3,018 MB, device-local 20,910)** against 27-30 thousand / 3.2-3.5 GB
+  of the runs before, local VRAM 6,455 / 6,582 MB, host private 13,260 / 13,381 MB, 4,213 / 3,990
+  placed copies superseded. About six to nine thousand copies and 0.3-0.7 GB of VRAM released, no
+  preparing or fps change, no host-private movement. The freeable class is emptied at the world (1,436
+  copies / 201 MB against 11-13 thousand). Suite 964/0/59.
 - Next, in order: (1) lock-free sparse piece access (or a cursor-walked piece map) to take the last 2x
-  off the sparse path, measured the same way (fill counters, median preparing); (2) the object-count
-  project's last untried lever: price the layer's own populations (windows 3.4 thousand, host textures
-  27 thousand) the way the placed resources were priced before any shared-heap design; (3) a
-  slot-eviction design for the 17.7 thousand held copies (the existing opt-in eviction evicted nothing
-  on this title - its conditions never held - the census's per-class count is the figure to move);
-  (4) same-stage comparisons, failure counting and small revertible commits; no default is left on this
-  laptop's numbers alone.
+  off the sparse path, measured the same way (fill counters, median preparing); (2) watch the adaptive
+  default under a quiet machine and a heavy world (it is the first default that reads the card's own
+  budget): re-run the two 180 s runs when the desktop is quiet, and a run with the card at a different
+  fill to see the switch flip; (3) a slot-eviction design for the 17.7 thousand held copies (the
+  existing opt-in eviction evicted nothing on this title - its conditions never held - the census's
+  per-class count is the figure to move); (4) same-stage comparisons, failure counting and small
+  revertible commits; no default is left on this laptop's numbers alone.
