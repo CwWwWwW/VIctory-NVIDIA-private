@@ -606,3 +606,13 @@ Verification:
 - After revert: suite **964 passed / 1 failed / 59 ignored** with the known `watch::tests::a_late_fault_leaves_the_guard_taken_since` flake (passes alone, 1/0); release rebuilt (exit 0).
 
 Conclusion: the sparse pre-state path has an implementation defect (reproducible 2/2, dense control clean); the default stays dense, sparse remains opt-in. Next: diagnose under `VICTORY_PRE_STATE=sparse VICTORY_D3D12_DRED=1` with a diagnostics build to capture the removal report, audit the sparse holder/promotion/send/merge paths, fix, rerun the A/B, then retry S3. Recorded in design section 113.
+
+## 2026-12-01, round 87: the sparse pre-state defect - first DRED report (our own lists stopped at op 46)
+
+Recovered state: branch `feat/pc-native-memory` at `7f41c93` (clean). Priority: memory workstreams 1-2 before GDKX. Selected item: diagnose the reproduced sparse pre-state defect (handoff Round 115 next step). No code change this round - diagnosis only; the default stays dense (sparse opt-in).
+
+Diagnosis run: diagnostics build (`cargo build --release -p victory --features diagnostics`), title run `s3-sparse-dred-r103` (120 s; `VICTORY_PRE_STATE=sparse`, `VICTORY_D3D12_DRED=1`; logs `C:\work\s3-sparse-dred-r103.log`, `C:\work\victory-test\run-s3-sparse-dred-r103.err.log`): world_reached=True, failure_lines=2, device lost again (0x887A0006) - 3/3 for the sparse path (dense control clean in round 86).
+
+DRED report (diagnostics build; debug layer unavailable on this host): last completed commands were `DispatchMesh` draws (`[mesh 8fc72d8fa74c12f0, pixel 3488a0567a9d10df]`, 10 and 6 groups); the lists in flight where the device stopped: `a list stopped at command 0 of 3 (op 46) of "victory host list 707"`, `... command 0 of 2 (op 46) of ""`, `... command 0 of 338 (op 46) of "victory ..."`.
+
+Lead: device stopped at **op 46 in our own host lists** right behind mesh dispatches. Next: decode op 46 in `list.rs`, read the recording of "victory host list 707", and audit how sparse pre-state work (`declare_pre_state`/`promote`, sparse holder pieces filled from title memory) interacts with lists in flight (timing of promotion at refresh, lifetime/mapping of sparse piece memory across flights vs the dense mirror's single mapping); write a focused test if isolatable; fix; rerun the sparse-vs-dense A/B before retrying S3. Recorded in design section 114.

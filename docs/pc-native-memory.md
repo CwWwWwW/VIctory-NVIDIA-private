@@ -4076,3 +4076,34 @@ list/commands (the event reproduces), then audit the sparse holder's `ensure`/`p
 `declare_pre_state`, the sends/merge and the `pre_state_bytes` sparse adapter, fix it, rerun the same
 A/B, and only then retry the S3 default flip. S4 (dense-mirror deletion / by-address one-buffer rewrite)
 follows the same discipline: attempt, measure against a control, keep only what the A/B supports.
+
+## 114. The sparse pre-state defect, first DRED report: our own host lists stopped at op 46, after mesh
+## dispatches
+
+Round 87 reran the (now known to be reproducible) sparse path on the diagnostics build with DRED on -
+`cargo build --release -p victory --features diagnostics`, run `s3-sparse-dred-r103` (120 s,
+`VICTORY_PRE_STATE=sparse`, `VICTORY_D3D12_DRED=1`; logs `C:\work\s3-sparse-dred-r103.log`,
+`run-s3-sparse-dred-r103.err.log`): world_reached=True, failure_lines=2, device lost again - **3 of 3
+for the sparse path**, versus the clean dense control.
+
+The DRED removal report (the diagnostics build's own report, since the D3D12 debug layer is unavailable
+on this host) named the lists in flight where the device stopped:
+
+* `command 4 ran [mesh 8fc72d8fa74c12f0, pixel 3488a0567a9d10df] (a mesh dispatch of 10 groups, the
+  list's 1 ...)`, `command 6 ran` the same pipelines with 6 groups - the last commands that ran;
+* `a list stopped at command 0 of 3 (op 46) of "victory host list 707", its pipelines {}`,
+* `a list stopped at command 0 of 2 (op 46) of ""`,
+* `a list stopped at command 0 of 338 (op 46) of "victory ..."`.
+
+So the device stopped at **op 46 in our own host lists**, right behind `DispatchMesh` draws
+(`[mesh 8fc72d8fa74c12f0, ...]`) with their bindings (word 8/9 heap slots shown in the report). This is
+the first actionable lead on the sparse defect: decode op 46 in `list.rs`'s op table, read the recording
+of "victory host list 707", and check how the sparse pre-state work - `declare_pre_state`/`promote`
+and the sparse holder's pieces filled from title memory - interacts with lists in flight (when the
+promotion happens at refresh time versus when the lists that reference the copy run, and whether the
+sparse piece memory stays alive/mapped across those flights, unlike the dense mirror's single mapping).
+
+Next: decode op 46; audit that list's recording and the sparse holder's lifetime/mapping against in
+flight lists; write a focused deterministic test if the interaction can be isolated (e.g. a unit test
+that promotes a sparse copy while a flight holding its range is in the air); fix; rerun the same A/B
+(sparse vs dense control) before retrying the S3 default flip.

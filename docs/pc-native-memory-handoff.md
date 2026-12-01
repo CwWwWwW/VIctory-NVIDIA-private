@@ -1601,3 +1601,22 @@ class-gate event, which makes it debuggable.
   rewrite) with the same attempt/control discipline; (3) adaptive-default review, slot eviction, final
   A/B and obsolete-path cleanup. GDKX resumes only after memory workstreams 1-2 are complete (goal
   revision 4). Repository: HEAD `bb28c36` before this round's commit; working tree clean after it.
+
+## Round 116 (2026-12-01): the sparse pre-state defect - first DRED report
+
+Worklist round 87, design section 114. Reproduced the sparse pre-state defect on the diagnostics build
+with DRED on (`s3-sparse-dred-r103`, 120 s, VICTORY_PRE_STATE=sparse VICTORY_D3D12_DRED=1):
+world_reached=True, failure_lines=2, device lost again (3/3 for the sparse path; dense control was clean
+in round 86). The diagnostics build's DRED report names the lists in flight where the device stopped:
+last completed commands were DispatchMesh draws ([mesh 8fc72d8fa74c12f0, pixel 3488a0567a9d10df], 10 and
+6 groups), then `a list stopped at command 0 of 3 (op 46) of "victory host list 707"`,
+`command 0 of 2 (op 46) of ""`, `command 0 of 338 (op 46) of "victory ..."` - i.e. the device stopped at
+**op 46 in our own host lists** behind mesh dispatches. No code change this round; default stays dense,
+sparse opt-in.
+- Next, in order (memory-only): (1) decode op 46 in `list.rs`, read the recording of "victory host list
+  707", and audit how sparse pre-state (`declare_pre_state`/`promote`, piece fill from title memory,
+  sparse holder lifetime/mapping) interacts with lists in flight; write a focused deterministic test if
+  isolatable; fix; rerun the sparse-vs-dense A/B, then retry S3; (2) S4 (dense-mirror deletion /
+  by-address one-buffer rewrite) with the attempt/control discipline; (3) adaptive-default review, slot
+  eviction, final A/B and obsolete-path cleanup. GDKX resumes only after memory workstreams 1-2 are
+  complete (goal revision 4). Repository: HEAD `7f41c93` before this round's commit; clean after it.
