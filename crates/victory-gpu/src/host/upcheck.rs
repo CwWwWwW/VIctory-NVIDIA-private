@@ -1641,6 +1641,21 @@ pub(crate) fn patrol_on() -> bool {
     *ON.get_or_init(|| std::env::var_os("VICTORY_UPCOPY_PATROL").is_some_and(|v| v == "1"))
 }
 
+/// `VICTORY_UPCOPY_NO_MIRROR=1`: while the up-copy check runs, let the no-mirror class stand too (the
+/// check's sparse adapter compares a copy without a CPU side against its pieces, design section 78).
+/// Off by default: the check's dense comparison wants the mirror as its reference. Its own switch, so
+/// the class gate can be reviewed apart from the class itself (workstream 2's "class gate as its own
+/// switch").
+pub(crate) fn no_mirror_gate() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| no_mirror_gate_of(std::env::var_os("VICTORY_UPCOPY_NO_MIRROR").as_deref()))
+}
+
+/// The gate's value for an environment setting, kept apart from the environment for the test.
+fn no_mirror_gate_of(setting: Option<&std::ffi::OsStr>) -> bool {
+    setting.is_some_and(|v| v == "1")
+}
+
 /// `VICTORY_UPCOPY_PATROL=1`: a layer command writes the target copy's card buffer (design section
 /// 97). Logs once per route, so the run says which of the layer's own writers reaches the target.
 pub(crate) fn note_writer(route: &'static str, resource: &ID3D12Resource, detail: String) {
@@ -1917,4 +1932,18 @@ pub(crate) fn patrol_frame(host: &Host) {
         }
     }
     *last = Some((frame, first, begun, finished));
+}
+
+#[cfg(test)]
+mod gate_tests {
+    use super::*;
+    use std::ffi::OsStr;
+
+    #[test]
+    fn the_no_mirror_gate_is_its_own_switch_and_off_by_default() {
+        assert!(!no_mirror_gate_of(None));
+        assert!(no_mirror_gate_of(Some(OsStr::new("1"))));
+        assert!(!no_mirror_gate_of(Some(OsStr::new("0"))));
+        assert!(!no_mirror_gate_of(Some(OsStr::new("true"))));
+    }
 }

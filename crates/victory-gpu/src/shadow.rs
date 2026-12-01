@@ -608,7 +608,12 @@ pub(crate) fn mapped_readonly_line() -> String {
 pub(crate) fn no_mirror() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| {
-        crate::toggled!("VICTORY_NO_MIRROR") && !send_changed() && !crate::picked::on() && !crate::host::upcheck::on()
+        crate::toggled!("VICTORY_NO_MIRROR")
+            && !send_changed()
+            && !crate::picked::on()
+            // The at-rest check wants the mirror as its reference, unless it is asked to use its own
+            // sparse adapter for the class (`VICTORY_UPCOPY_NO_MIRROR=1`, design section 110).
+            && (!crate::host::upcheck::on() || crate::host::upcheck::no_mirror_gate())
     })
 }
 
