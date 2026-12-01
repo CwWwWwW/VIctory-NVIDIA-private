@@ -430,3 +430,16 @@ So the write must come through a **GPU virtual address the layer did not intend*
 
 Next, in order (memory-only): (1) implement the VA-range check (helper in `upcheck` + call sites at the layer's own and title root-UAV sets) and the submission-granularity ring; (2) run the title with both, name the writer, fix the root cause with a deterministic test and a same-stage A/B (acceptance: 0 differing at-rest reports for the target); (3) class gate switch (`VICTORY_UPCOPY_NO_MIRROR=1`), phase 4 S3/S4, adaptive-default review, slot eviction, final A/B and obsolete-path cleanup. GDKX resumes only after memory workstreams 1-2 are done.
 
+## 2026-12-01, round 74: the VA-range check at the compare passes - no overlap with the target
+
+Recovered state: branch `feat/pc-native-memory` at `9310726` (clean). Priority: memory workstreams 1-2 before GDKX. Selected item: design section 100's first instrument (VA-range check) at the layer's own compare UAV sites.
+
+Change (`crates/victory-gpu/src/host/upcheck.rs`, `src/host.rs`; diagnostics only, off by default): `upcheck::note_uav_va(route, gpu, len)` compares a range about to be set as a root UAV with the target copy's card buffer range and logs once per route on overlap; called at the five compare-pass UAV sites (`before_gpu`, `key.before_gpu`); `patrol_frame` gains `VICTORY_UPCOPY_FRAMES=0` to keep diagnostic runs at speed.
+
+Verification (EXPERIMENTALLY-VERIFIED):
+- `cargo test -p victory-gpu --lib` = **964 passed / 0 failed / 59 ignored** (28.83 s, clean); release build exit 0.
+- Title run `run-patrol6-r74` (120 s; CHECK=1, HISTORY_START=0xafa3d0000, PATROL=1, FRAMES=0; logs `C:\work\run-r267.log`, `run-patrol6-r74.err.log`): world_reached=True, failure_lines=0, no device removals, no leftover process.
+- **VA-range check: 0 hits** - the compare passes' hash-buffer UAVs never overlap the target, so the cached before-hash VA hypothesis is refuted at those sites; at-rest patrol still caught 13 changes / 16 observations with title_changed=0. Recorded in design section 101.
+
+Next, in order (memory-only): (1) extend the VA-range check to the remaining sites (pairs pass UAV over a copy's buffer, indirect dispatch writes, by-address raw UAV slots, draw-side root UAV, ambient/gpudetile) and add the submission-granularity ring (16-byte target copies appended after each recorded submission) to bisect the frame-level changes to one submission; (2) name and fix the writer with a deterministic test + same-stage A/B (acceptance: 0 differing at-rest reports for the target); (3) class gate switch (`VICTORY_UPCOPY_NO_MIRROR=1`), phase 4 S3/S4, adaptive-default review, slot eviction, final A/B and obsolete-path cleanup. GDKX resumes only after memory workstreams 1-2 are done.
+

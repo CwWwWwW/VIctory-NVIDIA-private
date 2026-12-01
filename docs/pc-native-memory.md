@@ -3693,3 +3693,27 @@ submission (a 64-byte copy per submission, read back at the next settled moment)
 changes of section 99 can be bisected to the exact submission, then matched with the layer's
 per-submission names.
 
+## 101. The VA-range check at the compare passes: no overlap with the target
+
+Section 100's next instrument, first layer. **Design (SOURCE-CONFIRMED):** `upcheck::note_uav_va(route,
+gpu, len)` compares a GPU virtual address range about to be set as a root UAV against the target copy's
+card buffer range (base and size from `GetGPUVirtualAddress`/`card_size`) and logs once per route on
+overlap. It is called at the five UAV sites of the layer's own compare passes - the per-send compare
+(`before_gpu` hash buffers), the plan-key compare (`key.before_gpu`) and the at-rest range compare
+(`before_gpu`) - i.e. exactly where a cached/stale hash-buffer VA would be written by our own compute
+passes. The frame patrol also gained `VICTORY_UPCOPY_FRAMES=0` to keep a diagnostic run at speed.
+
+**Run (`run-patrol6-r74`, 120 s; switches CHECK=1, HISTORY_START=0xafa3d0000, PATROL=1, FRAMES=0; logs
+`C:\work\run-r267.log`, `run-patrol6-r74.err.log`).** world_reached=True, failure_lines=0, no device
+removals, no leftover process; `victory-gpu --lib` 964/0/59 clean; release build exit 0. **The VA-range
+check never fired: 0 overlaps** at the compare passes' UAV sites, so the cached before-hash VA
+hypothesis is refuted there. The at-rest patrol still caught 13 changes in 16 observations with
+`title_changed=0`.
+
+Remaining uninstrumented VA sites (next layer): the pairs pass's UAV over a copy's card buffer
+(`host.rs`, writes scatter pairs directly into the copy), the indirect-dispatch argument writes, the
+by-address raw UAV slots in `draw.rs`/`memory.rs`, the draw-side root UAV value (`root_uav`), and
+`ambient.rs`/`gpudetile.rs` own passes; and the submission-granularity ring of section 100 (a 16-byte
+copy of the target appended after each recorded submission, read at the next settled moment) remains the
+instrument that can bisect the frame-level changes to one submission if the VA sources stay clean.
+

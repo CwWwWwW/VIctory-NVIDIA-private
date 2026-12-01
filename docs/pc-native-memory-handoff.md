@@ -1355,4 +1355,23 @@ run run-patrol5-r72 world reached, failure_lines=0.
   (`VICTORY_UPCOPY_NO_MIRROR=1`), phase 4 S3/S4, adaptive-default review, slot eviction, final A/B and
   obsolete-path cleanup. GDKX resumes only after memory workstreams 1-2 are complete (goal revision 4).
 
+## Round 103 (2026-12-01): the VA-range check at the compare passes finds no overlap
+
+Worklist round 74, design section 101. Added `upcheck::note_uav_va` - a GPU address range about to be
+set as a root UAV is compared with the target copy's card buffer range, logging once per route on
+overlap - and called it at the five compare-pass UAV sites (`before_gpu`, `key.before_gpu`);
+`VICTORY_UPCOPY_FRAMES=0` keeps diagnostic runs at speed. Run `run-patrol6-r74` (120 s, CHECK=1,
+HISTORY_START=0xafa3d0000, PATROL=1, FRAMES=0; logs `C:\work\run-r267.log`, `run-patrol6-r74.err.log`):
+world_reached=True, failure_lines=0, no device removals, no leftover process; tests 964/0/59 clean;
+release build exit 0; **VA-range check 0 hits**, at-rest patrol 13 changes / 16 observations with
+title_changed=0. The cached before-hash VA hypothesis is refuted at those sites.
+- Next, in order (memory-only): (1) extend the VA-range check to the remaining UAV sites (pairs pass,
+  indirect dispatch writes, by-address raw slots, draw-side root UAV, ambient/gpudetile) and add the
+  submission-granularity readback ring (16-byte target copies after each recorded submission, read at
+  the next settled moment) to bisect the frame-level changes to a single submission; (2) name and fix
+  the writer with a deterministic test and a same-stage A/B (acceptance: 0 differing at-rest reports for
+  the target); (3) class gate switch (`VICTORY_UPCOPY_NO_MIRROR=1`), phase 4 S3/S4, adaptive-default
+  review, slot eviction, final A/B and obsolete-path cleanup. GDKX resumes only after memory
+  workstreams 1-2 are complete (goal revision 4).
+
 
