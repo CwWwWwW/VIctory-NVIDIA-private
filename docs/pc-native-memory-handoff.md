@@ -1000,15 +1000,28 @@ has its fallback (design section 22), and the decisions replay in unit tests wit
   discard is not the writer. Next instrument: a patrol - each at-rest pass compares the copy's first
   bytes with the last read and, when they change, prints the just-completed submissions' state - so the
   writer is caught between two recorded instants. Suite 964/0/59.
-- Next, in order: (1) the patrol instrument above for the post-send writer of the one copy, then the fix
-  it points at (a stale descriptor/cached view of a reused address, a clear/copy on the host resource,
-  or an internal pass binding the wrong copy); then split the class gate into its own switch
-  (`VICTORY_UPCOPY_NO_MIRROR=1`) so a sparse-capable check can watch the sparse path; (2) the GDKX
-  reference work the goal now names (extract the E: package into a workspace outside it, then the P0
-  items of the GDK document: XG layout oracle tests, shader corpus factory, header calibration of
-  error codes/structures/enums/slots, GUID/constant regression fixtures); (3) watch the adaptive default
-  under a quiet machine and a heavy world (it is the first default that reads the card's own budget);
-  (4) a slot-eviction design for the 17.7 thousand held copies (the existing opt-in eviction evicted
-  nothing on this title - its conditions never held - the census's per-class count is the figure to
-  move); (5) same-stage comparisons, failure counting and small revertible commits; no default is left
-  on this laptop's numbers alone.
+- Round 88 (2026-12-02): the GDKX reference work began and its first item is done (docs/engineering-
+  worklist.md, round log). The package `E:\2026.10-GDKX-10.0.26100.9661` was used read-only: two
+  administrative extractions (`msiexec /a`, no install) into `C:\work\gdkx-extract\` produced the
+  flat Scarlett toolchain (`GXDK\bin\Scarlett\dxc.exe` + `dxcompiler_xs.dll` + ...) and the GXDK
+  headers (d3d12_xs.h 2.0 MB, dxcapi_xs.h 61 KB, xg_xs.h, d3d12shader_xs.h). The official compiler
+  reports `dxc.exe --version` = 1.8 - 2610.2608.12522.14643 (HLSL Compiler for Scarlett). A compute
+  shader compiled with `-T cs_6_6 -rootsig-define RS` produced a 4136-byte container; its DXIL part
+  matches `crates/victory-shader/src/native.rs` field by field (program version 0x00050066, DXIL magic,
+  dxil_version 0x106, bitcode 112/1632, XDAT at +0x18 with 5 entries and base 0x24, kinds
+  0x07/0x0a/0x12/0x0d/0x10, native blob at 0x6f0 size 0x130), and `dxc -dumpbin` prints the XBOX
+  SHADER COMPILER section (asic GFX10, code_size 256, VGPR 6, SGPR 14, shader hash c69047ad...).
+  `victory.exe translate u1_cs.bin --list` then **translated 1 of 1 programs (14 IR instructions),
+  tracked 2 descriptors and emitted 1 of 1 compute DXIL** - the official toolchain's output goes
+  through the current translator end to end (HEAD 097378b). Baseline `victory-shader` suite: 462
+  passed / 0 failed / 9 ignored in 397.93 s. The E: package itself was not modified.
+- Next, in order: (1) the GDKX corpus factory (C1/C2 of the GDK document): expand the reference corpus
+  (PS/VS/MS/lib, wave64, -Zi PDB variants, both console targets), scripted field diff against
+  native.rs, and use the official `-dumpbin` as the reference for a GFX10 decode differential; then the
+  header calibration items (d3d12_xs.h/d3d12shader_xs.h against victory-gpu's tables, xg_xs.h against
+  victory-formats::xg, XGameErr.h against HLE literals); (2) the patrol instrument for the
+  post-send writer of the one memory copy, then split the class gate into its own switch
+  (`VICTORY_UPCOPY_NO_MIRROR=1`) so a sparse-capable check can watch the sparse path; (3) watch the
+  adaptive default under a quiet machine and a heavy world; (4) a slot-eviction design for the 17.7
+  thousand held copies; (5) same-stage comparisons, failure counting and small revertible commits; no
+  default is left on this laptop's numbers alone.
