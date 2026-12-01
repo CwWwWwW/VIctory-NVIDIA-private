@@ -810,12 +810,23 @@ has its fallback (design section 22), and the decisions replay in unit tests wit
   missing), so the layer's messages - and the failing command - cannot be got this way here; that run
   also failed at loading (world_reached=False, device removed), recorded and not attributed. The
   release binary was swapped for the diagnostics one for that run only and restored.
-- Next, in order: (1) the sparse removal's evidence without the debug layer: the Windows event log / WER
-  TDR report (engine and faulting page), or a relay wait that times out at 5 s and dumps the last
-  submission, the sparse figures and the fence/completed values before failing; (2) watch the adaptive
-  default under a quiet machine and a heavy world (it is the first default that reads the card's own
-  budget): re-run the two 180 s runs when the desktop is quiet, and a run with the card at a different
-  fill to see the switch flip; (3) a slot-eviction design for the 17.7 thousand held copies (the
-  existing opt-in eviction evicted nothing on this title - its conditions never held - the census's
-  per-class count is the figure to move); (4) same-stage comparisons, failure counting and small
-  revertible commits; no default is left on this laptop's numbers alone.
+- Round 73 (2026-12-02): the sparse removal narrowed (design section 75). The Windows event log has a
+  matching **nvlddmkm Event ID 153 "Error occurred on GPUID: 100"** at the same second as every
+  device removal of the last hours (10:03:43/45, 10:00:26/27, 9:53:19/21, 9:29:05, 10:12:49), with **no
+  Display 4101 TDR and no WER/LiveKernelReport**: the driver logged a GPU-level error and removed the
+  device - an invalid GPU access or command, not a watchdog on a long frame. Controls: sparse with the
+  release mechanisms off (OLD_MS=0, SUPERSEDE=0) still lost the device (2 x 0x887A0006); sparse env
+  with **NO_MIRROR=0** (the sparse holder never installed, the run is the dense one) was **clean**
+  (world, 0 failures, 33 frame lines). So the release mechanisms are cleared and the sparse holder's
+  own path is implicated. Next inside it: between promotion and sends the sparse branch differs from
+  dense in keeping title sends and in having **no card.staging** (dense promote_with sets it), so the
+  bring-up takes snapshot_title_ranges where dense takes snapshot_private_ranges - the next experiment
+  is to give the sparse copy a staging buffer (or force the private-range bring-up). Suite 964/0/59.
+- Next, in order: (1) the sparse holder's staging/bring-up experiment above (the narrowed suspect:
+  no card.staging after promotion, title-range bring-up); (2) watch the adaptive default under a quiet
+  machine and a heavy world (it is the first default that reads the card's own budget): re-run the two
+  180 s runs when the desktop is quiet, and a run with the card at a different fill to see the switch
+  flip; (3) a slot-eviction design for the 17.7 thousand held copies (the existing opt-in eviction
+  evicted nothing on this title - its conditions never held - the census's per-class count is the figure
+  to move); (4) same-stage comparisons, failure counting and small revertible commits; no default is
+  left on this laptop's numbers alone.

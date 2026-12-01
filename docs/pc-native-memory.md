@@ -2952,3 +2952,39 @@ loading before).
 names the engine and the faulting page when a removal happens; alternatively the relay's wait could
 time out (5 s) and dump the last submission, the sparse figures and the fence/completed values before
 failing, instead of waiting for the removal. Both are host-side evidence, not the debug layer's.
+
+## 75. The sparse removal narrowed: the sparse holder's own path, and a GPU-level error in the event log
+
+Section 74 could not use the D3D12 debug layer (this PC has none). This round got the evidence from
+the host and from the Windows event log, and narrowed the failure by control runs.
+
+**The event log.** Every device removal of the last hours has a matching **nvlddmkm Event ID 153,
+"Error occurred on GPUID: 100"** at the same second (10:03:43/45 for the debug-layer run, 10:00:26/27
+for the control, 9:53:19/21 for the lock-free run, 9:29:05 for section 71's, 10:12:49 for this round's
+first control). There is **no Display 4101 (TDR/watchdog reset)** and no LiveKernelReport/WER dump:
+the driver did not reset the GPU from a hung engine - it logged a GPU-level error and the device was
+removed. That is the shape of an **invalid GPU access or invalid command**, not a watchdog on a long
+frame, and it supports the implementation-defect-first reading of sections 73.
+
+**The controls.**
+
+| arm | world | device removals |
+|---|---|---|
+| sparse, with the release mechanisms off (`VICTORY_TEXTURE_OLD_MS=0`, `VICTORY_TEXTURE_SUPERSEDE=0`) | yes | **2 (0x887A0006)** |
+| sparse env, no-mirror class **off** (`VICTORY_NO_MIRROR=0`: the sparse holder is never installed, the run is the dense one) | yes | **0**, 33 frame lines |
+
+- The release mechanisms (adaptive old copies, superseded placed copies) are **not** the cause: with
+  both off the sparse run still lost its device.
+- With the class off - so that no sparse holder exists at all - the same environment and machine were
+  clean. **The sparse holder's path itself is implicated** (and the event log shows no nvlddmkm 153
+  for that run).
+
+**Where inside the sparse path to look next** (from the code, for the next round): between a class
+copy's promotion and its sends, the sparse branch differs from the dense one in exactly two ways: the
+copy keeps reading title memory at its sends (`title_sends`), and it has **no `card.staging`**
+(`promote` installs the holder and declares but does not set the staging the dense `promote_with`
+sets), so the card-side bring-up takes `snapshot_title_ranges` where a dense copy would take
+`snapshot_private_ranges`. The pre-state pieces themselves are CPU memory and cannot fault the GPU.
+The next experiment is to give the sparse copy a staging buffer despite the sparse holder (or to force
+the private-range bring-up with a small temporary mirror), isolating whether the fault is in the
+title-range bring-up or in the merge that consumes the pieces.
