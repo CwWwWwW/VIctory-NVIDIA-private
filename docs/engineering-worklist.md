@@ -358,3 +358,17 @@ Verification (EXPERIMENTALLY-VERIFIED):
 
 Next, in order (memory-only while workstreams 1-2 are open): (1) name the GPU writer: instrument the descriptor path - per submission, the root UAVs and descriptor entries whose GPU VA range overlaps the target buffer's VA, with the executing shader's hash/stage and its `stores`/`stores_by_address` classification (leading hypothesis: a root-descriptor UAV over a title buffer with a host copy, whose stores are never declared); (2) if it is a declaration gap, fix the declaration/merge path with a deterministic test and a same-stage A/B (patrol change rate = 0 is the acceptance signal); (3) then the class gate switch (`VICTORY_UPCOPY_NO_MIRROR=1`) and phase 4 S3/S4, the adaptive-default review, slot eviction, and the final A/B + obsolete-path cleanup. GDKX workstream resumes only after those.
 
+## 2026-12-01, round 69: the bind-side instruments - the target copy is never bound to a shader
+
+Recovered state: branch `feat/pc-native-memory` at `50e40c7` (clean). Priority binding: memory workstreams 1-2 before GDKX (goal revisions 4/5). Selected item: name the GPU-only writer of the divergent card-side copy (handoff Round 97 / design section 95's leading candidate: an undeclared view/descriptor over the copy's card buffer).
+
+Change (`crates/victory-gpu/src/host/upcheck.rs`, `src/draw.rs`; diagnostics only, off by default): `upcheck::patrol_on()` exposes the switch; with it, the two routes that can hand a carded copy's buffer to a shader log themselves once for the target: root UAVs (`root_uav`'s find closure, with `writes`) and descriptor-table buffer views (`readable`, with kind/`STORES`/`write_skip`).
+
+Verification (EXPERIMENTALLY-VERIFIED):
+- `cargo test -p victory-gpu --lib` = **964 passed / 0 failed / 59 ignored** (23.19 s) - clean this time.
+- Release build exit 0; title run `run-patrol3-r69` (same switches as round 68; logs `C:\work\run-r256.log`, `run-patrol3-r69.err.log`): world_reached=True, failure_lines=0, no device removals, no leftover process.
+- Patrol: 15 observations (11 changed / 4 unchanged), **title_changed=0 and cpu_changed=0** in every observation, submission deltas 56-530 - the same GPU-only signature as rounds 68/97.
+- **The bind-side instruments never fired (0 hits)**: the target copy is never bound through a root UAV nor a descriptor-table buffer view in the whole run. So the section-95 lead (a title shader writing the copy through the layer's translated buffer bindings) is refuted for this title; the writer is one of the layer's own GPU/host-recorded writers (send/refresh staging, card_steps copies, an internal pass) or an uninstrumented route. Recorded in design section 96.
+
+Next, in order (memory-only while workstreams 1-2 are open): (1) hook the remaining writers: log once for the target at every `Shadow::refresh`, every send destination, every `card_steps` copy step and every host-recorded `CopyBufferRegion` whose destination is the target, with the source of the bytes (title memory / mirror / staging / GPU), and run the same title test - whichever fires between two patrol looks names the writer; (2) fix the demonstrated defect with a deterministic test and a same-stage A/B (acceptance: patrol change rate 0); (3) the class gate switch (`VICTORY_UPCOPY_NO_MIRROR=1`), phase 4 S3/S4, adaptive-default review, slot eviction, final A/B and obsolete-path cleanup. The GDKX line resumes only after workstreams 1-2 are done.
+

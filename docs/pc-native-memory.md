@@ -3544,3 +3544,36 @@ instrument names or rules out the descriptor path: log, per submission, the root
 entries whose GPU VA range overlaps the target buffer's range, with the shader hash/stage and the
 program's `stores`/`stores_by_address` classification.
 
+## 96. The bind-side instruments: the target copy is never bound to a shader
+
+Design section 95 left one leading candidate for the divergent copy's GPU-only writer: a view or
+descriptor the layer builds over the copy's card buffer without declaring the write. Round 69 added the
+bind-side half of the patrol: with `VICTORY_UPCOPY_PATROL=1` (and `VICTORY_HISTORY_START=<hex>`), every
+place that could hand the target copy's card buffer to a shader logs itself once:
+
+* root UAVs (`draw.rs` `root_uav`'s find closure): a root descriptor built over the target, and whether
+  the write declaration is asked for (`writes`);
+* descriptor-table buffer views (`draw.rs` `readable`): the kind (SRV/UAV) and whether the declaration
+  gate (`STORES` / `write_skip`) would run.
+
+**Run (2026-12-01, `run-patrol3-r69`; same switches as section 95, 120 s, logs
+`C:\work\run-r256.log`, `run-patrol3-r69.err.log`).** world_reached=True, failure_lines=0, no device
+removals, no leftover process. Patrol: 15 observations (11 changed / 4 unchanged), **title_changed=0
+and cpu_changed=0** again, submission deltas 56-530. **The bind-side instruments never fired: 0 hits.**
+The target copy is never bound through a root UAV and never through a descriptor-table buffer view in
+the whole run - so the writer is not a title shader reached through the layer's translated buffer
+bindings (at least through these two routes), and section 95's leading candidate is refuted for this
+title.
+
+**What remains, narrowed (INFERRED).** (1) One of the layer's own GPU passes or host-recorded commands
+writing the copy's card buffer without going through `Shadow::refresh`/`gpu_writes`/`shader_writes`:
+the send path (its staging/upload slot is a recycled shared buffer, so a stale slot would write another
+copy's staged bytes into this copy's card side) and the host-recorded copy steps (`host/card_steps.rs`)
+are now the first suspects - they are the only code left that writes into a carded copy's buffer; (2) an
+uninstrumented binding route (placed/aliased buffers; the by-address raw slots are ruled out - 3
+numbered copies/6 pages, the target is not among them). The next instrument hooks the remaining
+writers rather than the shaders: log once for the target copy at every `Shadow::refresh`, every send
+destination, every `card_steps` copy step and every host-recorded `CopyBufferRegion` whose destination
+is the target, with the bytes' source (title memory / mirror / staging / GPU); whichever fires between
+two patrol looks names the writer.
+

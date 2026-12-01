@@ -1257,4 +1257,23 @@ It is a workaround, not a repository setting: retry the direct route first, use 
 direct route fails, and never push anywhere but the owner's fork. `git ls-remote` through the same
 flags verified the remote head after the push.
 
+## Round 98 (2026-12-01): the target copy is never bound to a shader - the writer is on the layer's own side
+
+Worklist round 69, design section 96. Added the bind-side half of the patrol (diagnostics only): with
+`VICTORY_UPCOPY_PATROL=1`, a root UAV (`draw.rs` `root_uav`) or a descriptor-table buffer view
+(`readable`) built over the target copy logs itself once with the declaration state. Run
+`run-patrol3-r69` (120 s, same switches; logs `C:\work\run-r256.log`, `run-patrol3-r69.err.log`):
+world_reached=True, failure_lines=0, no device removals, no leftover process; 15 observations
+(11 changed / 4 unchanged), title_changed=0 and cpu_changed=0 throughout, deltas 56-530; and **0
+bind-side hits** - the target is never handed to a shader through a root UAV or a descriptor-table view.
+So the section-95 lead (a title shader writing the copy through translated bindings) is refuted for this
+title. Tests: `victory-gpu --lib` 964 passed / 0 failed / 59 ignored (clean), release build exit 0.
+- Next, in order (memory-only): (1) hook the remaining writers for the target - `Shadow::refresh`, send
+  destinations, `card_steps` copy steps, host-recorded `CopyBufferRegion` destinations - with the source
+  of the bytes, and run the same title test; whichever fires between two patrol looks names the writer;
+  (2) fix it with a deterministic test and a same-stage A/B (acceptance: patrol change rate 0); (3) then
+  the class gate switch (`VICTORY_UPCOPY_NO_MIRROR=1`), phase 4 S3/S4, adaptive-default review, slot
+  eviction, final A/B and obsolete-path cleanup. The GDKX workstream resumes only after memory
+  workstreams 1-2 are complete (goal revision 4).
+
 
