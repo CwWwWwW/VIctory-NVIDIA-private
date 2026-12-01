@@ -710,3 +710,13 @@ Run `s5-dense-gate-r116` (21:21-21:22; `VICTORY_PRE_STATE=full` + `VICTORY_UPCOP
 Candidate loci (SOURCE-CONFIRMED reading, not confirmed): upcheck.rs 609-635 (sparse adapter scratch fill) and 650-671 (dispatch binding); shadow.rs 7525/8098/8145 upcheck-gated note paths that materialise a CPU-side slice. The title's crash dump went to the transient `T:` and is gone, so the next reproduce must keep the dump or add bounds logging that names the copy/offset.
 
 Next: (1) reproduce r115 with the crash kept (first-chance handler or a kept dump), adding per-copy bounds logging/asserts to the sparse adapter (id, span len, sparse spans, scratch mapping) so the faulting copy is named; (2) once the check survives, use the gated sparse configuration as the TDR oracle + sparse-vs-dense A/B; (3) the dense-shadow verifier (design 121) stays the mainline lead for the sparse TDR; (4) fix, rerun A/B, retry S3; then S4, adaptive defaults, slot eviction, final A/B and cleanup.
+
+## 2026-12-01, round 97: the up-copy check's sparse adapter is guarded and cleared - the crash persists without its copies
+
+Recovered state: branch `feat/pc-native-memory` at `71cefdc` (clean). Priority: memory workstreams 1-2 before GDKX. Selected item: guard/log the sparse adapter, then rerun the gated sparse configuration (design section 123 next step). Code changed, tested, run.
+
+Change (upcheck.rs 609-660): a scratch mapped at null or a sparse span outside its copy is now counted, named once and left out instead of copied; a summary warning reports counts. `cargo test -p victory-gpu --lib` = 967/0/59 (first run hit the tree's known flake, rerun passed); release build ok.
+
+Run `s5-sparse-gate-r117` (13:26; sparse + `VICTORY_UPCOPY_CHECK=1` + `VICTORY_UPCOPY_NO_MIRROR=1`): **world_reached=False**, same unhandled `0xc0000005 at ucrtbase.dll+0xeda30 (read 0x0)`, and **no guard fired** - the adapter's own CPU copies are cleared. Last up-copy line before the crash: the at-rest look (824 copies, 79 MB, 0 differing words, frame 999). The faulting copy lies elsewhere in the class-gate+check+sparse combination (submission-side looks, upcheck_info, or a shadow note path).
+
+Next: (1) bracket `upcheck::order`/`upcheck::reads`/the at-rest tail/`shadow::upcheck_info` with markers or run under a first-chance handler that records the caller, then fix; (2) then the gated sparse configuration as the TDR oracle + sparse-vs-dense A/B; (3) the dense-shadow verifier (design 121) stays the mainline lead; (4) fix, rerun A/B, retry S3; then S4, adaptive defaults, slot eviction, final A/B and cleanup.

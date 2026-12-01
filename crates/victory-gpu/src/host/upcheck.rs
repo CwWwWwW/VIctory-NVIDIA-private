@@ -607,17 +607,39 @@ fn look(host: &Host) -> Option<u64> {
     // Sparse copies have no staging: one scratch buffer each holds their CPU side, filled from the
     // pieces (design section 78).
     let mut scratches: Vec<(u64, ID3D12Resource, *mut u8)> = Vec::new();
+    // Bounds and mapping guards (design section 123): the r115 title crash was an access violation
+    // this loop's copies can cause if a scratch is mapped at null or a sparse span lies outside the
+    // copy; each is counted and named once instead of copied, so a run says which copy it was.
+    let mut bad_spans = 0u64;
+    let mut null_scratch = 0u64;
     for shadow in &copies {
         if !shadow.card_sides().is_some_and(|(staging, ..)| staging.is_none()) {
             continue;
         }
         let len = (shadow.span().1 as usize).min(u32::MAX as usize);
+        if len == 0 {
+            continue;
+        }
         let Some((scratch, data)) = host.shared_buffer(len as u64) else { continue };
+        if data.is_null() {
+            null_scratch += 1;
+            if null_scratch <= 4 {
+                tracing::warn!(id = shadow.id(), len, "up-copy check: a sparse scratch is mapped at null; the copy is left out of the look");
+            }
+            continue;
+        }
         // SAFETY: the mapping holds `len` bytes; zeroed first, then the CPU side's bytes.
         unsafe { std::ptr::write_bytes(data, 0, len) };
         match shadow.sparse_pieces() {
             Some(spans) => {
                 for (lo, hi) in spans {
+                    if lo > hi || hi > len {
+                        bad_spans += 1;
+                        if bad_spans <= 4 {
+                            tracing::warn!(id = shadow.id(), len, lo, hi, "up-copy check: a sparse span lies outside its copy; left out of the look");
+                        }
+                        continue;
+                    }
                     if let Some(bytes) = shadow.pre_state_bytes(lo, hi - lo) {
                         // SAFETY: inside the scratch's `len` bytes and the piece's own bytes.
                         unsafe { std::ptr::copy_nonoverlapping(bytes.as_ptr(), data.add(lo), hi - lo) };
@@ -632,6 +654,9 @@ fn look(host: &Host) -> Option<u64> {
             }
         }
         scratches.push((shadow.id(), scratch, data));
+    }
+    if null_scratch + bad_spans > 0 {
+        tracing::warn!(null_scratch, bad_spans, "up-copy check: sparse adapter found copies it could not lay out (design section 123)");
     }
     tracing::info!(
         pieces = pieces.len(),

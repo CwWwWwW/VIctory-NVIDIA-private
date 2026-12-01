@@ -4440,3 +4440,28 @@ a span/mapping does not fit, then rerun sparse + check + gate; (2) once the chec
 sparse configuration as the TDR oracle, plus the sparse-vs-dense A/B; (3) the dense-shadow verifier of
 section 121 remains the mainline lead for the sparse TDR itself; (4) fix, rerun A/B, retry S3; then S4,
 adaptive defaults, slot eviction, final A/B and cleanup.
+
+## 124. The up-copy check's sparse adapter is guarded and cleared: the r115 crash persists without the
+## adapter's CPU copies being involved
+
+Round 97 added bounds/null guards to the sparse adapter (`upcheck.rs` 609-660): a scratch mapped at null
+or a sparse span outside its copy is now counted and named once instead of copied, and a summary warning
+says so. `cargo test -p victory-gpu --lib` = **967 passed / 0 failed / 59 ignored** (the first run hit the
+tree's known flake `host::card_steps::tests::places_written_after_sending_are_learned`; the rerun passed);
+release build ok.
+
+Run `s5-sparse-gate-r117` (13:26; sparse + `VICTORY_UPCOPY_CHECK=1` + `VICTORY_UPCOPY_NO_MIRROR=1`, the
+same configuration as r115): **world_reached=False**, the same unhandled
+`0xc0000005 at ucrtbase.dll+0xeda30 (read 0x0)` - and **none of the new guards fired** (no null scratch,
+no out-of-copy span, no layout warning). So the crash is **not** in the sparse adapter's scratch fill; the
+last up-copy line before it was the at-rest look itself (824 copies, 79 MB, 0 differing words, frame 999).
+The faulting CPU-side copy therefore lies elsewhere in the class-gate + check + sparse combination - the
+submission-side looks (`upcheck::order`/`upcheck::reads`), the per-copy info paths, or a shadow note path
+that materialises a CPU side for a copy without one - but none of the adapter's own copies is implicated.
+
+Next: (1) bracket the remaining look paths with markers (an info line at entry/exit of `upcheck::order`,
+`upcheck::reads`, `upcheck::at_rest`'s per-copy tail and `shadow::upcheck_info`), or run the gated sparse
+configuration under a first-chance handler that records the caller, then fix; (2) once the check survives,
+use the gated sparse configuration as the TDR oracle and rerun the sparse-vs-dense A/B; (3) the
+dense-shadow verifier of section 121 remains the mainline lead for the sparse TDR; (4) fix, rerun A/B,
+retry S3; then S4, adaptive defaults, slot eviction, final A/B and cleanup.
