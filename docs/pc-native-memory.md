@@ -4691,3 +4691,26 @@ Second attempt this round, the DRED repeat: two runs of the diagnostics build wi
 That is itself the round's second finding: **the loss's rate varies strongly between windows** - 6 failures in 8 at the default stage earlier, 0 in 2 now, 1 in 3 with the mapped class off, 2 in 3 at stage 2, 0 in 2 sparse-with-relay-off in one window and 2 in 2 in another. Single-arm small samples have therefore pointed in different directions (file-backed mirrors, memory magnitude, the mapped class), and the next design decision has to come from **paired, interleaved counting inside one window** rather than from samples taken at different times.
 
 Next: (1) rebuild the normal release (the diagnostics build is currently in `target/release`); (2) a paired counting block in one window: interleaved default sparse / dense / sparse-with-relay-off, 2-3 runs each, each paired with `hwwatch.ps1` so the GPU's temperature, clocks and power are recorded with every run - this measures the sparse-vs-dense and relay claims in-window and tests whether losses cluster with the card's thermal/clock state (the earlier samples ran at 64-74 C and 13-59 W, both clean and failing); (3) if a failure occurs with DRED armed in that block, compare its stopped list and command with r134's; (4) then the dense-shadow verifier of section 121; then S3/S4, adaptive defaults, slot eviction, final A/B and cleanup.
+
+## 135. In-window paired counting: sparse fails while the dense and relay-off runs beside it do not; the failing run was the coolest and least loaded of the window (worklist round 109)
+
+Worklist round 109 (2026-12-01). Design section 134 said the counting had to be paired and inside one window. This round ran one such block: six runs, interleaved, each paired with `hwwatch.ps1` (GPU temperature, SM/mem clock, power, utilization, available memory, SSD read) at 900 ms.
+
+| run | arm | verdict | temp avg/max | SM avg/max | power avg/max | GPU util avg | free mem min | SSD read avg (MB/s) |
+|---|---|---|---|---|---|---|---|---|
+| pair-a1-sparse | default sparse | **device lost** | 60.0 / 63.2 C | 2,161 / 2,272 MHz | 12.8 / 20.0 W | 7.7 % | 809 MB | 76 |
+| pair-b1-dense | dense | clean | 61.4 / 71.8 | 2,187 / 2,685 | 15.6 / 46.1 | 10.4 % | 622 MB | 58 |
+| pair-c1-norelay | sparse, `VICTORY_RELAY=0` | clean | 63.2 / 68.5 | 2,286 / 2,550 | 17.1 / 31.0 | 13.8 % | 673 MB | 60 |
+| pair-a2-sparse | default sparse | clean | 64.9 / 78.8 | 2,234 / 2,745 | 20.7 / 64.2 | 19.1 % | 640 MB | 68 |
+| pair-b2-dense | dense | clean | 64.0 / 73.3 | 2,218 / 2,707 | 18.3 / 48.5 | 15.8 % | 763 MB | 79 |
+| pair-c2-norelay | sparse, relay off | clean | 63.2 / 66.9 | 2,251 / 2,602 | 16.5 / 32.1 | 10.8 % | 970 MB | 67 |
+
+What the block shows:
+
+- **The arm contrast holds in-window**: the one failure is a default-sparse run; the dense run and the relay-off run started immediately after it were clean, and the second sparse run was clean too. Sparse 1/2, dense 0/2, relay-off 0/2 in this window - directionally consistent with sections 129/132, still too small for a claim; the intermittent clean sparse run is the honest counterweight and says the arms differ in *rate*, not in kind.
+- **The thermal/clock-clustering hypothesis is refuted for this window**: the failing run was the **coolest** (60.0 C avg, 63.2 max), the **lowest-power** (12.8 W avg) and the **least GPU-busy** (7.7 %) of the six, and the hottest, highest-power run of the window (a2, 78.8 C / 64.2 W / 19.1 %) was clean. Whatever makes the sparse configuration lose the card is not the card being hot, throttled or busy - in fact the GPU sat idle in every run (7.7-19.1 % average), as section 131 found.
+- Available memory and SSD traffic were comparable across arms and verdicts (free-memory minima 622-970 MB, SSD read 58-79 MB/s average) - pressure and IO are present in the clean runs too, so neither separates them in this window.
+
+Labels: the verdicts are EXPERIMENTALLY-VERIFIED; the arm-contrast reading is INFERRED from two samples per arm and the thermal refutation is EXPERIMENTALLY-VERIFIED for this window only.
+
+Next: (1) grow the counting block to 4-6 runs per arm in one window (the failing rate makes ~1/2-2/3 failures per sparse run, so 4-6 sparse runs are needed for a rate with error bars); (2) in the same block, re-arm DRED on the sparse arm so the first failure gives the stopped list again and section 130's stopped command can be checked for repeatability; (3) keep the removal-time dump on every failure (section 133) so each loss names its own placement; (4) then the dense-shadow verifier of section 121, and the S3/S4 migrations after it.
