@@ -676,3 +676,15 @@ Runs (EXPERIMENTALLY-VERIFIED, one plain release build, same binary): `s4-sparse
 Conclusion: the section-116/117 lifetime lead (a list, its prelude or its allocator reset while its submission may still be in the air) is **refuted** for the three instrumented paths. The next lead is the other GPU-visible difference: the class copy's send source (staging resource when dense, title memory through a snapshot upload buffer when sparse).
 
 Next: (1) build the send-source bisect (design section 120's next lead): a diagnostic `VICTORY_SEND_TITLE=1` that makes `card_record` take the title-memory branch for class copies even with a dense holder, then run dense+`VICTORY_SEND_TITLE=1` (failing names the send source; clean names the sparse holder/merge side); (2) audit the named side (the sparse pre-state's `fill`/`write`/`bytes_mut` and refill-after-landing paths, up-copy check as the oracle); (3) fix, rerun sparse-vs-dense A/B, retry S3; then S4, adaptive defaults, slot eviction, final A/B and cleanup. Recorded in design section 120.
+
+## 2026-12-01, round 94: the send-source bisect - forcing title-memory sends does not reproduce the sparse hang
+
+Recovered state: branch `feat/pc-native-memory` at `ce4c689` (clean). Priority: memory workstreams 1-2 before GDKX. Selected item: the send-source bisect (design section 120 next lead). Code changed, tested and run.
+
+Source audit (SOURCE-CONFIRMED): the send source is chosen in the packed send path, `send::take` (host/send.rs 350) via `shadow.title_sends()`, not in `card_record`'s `snapshot_title_ranges` branch (host.rs 7251, the fallback when `send::own` cannot take the copies). Design section 116's wording holds only of the fallback; corrected in design section 121.
+
+Rejected placement (trace kept): the switch was first put in the fallback only; runs `s5-send-title-r110`/`r111` were clean but the counter read **0 forced sends, 0 MB** - uninformative, recorded as such in design section 121. Corrected placement in `send::take` with a counter (`FORCED_TITLE_SENDS`) printed on the memory line; `send_from_title` test added; `cargo test -p victory-gpu --lib` = **967 passed / 0 failed / 59 ignored**.
+
+Runs (same binary): `s5-send-title-r109` dense control, clean; `s5-send-title-r112` dense + `VICTORY_SEND_TITLE=1` with **19,855 forced title-memory sends / 5,023 MB**: **clean** (world_reached=True, failure_lines=0, full 60 s gameplay). So the class copy's send source is **not** the sparse defect.
+
+Next: (1) build the sparse-against-dense verifier of design section 121: at sparse promotion install a dense shadow mirror and compare the sparse holder's bytes against it at every `fill`/`write`/`bytes_mut`/`ptr` touch, warning once with copy/offset/bytes/call site; run sparse with it - divergence names the semantic defect directly; (2) no divergence then leaves the missing staging resource (population/timing) as the difference, attacked through the compare/`before` path and submission timing; (3) fix, rerun sparse-vs-dense A/B, retry S3; then S4, adaptive defaults, slot eviction, final A/B and cleanup.

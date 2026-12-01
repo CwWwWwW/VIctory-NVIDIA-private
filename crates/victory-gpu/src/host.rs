@@ -109,6 +109,24 @@ static IN_FLIGHT_CHECKED: std::sync::atomic::AtomicU64 = std::sync::atomic::Atom
 static IN_FLIGHT_VIOLATIONS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 static IN_FLIGHT_FIRST: Mutex<Option<String>> = Mutex::new(None);
 
+/// Sends a class copy took from title memory rather than from its staging resource
+/// because `VICTORY_SEND_TITLE=1` (the send-source bisect of design section 120):
+/// the forced sends and their bytes, for the memory line.
+pub(crate) static FORCED_TITLE_SENDS: [std::sync::atomic::AtomicU64; 2] = [const { std::sync::atomic::AtomicU64::new(0) }; 2];
+
+/// The send-source bisect's line, for the memory report: what `VICTORY_SEND_TITLE=1`
+/// changed in this run, or none when the switch is off.
+pub(crate) fn send_source_line() -> Option<String> {
+    if !crate::toggled!("VICTORY_SEND_TITLE") {
+        return None;
+    }
+    let [sends, bytes] = FORCED_TITLE_SENDS.each_ref().map(|c| c.load(Ordering::Relaxed));
+    Some(format!(
+        "title-memory sends forced for class copies with staging (VICTORY_SEND_TITLE): {sends} sends, {} MB",
+        bytes >> 20
+    ))
+}
+
 /// Whether a list whose newest submission is `submitted` (0: never submitted)
 /// may still be in the air, when `finished` is the newest submission whose
 /// every predecessor has run ([FINISHED]).
@@ -133,6 +151,32 @@ pub(crate) fn in_flight_line() -> Option<String> {
             "in-flight resets (VICTORY_IN_FLIGHT_CHECK): {checked} checks, {violations} findings; the first: {first}"
         ),
     })
+}
+
+/// Whether a carded copy's send reads title memory instead of a staging resource:
+/// a class copy with no staging (a sparse pre-state - the stock path), or any class
+/// copy with `VICTORY_SEND_TITLE=1` (a dense pre-state's sends come from its staging
+/// resource otherwise: the send-source bisect of design section 120). Never for a
+/// copy outside the no-mirror class: its send reads its own CPU side.
+fn send_from_title(class_no_mirror: bool, has_staging: bool, forced: bool) -> bool {
+    class_no_mirror && (!has_staging || forced)
+}
+
+#[cfg(test)]
+#[test]
+fn a_send_reads_title_memory_for_class_copies_with_no_staging_or_when_forced() {
+    // The sparse pre-state's copies have no staging: their sends read title memory.
+    assert!(send_from_title(true, false, false));
+    // A dense promotion gave the copy staging: the stock send is a copy from it.
+    assert!(!send_from_title(true, true, false));
+    // The bisect forces the title-memory source for class copies that have staging too.
+    assert!(send_from_title(true, true, true));
+    assert!(send_from_title(true, false, true));
+    // A copy outside the class never reads title memory for its send, forced or not.
+    assert!(!send_from_title(false, true, false));
+    assert!(!send_from_title(false, false, false));
+    assert!(!send_from_title(false, true, true));
+    assert!(!send_from_title(false, false, true));
 }
 
 #[cfg(test)]
@@ -1355,6 +1399,7 @@ fn say_separation_switches() {
         "VICTORY_WINDOWS_OWN",
         "VICTORY_WINDOWS_BAR_MB",
         "VICTORY_SEND_BAR",
+        "VICTORY_SEND_TITLE",
         "VICTORY_WC_BAR",
         "VICTORY_WC_NO_BACK",
         "VICTORY_INPLACE",
@@ -7243,6 +7288,20 @@ impl Host {
                             );
                         }
                         if own.is_none() && !ranges.is_empty() {
+                            // Where the bytes come from: the copy's staging resource (a dense pre-state
+                            // promotion) or title memory (a sparse pre-state; and with
+                            // `VICTORY_SEND_TITLE=1` a dense one too - the send-source bisect of design
+                            // section 120).
+                            let forced = send_from_title(
+                                shadow.class_no_mirror(),
+                                staging.is_some(),
+                                crate::toggled!("VICTORY_SEND_TITLE"),
+                            );
+                            if forced && staging.is_some() {
+                                FORCED_TITLE_SENDS[0].fetch_add(1, Ordering::Relaxed);
+                                FORCED_TITLE_SENDS[1].fetch_add(ranges.iter().map(|&(a, b)| (b - a) as u64).sum(), Ordering::Relaxed);
+                            }
+                            let staging = if forced { None } else { staging };
                             if let Some(staging) = staging {
                                 for &(a, b) in ranges.iter() {
                                     upcheck::note_writer("staging live", &shadow.buffer, format!("{a:#x}+{:#x}", b - a));

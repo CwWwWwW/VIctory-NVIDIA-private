@@ -347,7 +347,18 @@ pub(super) fn take(host: &Host, dirty: &[(std::sync::Arc<Shadow>, crate::shadow:
     let mut total_moves = 0usize;
     let mut total_pair_words = 0u64;
     for (dirty_idx, (shadow, ranges)) in dirty.iter().enumerate() {
-        let title = shadow.title_sends();
+        // A class copy with a dense promotion normally sends from its mirror; `VICTORY_SEND_TITLE=1`
+        // makes it read title memory as a sparse one does (the send-source bisect, design section 120),
+        // and counts the sends it forces so the run proves the switch had effect.
+        let forced = crate::toggled!("VICTORY_SEND_TITLE") && shadow.class_no_mirror() && !shadow.title_sends();
+        if forced {
+            super::FORCED_TITLE_SENDS[0].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            super::FORCED_TITLE_SENDS[1].fetch_add(
+                ranges.iter().map(|&(a, b)| (b - a) as u64).sum(),
+                std::sync::atomic::Ordering::Relaxed,
+            );
+        }
+        let title = shadow.title_sends() || forced;
         let mut runs = Vec::new();
         let mut words = 0usize;
         let mut chunk_start = 0usize;

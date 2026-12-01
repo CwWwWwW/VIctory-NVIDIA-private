@@ -4312,3 +4312,61 @@ failing names the send source; dense + title-send clean names the sparse holder/
 then has its own audit: `PreState::write`/`fill`/`fill_from_title`/`bytes_mut` (shadow.rs 1045-1146), the
 sparse pieces' refill after a landing, and whether a piece the merge leaves unfilled is later sent or
 merged as zeros. The counters for it exist (`VICTORY_UPCOPY`, the sparse adapter of design section 78).
+
+## 121. The send-source bisect: the source is chosen in the packed send path, and forcing title memory for
+## class copies does not reproduce the sparse hang
+
+Round 94 ran the bisect design section 120 specified. A source audit first corrected where the switch has to
+act (SOURCE-CONFIRMED):
+
+* Every dirty copy's send is taken by the packed send path (`send::take`, `VICTORY_SEND_OWN` on by
+  default), which picks the source per copy at `let title = shadow.title_sends()` (host/send.rs 350):
+  title memory for a class copy with no dense holder (the sparse pre-state), the mirror's `card_data()`
+  otherwise. The `snapshot_title_ranges`/`snapshot_private_ranges` branches in `card_record` (host.rs
+  7251) are the **fallback** used when the packed send cannot take the copies (`own.is_none()`, an
+  allocation failure). So section 116's "its sends take the `class_no_mirror` branch
+  (`snapshot_title_ranges`, title memory)" holds only of that fallback; the stock send source is
+  `send::take`. Section 116 is left as written and this is its correction.
+* **Rejected instrument placement (trace kept).** The first version of the switch was put in
+  `card_record`'s fallback only. Runs `s5-send-title-r110` and `s5-send-title-r111` (dense +
+  `VICTORY_SEND_TITLE=1`) were clean, but the new counter printed **0 forced sends, 0 MB** - the switch
+  had not changed a single send, so those clean runs say nothing about the hang. Their traces stand in
+  `C:\work\victory-test\run-s5-send-title-r11{0,1}.err.log`.
+* The corrected switch acts in `send::take`: `title = shadow.title_sends() || forced`, where `forced =`
+  `VICTORY_SEND_TITLE=1` and the copy is in the no-mirror class and has a dense holder; each forced send
+  and its bytes are counted (`FORCED_TITLE_SENDS`) and printed as "title-memory sends forced for class
+  copies with staging (VICTORY_SEND_TITLE): N sends, M MB" on every memory line. The fallback in
+  `card_record` keeps the same switch so the source is consistent when the fallback is taken. The switch
+  defaults off; `send_from_title` has its own deterministic test
+  (`a_send_reads_title_memory_for_class_copies_with_no_staging_or_when_forced`). Test suite:
+  `cargo test -p victory-gpu --lib` = **967 passed / 0 failed / 59 ignored**.
+
+Runs (EXPERIMENTALLY-VERIFIED; one plain release build, `cargo build --release -p victory`; harness
+`run-arm.ps1`, 60 s gameplay after world; logs kept in `C:\work\victory-test`):
+
+| run (local) | config | evidence the switch acted | outcome |
+| --- | --- | --- | --- |
+| `s5-send-title-r109` (20:56-20:58) | dense, no switch (new-binary control) | - | clean, failure_lines=0 |
+| `s5-send-title-r110`, `r111` (20:59-21:05) | dense + switch, **wrong placement** | 0 forced sends | clean, but uninformative (see above) |
+| `s5-send-title-r112` (21:07-21:09) | dense + switch, **correct placement** | **19,855 forced sends, 5,023 MB** | **clean**, world_reached=True, failure_lines=0, full 60 s gameplay |
+
+So the class copy's send source - title memory through the packed send's own memory vs the dense mirror's
+`card_data()` - is **not** the sparse defect: forcing it in the dense configuration, for 19,855 sends and
+5 GB, did not lose the device. Combined with section 120's negative (no reset while in flight) the two
+cheapest hypotheses are now both refuted. What remains different in a sparse run: (1) a promoted class
+copy has **no staging resource at all** (the dense promotion allocates a `CardCpu`, the sparse one only
+pieces of the file-backed arena) - a population/timing difference, not a data source; (2) the sparse
+holder's **data semantics** in refresh, merge and landing (`fill_from_title` fills only existing pieces,
+`bytes_mut`/`ptr` return None outside them so a fetched byte there is not merged, `write` only takes
+existing pieces) - values title memory receives can differ from the dense holder's if a declaration is
+missed or a piece is created after a flight started.
+
+Next (in order): (1) build the **sparse-against-dense verifier**: at a sparse promotion install a dense
+shadow mirror of the same copy (diagnostic switch, memory is ~268 MB of promoted copies), keep it current
+with the dense holder's own rules (refresh fill, `placed_copy` writes, landing merges) and compare the
+sparse holder's bytes against it at every `fill`/`write`/`bytes_mut`/`ptr` touch, warning once with copy
+id, offset, both byte runs and the call site; run sparse with it - a divergence names the semantic defect
+directly, no divergence leaves (2) the staging resource's absence (population/timing) as the remaining
+difference, to be attacked through the compare/`before`-buffer path and the submission timing; (2) fix what
+the verifier names, rerun the sparse-vs-dense A/B, retry S3; then S4, adaptive defaults, slot eviction,
+final A/B and cleanup.
