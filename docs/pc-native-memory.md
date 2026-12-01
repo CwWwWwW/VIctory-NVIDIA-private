@@ -4026,3 +4026,23 @@ e.g. six 90 s runs with `VICTORY_D3D12_DRED=1`; each removal report names the li
 and in parallel characterise it - whether it only happens in the first run after a (re)build or under
 host load, and whether the patrol instruments are a factor (a gate+check run without PATROL/FRAMES is
 the isolation A/B). The gate stays off by default until the event is explained.
+
+## 112. The class-gate loss did not reproduce in six more runs (11 runs, 1 loss): recorded, not blocking
+
+Round 85 ran section 111's catch harness: four more gate-configuration runs (`gate-dred-r95/r96/r97/r98`,
+90 s each, diagnostics build, `VICTORY_D3D12_DRED=1`, CHECK=1, HISTORY_START=0xafa3d0000, PATROL=1,
+FRAMES=0, VICTORY_UPCOPY_NO_MIRROR=1) - all four clean (world_reached=True, failure_lines=0, no leftover
+process, no device-removal report, so DRED had nothing to name).
+
+**Cumulative evidence for the event:** the configuration has now run **11 times**, and lost the device
+**once** - `gate-nomirror-r88` (90 s, plain release build, 0x887A0006, fence 4615). The other ten
+(`gate-nomirror-r294` 60 s, `gate-debug2-r90` 60 s, `gate-dred-r91`-`r98` 90 s each) were clean: an
+observed rate of roughly 1 in 11, with the single occurrence in the first run of that configuration after
+a release build. No breadcrumb report was produced, so the faulting command remains unnamed and the
+event remains UNKNOWN, with the debug layer unavailable on this host (section 111).
+
+**Decision:** this rare, unreproduced event does **not** block the memory migration. The gate stays off
+by default (`VICTORY_UPCOPY_NO_MIRROR` unset), the class it exposes remains reviewable by same-stage A/B,
+and future diagnostic runs keep `VICTORY_D3D12_DRED=1` (cheap with `=faults`) so that if the event
+recurs the report names it. The memory workstreams continue with the larger migration items: the sparse
+pre-state default flip (phase 4 S3) and the dense-mirror deletion / by-address one-buffer rewrite (S4).

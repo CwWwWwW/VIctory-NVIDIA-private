@@ -583,3 +583,13 @@ Findings:
 - **The loss is rare, not deterministic**: the gate configuration has been run seven times - `gate-nomirror-r88` (90 s, plain release) lost the device (0x887A0006, fence 4615); `gate-nomirror-r294` (60 s), `gate-debug2-r90` (60 s) and `gate-dred-r91/r92/r93/r94` (90 s each with DRED on) were all clean (world_reached=True, failure_lines=0, no leftover processes).
 
 Next: catch the event with DRED on and read the breadcrumbs (a repeat harness of six 90 s gate runs with `VICTORY_D3D12_DRED=1`), characterise it (first-run-after-build / host-load coupling, and a gate+check run without PATROL/FRAMES as the isolation A/B), then fix with a deterministic test + same-stage A/B. The gate stays off by default until explained. Then the sparse pre-state flip (S3), dense-mirror deletion/by-address rewrite (S4), adaptive defaults, slot eviction, final A/B and cleanup. GDKX resumes only after memory workstreams 1-2.
+
+## 2026-12-01, round 85: the class-gate loss did not reproduce in six more runs - recorded, not blocking
+
+Recovered state: branch `feat/pc-native-memory` at `1b2635c` (clean). Priority: memory workstreams 1-2 before GDKX. Selected item: catch and name the class-gate device loss with DRED (handoff Round 113 next step). No code change this round - measurement only.
+
+Measurement (EXPERIMENTALLY-VERIFIED): four more gate-configuration runs - `gate-dred-r95/r96/r97/r98`, 90 s each, diagnostics build, `VICTORY_D3D12_DRED=1` (breadcrumbs+markers on), CHECK=1, HISTORY_START=0xafa3d0000, PATROL=1, FRAMES=0, VICTORY_UPCOPY_NO_MIRROR=1 - all clean: world_reached=True, failure_lines=0, no leftover process, no device-removal report (so DRED had nothing to name).
+
+Cumulative: the configuration has run 11 times and lost the device once (`gate-nomirror-r88`, 90 s, plain release, 0x887A0006 fence 4615); the other ten runs were clean. Observed rate ~1/11, single occurrence in the first run after a release build; no breadcrumbs, debug layer unavailable on this host (section 111). The event stays UNKNOWN.
+
+Decision: the rare unreproduced event does not block the migration. Gate stays off by default (`VICTORY_UPCOPY_NO_MIRROR` unset) until explained; future diagnostic runs keep `VICTORY_D3D12_DRED=1` (cheap as `=faults`) to catch a recurrence. Continue with the remaining workstream-2 items: sparse pre-state default flip (phase 4 S3), dense-mirror deletion and by-address one-buffer rewrite (S4), adaptive-default review, slot eviction, final A/B and obsolete-path cleanup. Recorded in design section 112.

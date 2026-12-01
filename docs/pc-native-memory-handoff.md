@@ -1565,3 +1565,19 @@ command.
   sparse pre-state default flip (phase 4 S3), dense-mirror deletion and by-address one-buffer rewrite
   (S4), adaptive-default review, slot eviction, final A/B and obsolete-path cleanup. GDKX resumes only
   after memory workstreams 1-2 are complete (goal revision 4).
+
+## Round 114 (2026-12-01): the class-gate loss did not reproduce; recorded and not blocking
+
+Worklist round 85, design section 112. Four more gate-configuration runs with DRED on (`gate-dred-r95`-
+`r98`, 90 s each, diagnostics build, VICTORY_D3D12_DRED=1) were all clean: world_reached=True,
+failure_lines=0, no device-removal report. Cumulative evidence: 11 runs of the configuration, 1 device
+loss (r88, 0x887A0006 fence 4615, the first run after a release build), ~1/11 observed rate, no
+breadcrumbs produced; debug layer unavailable on this host. Decision: the rare unreproduced event does
+not block the migration - gate stays off by default, future diagnostic runs keep DRED on to catch a
+recurrence, and the memory workstreams continue with the larger migration items.
+- Next, in order (memory-only): (1) sparse pre-state default flip (phase 4 S3) - design the flip, flip
+  the default with same-stage A/B evidence, keep the old path switchable and record the measurements;
+  (2) dense-mirror deletion and by-address one-buffer rewrite (S4); (3) adaptive-default review (quiet
+  machine + heavy world), held-copy slot eviction, final A/B and failure counting, obsolete-path/test/
+  diagnostics cleanup; (4) keep DRED on in diagnostic runs to catch the class-gate event if it recurs.
+  GDKX resumes only after memory workstreams 1-2 are complete (goal revision 4).
