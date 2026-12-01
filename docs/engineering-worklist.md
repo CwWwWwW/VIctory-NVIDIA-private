@@ -870,3 +870,13 @@ Runs (default sparse, one window): `pw-a`, `pw-b`, `pw-c` clean; `pw-d` **device
 Gap to audit next: a blanket settle lands every flight; the range wait only sees flights recorded in `line.written`. A flight that wrote the argument block but is missing from the declared write ranges would be missed - that is the write-range bookkeeping (`crate::shadow::declare_shader_writes`, `HostList` declared ranges, `Host::send_late` line bookkeeping), the next target.
 
 Next: (1) diagnostic: for a watched producer pipeline print its declared ranges and whether a later consumer's argument range is covered; (2) fix the bookkeeping or extend the wait to the copy's declared ranges; (3) paired in-window counting block (fix vs `VICTORY_INDIRECT_WAIT=0`); (4) dense-shadow verifier, then S3/S4, adaptive defaults, slot eviction, final A/B and cleanup.
+
+## Round 113 (2026-12-01): copy-wide wait tested and reverted - the waits are not the fix; the indirect batching machinery is the next bisect
+
+Recovered state: branch at `1d8de34` (remote in sync), normal release. Priority: memory workstreams 1-2. Selected item: design 138's next step (2) - extend the wait to the copy that holds the argument block.
+
+Code: in `State::execute_indirect`, after `find_any` the wait now covers the whole host copy (`wait_for_argument_writes(start, len)`), built, tests 969/0/59. Paired block (5 runs, one window): fix arm `cw-fix-1` clean, `cw-fix-2` and `cw-fix-3` **device lost** (1/3 clean); baseline arm `VICTORY_INDIRECT_WAIT=0` both **clean** (2/2). So the waits are not the fix; the widening was reverted (`git checkout`, release rebuilt) and the 12-byte wait of section 138 remains as a semantically-correct but not curative wait.
+
+Turnaround: the section-137 blanket-settle 3/3 is most plausibly window luck or an effect other than waiting - settling empties the line and ends the indirect **batches** (`crate::indirect::batch`), whose rule is to skip our waits between executions until a point where arguments may change. If a writing dispatch does not end a batch, a later execution reads a stale clamped record from the batch's scratch buffer (card-side only, as the section-136/137 evidence found).
+
+Next: paired block default vs `VICTORY_INDIRECT_BATCH=0` (started this round: `ib-base-1/2` vs `ib-batch0-1/2`); if `=0` clean while default fails, fix the batch's argument-change points; if both fail, the `=2`/`=3` variants and the clamp pass's ordering with the producer submissions. Then the dense-shadow verifier, S3/S4, adaptive defaults, slot eviction, final A/B and cleanup.
