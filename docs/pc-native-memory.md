@@ -3508,3 +3508,39 @@ range) or an A/B of the candidate mechanisms (a recycled buffer/pool, a cached o
 a host clear/copy through a title object) with the change rate as the signal. The aggregate submission
 counter alone cannot name it, and the instrument does not pretend to.
 
+## 95. The patrol's second run: the divergent copy's card side is written while title memory and the CPU side never change
+
+Round 68 extended the patrol of section 94: each observation also reads the same sixteen bytes from
+title memory (the fault-safe read the at-rest report uses, `read_into`) and from the CPU side
+(`Shadow::card_held`), so a change is attributed to one of three domains instead of being only
+bracketed in time.
+
+**Run (2026-12-01, `run-patrol2-r68`; switches `VICTORY_UPCOPY_CHECK=1`,
+`VICTORY_HISTORY_START=0xafa3d0000`, `VICTORY_UPCOPY_PATROL=1`; 120 s of gameplay, log
+`C:\work\run-r251.log`, err log `run-patrol2-r68.err.log`).** world_reached=True, failure_lines=0,
+no device removals, no leftover process. The patrol: **14 observations, 11 changed and 3 unchanged**, on
+the same copy (id 3763 at `0xafa3d0000`, 8 MB, DeviceLocal), and in every one of the 14
+**`title_changed=false` and `cpu_changed=false`** while `card_changed` was true in 11: title memory
+stayed all zeros, the CPU side stayed all zeros, and the card's sixteen bytes took new values (the
+zeros right after the send, then new heap-looking values). Submission deltas between looks: 72-803
+(median 303).
+
+**What this rules out (EXPERIMENTALLY-VERIFIED).** The writer is GPU-only: not the title's CPU (title
+memory unchanged), not a send from title memory or from the CPU mirror (both stayed zeros, and either
+would have changed the mirror), and not a copy-back. The by-address store path is ruled out for this
+copy too: in the same run the memory module reports only **3 numbered copies (6 pages)**, while the
+target reports `written=false changes_only=false title_sends=false` and never has `keep_stores` set
+(`changes_only` is that flag) - so it is not one of the copies whose raw-address stores the builder
+may keep.
+
+**What remains, ranked (INFERRED).** A GPU write through a view or descriptor that points at the
+copy's device-local buffer while the layer neither declares nor merges it: (1) a **root-descriptor
+UAV** built from a title buffer that has a host copy - the layer gives the GPU the copy's card buffer
+as the buffer's GPU side, and a root UAV has no descriptor slot for the write-watch/declaration path
+to see, so a store through it lands on the card copy silently (leading candidate); (2) one of the
+layer's own passes writing the copy through a stale or reused GPU virtual address; (3) a title
+shader's typed UAV view translated to the copy's buffer with the write declaration missed. The next
+instrument names or rules out the descriptor path: log, per submission, the root UAVs and descriptor
+entries whose GPU VA range overlaps the target buffer's range, with the shader hash/stage and the
+program's `stores`/`stores_by_address` classification.
+

@@ -1217,4 +1217,31 @@ be touched whenever it unblocks a memory item and must not delay them.
 Completion order: **1 -> 2 -> 3**, with 4 as support. Any exception (a GDKX item needed to verify a
 memory decision) is recorded in this handoff at the time it is taken.
 
+## Round 97 (2026-12-01): the divergent copy is written on the GPU only - title memory and the CPU side never change
+
+Worklist round 68, design section 95. Extended the patrol (diagnostics only) to read the target's first
+16 bytes also from title memory and the CPU side at every at-rest look. Run `run-patrol2-r68` (120 s,
+`run-arm.ps1` with `VICTORY_UPCOPY_CHECK=1 VICTORY_HISTORY_START=0xafa3d0000
+VICTORY_UPCOPY_PATROL=1`; log `C:\work\run-r251.log`): world_reached=True, failure_lines=0, no device
+removals, no leftover process. **14 observations (11 changed / 3 unchanged), and in every one
+`title_changed=false` and `cpu_changed=false`**: title memory and the CPU side stayed all zeros while
+the copy's card side (id 3763 at `0xafa3d0000`, 8 MB DeviceLocal) took new values; submission deltas
+72-803 (median 303). Ruled out: title CPU writes, sends from title memory/the mirror, copy-backs, and
+the by-address store path (the memory module numbers 3 copies/6 pages; the target reports
+written=false changes_only=false title_sends=false and never gets `keep_stores`). Remaining candidate
+(INFERRED, leading): a GPU write through a view/descriptor the layer does not declare - first of all a
+root-descriptor UAV over a title buffer with a host copy (no descriptor slot for the write-watch to
+see). Tests: suite 1023: 963 passed / 1 failed / 59 ignored, the failure the known card_steps flake
+(1 passed alone; last clean run 964/0/59); `cargo check` exit 0; release build exit 0.
+- Next, in order (memory-only; workstreams 1-2 have priority over GDKX): (1) instrument the descriptor
+  path - per submission, root UAVs/descriptor entries whose GPU VA range overlaps the target buffer's
+  VA, with shader hash/stage and its `stores`/`stores_by_address` classification - to name the writer
+  or rule the descriptor path out; (2) if it is a declaration gap, fix the declaration/merge path,
+  with a deterministic test and a same-stage A/B (acceptance: patrol change rate 0); (3) the class
+  gate switch (`VICTORY_UPCOPY_NO_MIRROR=1`), phase 4 S3/S4, adaptive-default review, slot eviction,
+  final A/B and obsolete-path cleanup. Goal revisions 4 (four workstreams and their binding priority)
+  and 5 (context hygiene: when context runs low, persist state here, commit and push, leave the exact
+  next action, and continue in a new session; never compress away repository traces) are recorded in
+  the goal; the same four-workstream section is above in this file (commit `0b04d7d`).
+
 
