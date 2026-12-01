@@ -6498,6 +6498,7 @@ impl Shadow {
     /// Brings `len` bytes at `address` up to date when `list` is submitted,
     /// and keeps the copy alive until the list is reset.
     pub(crate) fn refresh(self: &Arc<Self>, list: &HostList, address: u64, len: u64) {
+        crate::host::upcheck::note_writer_shadow("refresh", self, format!("{address:#x}+{len:#x}"));
         let len = len.min(self.start + self.len - address);
         #[cfg(feature = "diagnostics")]
         crate::facewatch::asked(self.face_side(), address, len);
@@ -6624,6 +6625,7 @@ impl Shadow {
     /// before the submission (a copy per declared range and submission);
     /// a GPU-side dirty mask would save that if big ranges make it slow.
     pub(crate) fn gpu_writes(self: &Arc<Self>, list: &HostList, address: u64, len: u64) {
+        crate::host::upcheck::note_writer_shadow("gpu_writes", self, format!("{address:#x}+{len:#x}"));
         // A slot made before a longer window took the place of this one's
         // window may be what the shaders write through.
         self.forward(address, len, |before, address, len| before.gpu_writes(list, address, len));
@@ -6677,6 +6679,7 @@ impl Shadow {
     /// sub-ranges whose title page protection forbids GPU writes
     /// ([`title_memory_gpu_readonly`]) when `VICTORY_GPU_RO_SKIP` is enabled.
     pub(crate) fn shader_writes(self: &Arc<Self>, list: &HostList, address: u64, len: u64, pipeline: usize) {
+        crate::host::upcheck::note_writer_shadow("shader_writes", self, format!("{address:#x}+{len:#x}"));
         let _ = pipeline;
         if self.place.is_some() {
             return;

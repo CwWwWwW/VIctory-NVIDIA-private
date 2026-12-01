@@ -1079,6 +1079,7 @@ fn record(
         }
         crate::barstat::rb(list, &barriers);
         for &(buffer, offset, at, len) in writes {
+            super::upcheck::note_writer("card step", buffer, format!("{offset:#x}+{len:#x}"));
             list.CopyBufferRegion(buffer, offset, between, at, len);
         }
         if !done.is_empty() {

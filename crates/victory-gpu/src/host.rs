@@ -7177,9 +7177,17 @@ impl Host {
                         let Some((staging, before, _)) = shadow.card_sides() else {
                             continue;
                         };
+                        if upcheck::patrol_on() && crate::shadow::history_target(shadow) {
+                            upcheck::note_writer_shadow(
+                                "send list",
+                                shadow,
+                                format!("{} ranges, {} bytes", ranges.len(), ranges.iter().map(|r| r.1 - r.0).sum::<usize>()),
+                            );
+                        }
                         if own.is_none() && !ranges.is_empty() {
                             if let Some(staging) = staging {
                                 for &(a, b) in ranges.iter() {
+                                    upcheck::note_writer("staging live", &shadow.buffer, format!("{a:#x}+{:#x}", b - a));
                                     list.CopyBufferRegion(&shadow.buffer, a as u64, staging, a as u64, (b - a) as u64);
                                 }
                             } else if shadow.class_no_mirror() {
@@ -7582,6 +7590,7 @@ impl Host {
         let mut offset = 0;
         for &(a, b) in ranges {
             // SAFETY: the ranges are inside the mirror and the new mapping fits their sum.
+            upcheck::note_writer("snapshot private", destination, format!("{a:#x}+{:#x}", b - a));
             unsafe {
                 std::ptr::copy_nonoverlapping(source.add(a), mapped.add(offset), b - a);
                 list.CopyBufferRegion(destination, a as u64, &upload, offset as u64, (b - a) as u64);
@@ -7609,6 +7618,7 @@ impl Host {
         for &(a, b) in ranges {
             // SAFETY: the ranges are inside the copy's buffer, so title memory has them, and the
             // new mapping fits their sum.
+            upcheck::note_writer("snapshot title", destination, format!("{a:#x}+{:#x}", b - a));
             unsafe {
                 copy_mapped(mapped.add(offset), (start as usize + a) as *const u8, b - a, false);
                 list.CopyBufferRegion(destination, a as u64, &upload, offset as u64, (b - a) as u64);

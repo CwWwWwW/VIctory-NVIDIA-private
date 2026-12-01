@@ -1634,6 +1634,38 @@ pub(crate) fn patrol_on() -> bool {
     *ON.get_or_init(|| std::env::var_os("VICTORY_UPCOPY_PATROL").is_some_and(|v| v == "1"))
 }
 
+/// `VICTORY_UPCOPY_PATROL=1`: a layer command writes the target copy's card buffer (design section
+/// 97). Logs once per route, so the run says which of the layer's own writers reaches the target.
+pub(crate) fn note_writer(route: &'static str, resource: &ID3D12Resource, detail: String) {
+    if !patrol_on() {
+        return;
+    }
+    let raw = windows::core::Interface::as_raw(resource);
+    for shadow in crate::shadow::carded_copies() {
+        if windows::core::Interface::as_raw(&shadow.buffer) == raw {
+            note_writer_shadow(route, &shadow, detail);
+            return;
+        }
+    }
+}
+
+/// [`note_writer`] for a copy already known.
+pub(crate) fn note_writer_shadow(route: &'static str, shadow: &Shadow, detail: String) {
+    if !patrol_on() || !crate::shadow::history_target(shadow) {
+        return;
+    }
+    static SAID: std::sync::Mutex<Option<std::collections::BTreeSet<&'static str>>> =
+        std::sync::Mutex::new(None);
+    let mut said = SAID.lock().unwrap_or_else(|e| e.into_inner());
+    if said.get_or_insert_with(std::collections::BTreeSet::new).insert(route) {
+        tracing::warn!(
+            route,
+            detail = %detail,
+            "patrol: a layer command writes the target copy's card buffer (design section 97)"
+        );
+    }
+}
+
 /// `VICTORY_UPCOPY_PATROL=1` with `VICTORY_UPCOPY_CHECK=1` and `VICTORY_HISTORY_START=<hex>`: every
 /// at-rest pass reads the target copy's first sixteen bytes again and prints the two observations
 /// between which they changed, with the submission counters of both - so whatever writes the copy's
