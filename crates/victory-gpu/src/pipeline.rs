@@ -616,6 +616,18 @@ pub(crate) fn making() -> u64 {
 pub(crate) fn take_left_out() -> u64 {
     make::take_left_out()
 }
+/// Host pipelines made since the start, for the memory ledger's object population (design
+/// section 66): a pipeline state is a D3D12 object the driver holds working memory for.
+#[cfg(windows)]
+pub(crate) fn made_since_start() -> u64 {
+    make::made_since_start()
+}
+
+/// Host pipelines waiting on their first ask (queued or being made).
+#[cfg(windows)]
+pub(crate) fn waiting() -> u64 {
+    make::waiting()
+}
 
 /// Draws and dispatches dropped since the last [`take_drops`], by reason
 /// (diagnostics).

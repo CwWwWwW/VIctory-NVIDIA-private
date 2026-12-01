@@ -2665,3 +2665,37 @@ What the three minutes say:
 live host resources, descriptor heaps, placed resources) beside the host private, to attribute the
 last 300-500 MB a minute to a population rather than to "the driver". The copy architecture is
 verified stable for three minutes as it stands.
+
+## 66. The object line: pipelines are made in the first minute and do not explain the slow growth
+
+Section 65 left a process growth of 300-500 MB a minute after the caches plateau. This round put the
+object count beside it: the host ledger now says how many host pipelines were made since the start
+(and how many wait on their first ask), the windows alive and the depth twins, beside the host
+textures and the process figures. Two 180-second runs (world+30..180 s):
+
+| after the world | host pipelines made | windows | twins | host textures | process private | host private |
+|---|---|---|---|---|---|---|
+| 30 s (a) | 1,594 | 3,726 | 37 | 34,247 / 3,808 MB | 16,101 MB | 12,702 MB |
+| 60 s (a) | 1,631 | 3,390 | 37 | 31,589 / 3,565 MB | 16,514 MB | 13,131 MB |
+| 180 s (a) | 1,632 | 3,404 | 37 | 31,567 / 3,538 MB | 16,659 MB | 13,307 MB |
+| 30 s (b) | 1,670 | 4,225 | 31 | 32,818 / 3,772 MB | 16,619 MB | 13,225 MB |
+| 60 s (b) | 1,714 | 3,468 | 31 | 30,622 / 3,498 MB | 16,466 MB | 13,089 MB |
+| 180 s (b) | 1,719 | 3,480 | 31 | 30,594 / 3,473 MB | 16,964 MB | 13,579 MB |
+
+- **The pipeline population is complete in the first minute**: one run went 1,631 -> 1,632 pipelines
+  in the following 120 s, the other 1,714 -> 1,719. Pipeline states are not what keeps growing.
+- Windows, twins and host textures are flat after the minute, as section 65 found.
+- The process still grew after the plateau: host private +176 / +490 MB and private +145 / +498 MB
+  over the last 120 s (one run even dipped and came back - the run-to-run scatter is real). With the
+  caches and the pipelines eliminated, the growth is in a population the ledger does not name yet:
+  the placed-texture resources kept for the run (one per address and description the title ever
+  viewed - released copies do not release the resource), descriptor slot storage (the title keeps
+  writing tables: "texture slots written so far" climbs all run), placed resources of the pools, and
+  the driver's own per-resource memory for them.
+
+**What to measure next.** Put the placed-texture count and the descriptor slot storage in the same
+line (they are behind locks and cfg today; a count each is enough), and watch the growth against
+them. If the placed-texture count climbs all run, the resource - not only its host copy - is the
+population to bound (release the resource when nothing names it, with the table's reference as the
+only one), which is a change to the "kept for the run" invariant and must be argued with the
+references data; if the slot storage climbs, its pages are the population.

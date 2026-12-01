@@ -706,13 +706,24 @@ has its fallback (design section 22), and the decisions replay in unit tests wit
   memory fell 1,191 -> 525 MB, the other stayed at 1.4-1.6 GB - the driver and the title's own resource
   population, not the copy machinery (the same attribution as sections 54, 55 and 61 from the object
   side). Suite 964/0/59 after a rerun (the known load-sensitive host::card_steps flake failed once).
-- Next, in order: (1) a time series of the object count itself (pipelines made since the start, live
-  host resources, descriptor heaps, placed resources) beside the host private, to attribute the last
-  300-500 MB a minute to a population rather than to "the driver"; (2) a slot-eviction design for the
-  17.7 thousand held copies (the object population the census leaves): the existing opt-in slot
-  eviction evicted nothing on this title (its conditions - only slots a draw makes again, none shown
-  by a table lately - never held), so either its conditions are wrong for the bindless tables this
-  title keeps or the copies are genuinely live; the census's per-class count is the figure to move,
-  measured with two runs per arm; (3) the sparse pair repeated for the one device removal, and the
-  net-memory A/B repeated if the class is ever made to place more again; (4) same-stage comparisons,
-  failure counting and small revertible commits; no default is left on this laptop's numbers alone.
+- Round 64 (2026-12-02): the object line beside the slow growth (design section 66). The host ledger now
+  prints host pipelines made since the start (and waiting), windows and depth twins beside the host
+  textures and the process figures. Two 180 s runs: the pipeline population is complete in the first
+  minute (1,631 -> 1,632 and 1,714 -> 1,719 over the following 120 s), the windows/twins/host textures
+  are flat after it, and the process still grew +176 / +490 MB of host private over the last 120 s -
+  so pipeline states are eliminated as the growth's source, and with the caches of section 65 the
+  remaining population is one the ledger does not name yet: the placed-texture resources kept for the
+  run (released copies do not release the resource), descriptor slot storage (the title keeps writing
+  tables: "texture slots written so far" climbs all run), the pools' placed resources and the driver's
+  per-resource memory for them. Suite 964/0/59; a first suite run had a flake cluster (pipeline::make
+  early-list, watch tests) and two reruns were green - recorded, not attributed.
+- Next, in order: (1) the placed-texture count and the descriptor slot storage in the same ledger line
+  (they are behind locks/cfg today; a count each is enough), watched against the growth: if the placed-
+  texture count climbs all run, the resource - not only its host copy - is the population to bound
+  (release it when only the table names it; a change to the "kept for the run" invariant, argued with
+  the references data), and if the slot storage climbs, its pages are the population; (2) a
+  slot-eviction design for the 17.7 thousand held copies (the existing opt-in eviction evicted nothing
+  on this title - its conditions never held - the census's per-class count is the figure to move);
+  (3) the sparse pair repeated for the one device removal, and the net-memory A/B repeated if the class
+  is ever made to place more again; (4) same-stage comparisons, failure counting and small revertible
+  commits; no default is left on this laptop's numbers alone.

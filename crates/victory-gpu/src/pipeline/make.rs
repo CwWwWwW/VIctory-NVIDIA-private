@@ -431,11 +431,25 @@ const RETRY_AFTER_MS: u64 = 1000;
 /// that gave nothing because the memory guard put off its compile (`deferred`)
 /// is not recorded: the pipeline is not refused, only not made yet, and the
 /// next ask makes it. (A refusal of the host's own is recorded for the run.)
+/// Host pipelines made since the start, for the memory ledger's object population (design
+/// section 66): a D3D12 pipeline state is a resource the driver holds its working memory for.
+pub(crate) static MADE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// [`MADE`].
+pub(crate) fn made_since_start() -> u64 {
+    MADE.load(std::sync::atomic::Ordering::Relaxed)
+}
+
 fn settle<T>(slot: &OnceLock<Option<T>>, built: Option<T>, deferred: bool) -> bool {
     if deferred && built.is_none() {
         return false;
     }
-    slot.set(built).is_ok()
+    let made = built.is_some();
+    let set = slot.set(built).is_ok();
+    if set && made {
+        MADE.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    }
+    set
 }
 
 impl Pending {
