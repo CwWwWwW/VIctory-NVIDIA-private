@@ -868,13 +868,23 @@ has its fallback (design section 22), and the decisions replay in unit tests wit
   either a real divergence the old check could not see or an artifact of the adapter (copies whose
   authoritative CPU side is not pre_state_bytes), to triage piece by piece. Diagnostics only; the
   class gate is left as it is. Suite 964/0/59.
-- Next, in order: (1) triage the up-copy check's at-rest differences: per differing copy, is it a
-  file-backed dense mirror whose card side legitimately differs (tiled/aliased/placed copies, or a
-  write the merge has not taken) or a real divergence? The per-copy detail lines (as_cpu/as_card/other)
-  are there; then split the class gate (its own switch, `VICTORY_UPCOPY_NO_MIRROR=1`) so a
-  sparse-capable check can actually watch the sparse path; (2) watch the adaptive default under a quiet
-  machine and a heavy world (it is the first default that reads the card's own budget); (3) a
-  slot-eviction design for the 17.7 thousand held copies (the existing opt-in eviction evicted nothing
-  on this title - its conditions never held - the census's per-class count is the figure to move);
-  (4) same-stage comparisons, failure counting and small revertible commits; no default is left on this
-  laptop's numbers alone.
+- Round 78 (2026-12-02): the fixed up-copy check's first finding triaged (design section 80). All 29
+  detail lines with reasons are one shape: the card's buffer holds non-zero leftovers (address-like
+  values: 0x19986d17, 0x8ce4, 0xa8796441), while the copy's reference and title memory both read
+  **zeros**, and **no shader was ever declared to write** the buffer; the copies are title buffers
+  (24-45 MB spans). The at-rest equality is only guaranteed for copies whose bytes went up at least
+  once; a never-sent copy's card buffer holds whatever the pooled block it was cut from held. Either
+  the check's invariant does not apply to never-sent copies (adapter), or a title buffer a draw reads
+  before its first send would read pool leftovers instead of title zeros (a real default-path defect).
+  The triage to decide needs one more field per copy: what kind it is (title buffer one-sided /
+  two-sided / window / placed) and whether it was ever sent; the check can ask Shadow for that. Suite
+  964/0/59.
+- Next, in order: (1) the never-sent copies' triage: add the kind/was-sent field to the check's per-copy
+  line and answer whether such a copy can be read by a submitted draw before any send (a real defect
+  to fix in the send/first-use path) or only the check's invariant needs narrowing; then split the
+  class gate (its own switch, `VICTORY_UPCOPY_NO_MIRROR=1`) so a sparse-capable check can watch the
+  sparse path; (2) watch the adaptive default under a quiet machine and a heavy world (it is the first
+  default that reads the card's own budget); (3) a slot-eviction design for the 17.7 thousand held
+  copies (the existing opt-in eviction evicted nothing on this title - its conditions never held - the
+  census's per-class count is the figure to move); (4) same-stage comparisons, failure counting and
+  small revertible commits; no default is left on this laptop's numbers alone.

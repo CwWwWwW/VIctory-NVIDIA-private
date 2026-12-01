@@ -3113,3 +3113,39 @@ scratch buffers and the per-copy classification counters are now in place for th
 **Code state**: diagnostics only (behind `VICTORY_UPCOPY_CHECK`), default path unchanged; the class
 gate at shadow.rs:605 is left as it is - a sparse-capable check needs that gate split into its own
 switch, which is the next step if the piece evidence is what is needed.
+
+## 80. The fixed up-copy check's first finding: card-side buffers with pool leftovers where title memory and the reference read zeros
+
+Section 79 recorded that the check, once it could compare every copy (829 copies / 767 MB), reports
+thousands of pieces whose card bytes are not the CPU side's at rest. This round triaged the report.
+
+**All the detail lines that say why are of one shape** (29 of them; each lists up to four ranges):
+
+```
+up-copy check at rest: 0x962440000+0x2d00000: 4158209 words in 261 pieces are not the CPU side's:
+16379 words in +0x0..0x10000 (title memory: 16379 as the CPU's side, 0 as the card, 0 neither;
+first: card 0x19986d17, CPU 0x0, title 0x0; no shader was declared to write the buffer); ...
+```
+
+i.e. the card's buffer holds **non-zero bytes that look like leftovers** (0x19986d17, 0x8ce4, 0xa8796441
+- addresses and pointers, not data), while the copy's reference (`card_held`, the bytes the merge
+compares against) and title memory both read **zeros**, and **no shader was ever declared to write the
+buffer**. The copies are title buffers (their spans are 24-45 MB regions), not the declared-write
+targets the merge is about.
+
+**What that means.** The at-rest equality "card side = CPU side" is only guaranteed for a copy whose
+bytes have gone up at least once (a send fills the card side; a draw reads it after). A copy with no
+declared writes and no dirty range may have never been sent at all - and its card-side buffer then
+holds whatever the block it was cut from held: a stale pooled block. That is either
+
+- an **adapter artifact** in the sense that the check's invariant does not apply to never-sent copies,
+  or
+- a **real defect** of the default path: the card side of a title buffer that draws may read before it
+  is ever sent would then be pool leftovers instead of the title's zeros.
+
+Which it is decides the next step: if such a copy is ever **read** by a submitted draw, this is a real
+bug (the first-send path must fill the card side with zeros or the title's bytes); if the reads of
+these copies are always preceded by a send, it is only the check having to learn the invariant (compare
+a copy only after it was sent or declared). The triage needs one more field per copy: what kind it is
+(title buffer one-sided / two-sided / window / placed) and whether it was ever sent - the check can ask
+`Shadow` for that, and the per-copy line can print it.
