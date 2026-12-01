@@ -930,12 +930,22 @@ has its fallback (design section 22), and the decisions replay in unit tests wit
   copies skipped; 873 copies / 122 MB compared). **One copy still differs**: title buffer
   `0xafa3d0000+0x800000` (8 MB), not written by shaders, no dirty ranges, sent once, title memory
   mapped - the concrete lead for the next round. Suite 964/0/59.
-- Next, in order: (1) the one remaining differing copy (0xafa3d0000+0x800000, 8 MB): what wrote its
-  card side after the send, and where its reference went - the check now names it every pass, and its
-  per-word detail line says which value stands where; then split the class gate (own switch,
-  `VICTORY_UPCOPY_NO_MIRROR=1`) so a sparse-capable check can watch the sparse path; (2) watch the
-  adaptive default under a quiet machine and a heavy world (it is the first default that reads the
-  card's own budget); (3) a slot-eviction design for the 17.7 thousand held copies (the existing opt-in
-  eviction evicted nothing on this title - its conditions never held - the census's per-class count is
-  the figure to move); (4) same-stage comparisons, failure counting and small revertible commits; no
-  default is left on this laptop's numbers alone.
+- Round 83 (2026-12-02): the last divergent copy is not fresh-allocation garbage either (design section
+  85). Title buffer `0xafa3d0000+0x800000` (8 MB): made once, every at-rest pass reports it (390-500k
+  words in 30-40 pieces, card nonzero, reference and title zeros), history `sent=1 never=0 dirty_now=0
+  unmapped=0`. The remaining initialization variant - zero the card-memory buffer allocation site
+  (`host::buffer_in_card_memory`, the second CPU-mapped card buffer maker, the one `cards()` big
+  buffers use) - was tested: same run, same copy still differs, `509,049 words in 39 pieces`; reverted.
+  So its card bytes were put there by a send, and its reference was zero when the compare ran: the
+  send either read title memory (it was then in the no-mirror class) or read a CPU side filled at that
+  instant and emptied later. Next instrument: per-copy event logging behind the check - every
+  `card_dirty` take, every send (ranges, bytes, whether they came from title memory or the CPU side)
+  and every refresh that writes its CPU side, with the first/last bytes sent - so the one history that
+  ends in this state names its mechanism. Suite 964/0/59.
+- Next, in order: (1) the per-copy event log above for the one remaining copy (and the class gate split
+  into its own switch, `VICTORY_UPCOPY_NO_MIRROR=1`, so a sparse-capable check can watch the sparse
+  path); (2) watch the adaptive default under a quiet machine and a heavy world (it is the first
+  default that reads the card's own budget); (3) a slot-eviction design for the 17.7 thousand held
+  copies (the existing opt-in eviction evicted nothing on this title - its conditions never held - the
+  census's per-class count is the figure to move); (4) same-stage comparisons, failure counting and
+  small revertible commits; no default is left on this laptop's numbers alone.

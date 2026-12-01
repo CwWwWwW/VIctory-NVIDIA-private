@@ -3290,3 +3290,30 @@ how many it skips. Same 120 s run, same stage:
 `0xafa3d0000+0x800000` (8 MB), not written by shaders, no dirty ranges now, sent once, title memory
 mapped - a concrete lead for the next round (the card side holds bytes from a send, the reference does
 not, and nothing is pending: the same shape section 83 described, now on a single identifiable copy).
+
+## 85. The last divergent copy is not fresh-allocation garbage either: its card bytes were sent once, and the next instrument is that send
+
+Section 84 left one copy differing after the declared-write copies were filtered out: the title buffer
+`0xafa3d0000+0x800000` (8 MB). This round followed it and tested the remaining initialization reading.
+
+**What the logs say.** The copy is made once, at `03:45:43` ("a buffer's host copy is in the card's
+memory start=0xafa3d0000 len=8388608"), and every at-rest pass from then on reports it differing:
+~390-500 thousand words in 30-40 pieces, each piece `(title memory: N as the CPU's side, 0 as the card,
+0 neither; first: card 0xc93da410, CPU 0x0, title 0x0)` - the card holds non-zero bytes, the reference
+(`card_held`) and title memory read zeros, and its history is `sent=1 never=0 dirty_now=0 unmapped=0`.
+So it was sent **once** and its reference has held zeros throughout.
+
+**The zeroing experiment** (design section 82's remaining variant): the card-memory buffer allocation
+site (`host::buffer_in_card_memory`, the second place a CPU-mapped card buffer is made - the one the
+`cards()` big buffers use) now zeroed its mapping right after creation. Same 120 s run, same stage: the
+copy still differs, `509,049 words in 39 pieces`, the same copy, history `sent=1`. **Fresh-allocation
+garbage is ruled out for this copy too**; the experiment is reverted.
+
+**What that leaves for it.** Its card bytes were put there by a send, and its reference was zero when
+the compare ran. Since a send of a dense copy reads the copy's CPU side (`card_data()`), the send that
+touched it either read title memory (it was then in the no-mirror class) or read a CPU side that was
+filled at that instant and emptied later. The next instrument is per-copy event logging behind the
+check: for a copy in the class (or a fixed id), every `card_dirty` take, every send (ranges, bytes,
+whether the bytes came from title memory or the CPU side), and every refresh that writes its CPU side,
+with the first and last bytes of what went up - then the one history that ends in this state names its
+own mechanism.
