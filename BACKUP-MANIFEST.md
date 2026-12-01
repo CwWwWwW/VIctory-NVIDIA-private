@@ -1,0 +1,12 @@
+# Backup manifest
+
+- Created: 2026-12-02 (Asia/Shanghai) by the DSH agent, at the owner's instruction, because the original GitHub repositories are legally blocked.
+- Source of this archive: local canonical clone C:\\work\\victory (branch feat/pc-native-memory, 286 commits, dates 2026-11-27 .. 2026-12-02), exported with git fast-export --all and imported here with git fast-import.
+- Why SHA-1s differ from the canonical clone: the local clone is a shallow clone (8 boundary commits, 2026-11-27 .. 2026-11-29). The commit objects before those boundaries were never present locally, and both original remotes are now DMCA-blocked (git fetch returns 403), so they cannot be fetched. The shallow boundary commits became root commits here; every commit since then keeps its message, author, dates, tree contents, and branch/tag name, but its object id (and its descendants' ids) differs from the canonical ones.
+- Canonical history: C:\\work\\victory (NOT rewritten). If the original fork CwWwWwW/VIctory-NVIDIA is restored, continue there; this archive is a content backup, not the canonical ancestry.
+- Original canonical tip at export: b31301cb0957d75450b6df7f9bfe4d2cc35d2f84 (2026-12-02 02:57:48 +0800).
+- Shallow boundaries (parents not present): 0938dd9, 78c71e5, 8f136ed, a642251, da3c96e, ea84c54, edfbe80, f629b52.
+- Contents: all local branches (main, feat/pc-native-memory), all 13 tags, all 25 historical userfork branches (ci/*, feat/gpu-memory-separation, feat/copy-bridge-elimination, phase/copy-bridge-1..6, fix/*, port/*), and the working trees of every tip (443 tracked files on feat/pc-native-memory).
+- Remote status when this was written: CwWwWwW/VIctory-NVIDIA returns HTTP 451 / push 403 'Repository unavailable due to DMCA takedown' (notice 2026/12/2026-12-01-take-two-2.md); trustno1-coder/VIctory-NVIDIA git access also returns the same DMCA 403. New private mirror: CwWwWwW/VIctory-NVIDIA-private.
+- Out-of-repository evidence (not in git, kept locally): C:\\work\\victory-test 3,344 files / 2.65 GB (439 run logs, 369 summaries, 362 screenshots, shaders-r2, bcpack-oracle), C:\\work\\gdkx-extract, gdkx-tools, analysis, pr2538-docs, and the four analysis documents on E: plus the original GDKX installation (untouched).
+- Round-122 snapshot (2026-12-02): canonical tip f733eac (landing-echo fix + exact-repeat declaration detection, tested; echo found NOT curative, root cause open).
