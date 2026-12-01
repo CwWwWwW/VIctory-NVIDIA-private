@@ -1185,3 +1185,36 @@ instrument now supplies the instants and the aggregate submission counters, not 
   copies; (6) same-stage comparisons, failure counting and small revertible commits. The
   non-interactive git credential setup of this date is in Git access from this checkout above.
 
+## Four workstreams and their priority (owner's instruction, 2026-12-01)
+
+The work is tracked as four workstreams. The order is binding: **the two memory workstreams are
+completed first; the GDKX workstream starts only after both are done.** The supporting workstream may
+be touched whenever it unblocks a memory item and must not delay them.
+
+1. **Memory architecture mainline - mechanisms** (design sections 11-20, 42, 44, 46-60, 72 and the
+   machinery of 79-95): allocation/ownership, host<->GPU relationship, mapping, residency, transfer,
+   synchronization and cleanup mechanisms of the PC-native design. Done means: implemented, correct,
+   default-ON per the universality rule, deterministic tests, same-stage runs. **Current estimate
+   ~85-90%.**
+2. **Memory architecture - complete migration and verification** (design sections 21, 34, 45, 79-95;
+   the handoff's next-step section): phase 4 S3 (sparse pre-state default flip), S4 (dense-mirror
+   deletion and the by-address one-buffer rewrite), the divergent card-side copy's writer, the class
+   gate as its own switch (`VICTORY_UPCOPY_NO_MIRROR=1`), the adaptive-default review under a quiet
+   machine and a heavy world, the held-copy slot-eviction design, the final A/B and failure counting,
+   and removal of the obsolete paths, tests and diagnostics. Done means: old paths removed, every
+   default backed by A/B, no unresolved divergence, old and new semantics never mixed. **Current
+   estimate ~60-70%; the next item is naming the divergent copy's card-side writer (patrol section
+   95).**
+3. **GDKX official-oracle / format and translation** (the four analysis documents;
+   `docs/engineering-worklist.md`; `docs/research/bcpack-oracle.md`;
+   `docs/research/title-shader-census.md`): instruction understanding, translation correctness and the
+   code generation/repair that follows. Closed so far: BCPack oracle parity; shader container corpus
+   field calibration; FSSM wave-size flag on real title containers. Open: remaining flag bits,
+   corpus feature flags, header calibrations, remaining translation gaps. **Starts after 1 and 2.**
+4. **Diagnostics and toolchain support**: GNU build, title-run harness, non-interactive git access,
+   shader-container saver/census, memory-line instruments (up-copy check, patrol). Support only.
+
+Completion order: **1 -> 2 -> 3**, with 4 as support. Any exception (a GDKX item needed to verify a
+memory decision) is recorded in this handoff at the time it is taken.
+
+
