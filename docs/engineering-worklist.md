@@ -790,3 +790,13 @@ Found: the report code already prints `a list stopped at command ...` lines (`ho
 Also started the memory-pressure A/B (default sparse + `VICTORY_MIRROR_FILE_MB=0`, r143-r145); its counts are finished next round.
 
 Next: (1) repeat the DRED run for repeatability of the stopped list/command; (2) decode 0xd103e94 (copy it lies in, holder kind, sent/merged state, last decoded indirect arguments) and the two pipelines' inputs; (3) test the two candidate defects: the argument bytes were not what produced them (send/merge gap in the sparse path) or the hang is in the shaders' inputs behind the same gap; (4) mirror-budget counts; (5) dense-shadow verifier (design 121); then S3/S4, adaptive defaults, slot eviction, final A/B and cleanup.
+
+## Round 105 (2026-12-01): the pre-loss seconds - memory collapse to 528 MB free, SSD page-ins, ten-core CPU burst
+
+Recovered state: branch at `e9329e6` (clean). Priority: memory workstreams 1-2. Selected item: design 130 next step 2 in its widest form - what the hardware trace says in the seconds before a device loss.
+
+`hw-paired-r133.csv` (default sparse, device lost at fence 2689) read sample by sample: available memory 3853 -> 1090 -> 528 MB, title private 8.99 -> 14.15 GB, SSD read 222 / 182 / 174 MB/s page-ins, CPU 998 % (ten cores at one sample) - and free memory back to 2.7 GB after the removal. EXPERIMENTALLY-VERIFIED state, not yet attributed to an allocation class. The mirror-file A/B needed a correction: `VICTORY_MIRROR_FILE_MB=0` changes placement (CPU-mapped VRAM 2433 MB vs 62 MB, DXGI local 5662 vs 3733 MB), so its clean 3/3 is placement as much as backing; live mirrors are only 266-343 MB, so the 14 GB is not the mirrors.
+
+Also started the alternating A/B repeats (3 runs per arm).
+
+Next: (1) A/B counts; (2) failure-time memory/placement dump in `host.rs`'s removal path so a failing run names the dominant class; (3) choose between an adaptive mirror/placement policy and the S4 one-buffer rewrite; (4) DRED indirect decode; (5) dense-shadow verifier; then S3/S4, adaptive defaults, slot eviction, final A/B and cleanup.
