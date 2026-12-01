@@ -27,8 +27,8 @@ Done and measured (each with its decision record in the design doc):
   `land::tests::a_landing_keeps_a_title_write_the_card_did_not_write` now pins the rule, and section
   21 has the six-question record plus the three options for a replacement pre-state.
 
-Current test state: `cargo test -p victory-gpu --lib` = 947 passed / 0 failed / 57 ignored on the
-GNU toolchain. The only flake is the tree's known
+Current test state: `cargo test -p victory-gpu --lib` = 966 passed / 0 failed / 59 ignored on the
+GNU toolchain (round 122 added the in-flight reset check's test; design section 120). The only flake is the tree's known
 `host::card_steps::tests::places_written_after_sending_are_learned` (about one run in three under
 load; passes alone). Build:
 `$env:RUSTUP_TOOLCHAIN='1.98.1-x86_64-pc-windows-gnu'` and winlibs MinGW
@@ -1712,3 +1712,45 @@ change this round.
   final A/B and obsolete-path cleanup. GDKX resumes only after memory workstreams 1-2 are complete (goal
   revision 4). Repository: HEAD `3970fea` before this round's commit; clean after it. Context exhausted:
   a new session should start from this entry's next steps and the handoff's design references.
+
+## Round 122 (2026-12-01): the in-flight reset check built on submission numbers - sparse 151k checks, none found; the send source is the next bisect
+
+Worklist round 93, design section 120. Implemented the section-117/119 in-flight reset instrument, with one
+source-confirmed correction first: `FINISHED` holds a **submission number** (`flight.number` at the landings
+8151/8792, `this_submission` in the synchronous path 9401) while a flight's `fence` is the host-fence value
+that advances more than once per submission (card fetch 8312, timing groups 9349) - so comparing a fence
+value against `FINISHED` could fire on correct code. `HostList.submitted_upto` therefore holds the
+submission number, set by `mark_submitted` in `Host::send_late` (every detached list of the flight) and
+`Host::execute_own` (the present's list); `HostList::check_in_flight(what)` compares it through
+`in_the_air` at `reset`, `give_prelude` and the prelude's re-recording, counts checks and violations, warns
+once, and prints `in-flight resets (VICTORY_IN_FLIGHT_CHECK): N checks, ...` on every memory line (on by
+default, `VICTORY_IN_FLIGHT_CHECK=0` off). Test
+`host::a_list_is_in_the_air_until_a_landing_reaches_its_submission` pins the comparison; `cargo test -p
+victory-gpu --lib` = 966 passed / 0 failed / 59 ignored.
+
+Runs (one plain release build, same binary for all): `s4-sparse-check-r105` (sparse) **device lost**
+0x887A0006 fence 6474, **151,035 checks / 0 findings**; `s4-dense-check-r107` (dense) **clean**
+(failure_lines=0, full 60 s gameplay), **432,840 checks / 0 findings**; `s4-sparse-check-r108` (sparse)
+**device lost** 0x887A0006 fence 4353, **64,046 checks / 0 findings**. `s4-dense-check-r106`, started ~20 s
+after r105's TDR, also lost the device (three driver resets in a row; recorded, not a control - the driver
+was still recovering). Sparse is now 5/5 device-lost; dense has three clean runs overall.
+
+So the section-116/117 lead - a list, its prelude or its allocator reset while the submission naming it may
+still be in the air - is **refuted** for the three instrumented paths. The next lead is the remaining
+GPU-visible difference: a dense promotion gives the copy `card.staging` and its sends are copies from that
+resource, while a sparse promotion has no staging and its sends are snapshots from title memory
+(`snapshot_title_ranges`); the DRED shape (last completed commands were `DispatchMesh`, lists stopped at
+`BEGIN_COMMAND_LIST`) is a data-dependent hang inside commands the card had started.
+- Next, in order (memory-only): (1) build the send-source bisect of design section 120: a diagnostic
+  `VICTORY_SEND_TITLE=1` that makes `card_record` take the title-memory branch for class copies even when
+  they have a dense holder, then run dense + `VICTORY_SEND_TITLE=1` (on a settled machine); failing names
+  the send source, clean names the sparse holder/merge side; (2) audit the named side (the sparse
+  pre-state's `fill`/`write`/`bytes_mut` and the refill after a landing; the up-copy check is the oracle);
+  (3) fix, rerun the sparse-vs-dense A/B, retry S3; (4) S4 (dense-mirror deletion / by-address one-buffer
+  rewrite) with the attempt/control discipline; (5) adaptive-default review, slot eviction, final A/B and
+  obsolete-path cleanup. GDKX resumes only after memory workstreams 1-2 are complete (goal revision 4).
+  Repository: HEAD `cbec5fd` before this round's commit; clean after it.
+- Run discipline learnt this round (for every later A/B): do not start the control run within ~1 minute of
+  a run that lost the device - the driver resets several times and the next run can inherit a TDR
+  (`s4-dense-check-r106`); a lost-device run also leaves the harness's own kill looking like an early stop,
+  so read `failure_lines`/`last_err_line` in the summary, never only `world_reached`.
