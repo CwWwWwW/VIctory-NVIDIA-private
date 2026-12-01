@@ -8316,6 +8316,14 @@ impl Shadow {
             NO_MIRROR_COPIES.fetch_sub(1, Ordering::Relaxed);
             PROMOTIONS.fetch_add(1, Ordering::Relaxed);
             PROMOTED_BYTES.fetch_add(size, Ordering::Relaxed);
+            // `VICTORY_SPARSE_ALL_PIECES=1` (review switch, design section 143): pieces for the
+            // **whole copy**, not only its declared ranges - a sparse holder that covers the copy
+            // like a dense mirror does. It answers the coverage question: whether the sparse loss
+            // comes from pages a shader writes outside any declaration, which a declared-pieces
+            // holder has no reference for and the merge therefore never brings back to title
+            // memory.
+            let whole = [(self.start as usize, (self.start + self.len) as usize)];
+            let declared = if crate::asked_for!("VICTORY_SPARSE_ALL_PIECES") { &whole[..] } else { declared };
             if self.ensure_declared(declared) {
                 tracing::debug!(
                     copy = self.id,

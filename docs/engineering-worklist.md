@@ -908,3 +908,13 @@ Recovered state: branch at `f96679a` (remote in sync, normal release, tests 969/
 Arena audit: take/give serialized by one mutex, no double-give found; raw slices from `bytes_mut`/`ptr` outlive the pieces mutex, clearing only via `demote_to_dense`/`PreState` drop - no proven race (UNKNOWN, not observed).
 
 Next: (1) latency analysis - frame-line distributions (preparing ms, frame ms) of failing sparse vs clean sparse vs dense from this window; does the failure follow a stall? (2) if yes, reduce holder cost (pooled pieces, one mapping per copy, fewer `copy_mapped` per fill) and re-run the paired block; (3) if not, implement the design-121 dense-shadow verifier for the coverage question; (4) S3 stays blocked until sparse is clean; then S4, adaptive defaults, slot eviction, final A/B and cleanup.
+
+## Round 117 (2026-12-01): coverage experiment negative (all-pieces 1/2 vs baseline 1/2); decision record - S3/S4 stay blocked while sparse is opt-in
+
+Recovered state: branch at `cec44b6` (remote in sync, tests 969/0/59). Priority: memory workstreams 1-2. Selected item: handoff 145's coverage question, implemented as `VICTORY_SPARSE_ALL_PIECES=1`.
+
+Code: in `Shadow::promote`'s sparse branch the declared ranges are replaced by the whole copy when the switch is set, so pieces are ensured and filled for every page (a sparse holder that covers its copy like a dense mirror); review switch, off by default. Paired block: all-pieces `ap-all-1` clean / `ap-all-2` **device lost** (1/2); declared-pieces baseline `ap-base-1` **device lost** / `ap-base-2` clean (1/2) - **no separation**, coverage ruled out.
+
+Evidence table now covers relay/late detail, send source, argument waits, batching, card steps, mapped VRAM, mirror backing, memory magnitude, thermal, latency, piece memory and coverage - all refuted; the uncontradicted fact is dense clean / sparse intermittent device loss with DRED's last operation an indirect execution. Also audited `card.staging`'s readers: only the let-go diagnostics and `card_sides()`, so its absence under sparse has no production reader (negative).
+
+Decision record (design section 143): S3 (sparse default flip) stays **blocked**; default remains dense pre-state; S4 (dense-mirror deletion) is **blocked by the same failure** because it would make a sparse-like path mandatory; sparse stays opt-in with all switches and measurements kept. Remaining options, in order: (a) the true dense-shadow verifier (values); (b) GPU-side capture of the clamp's executed argument bytes; (c) the compute shader `4fb416369fc50b6e` translation audit; (d) clean-room review of sparse holder locking vs the landing thread; (e) hardware/driver state.
