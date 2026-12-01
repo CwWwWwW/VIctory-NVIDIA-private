@@ -81,6 +81,16 @@ groupshared uint costs[64];
 groupshared uint fits[64];
 groupshared uint largest_asked;
 groupshared uint all_asked;
+// Diagnostics (VICTORY_INDIRECT_GROUP_CAP, design section 144): the largest group count a
+// dispatch record asked for, before any bound, and the records the review cap cut.
+groupshared uint largest_dispatch_asked;
+// The groups a record asks for, saturating when the product does not fit 32 bits.
+uint groups_asked(uint3 g) {
+    if (g.y != 0u && g.x > 0xFFFFFFFFu / g.y) return 0xFFFFFFFFu;
+    uint n = g.x * g.y;
+    if (g.z != 0u && n > 0xFFFFFFFFu / g.z) return 0xFFFFFFFFu;
+    return n * g.z;
+}
 [RootSignature(RS)]
 [numthreads(64, 1, 1)]
 void main(uint3 id : SV_DispatchThreadID, uint gi : SV_GroupIndex) {
@@ -101,6 +111,7 @@ void main(uint3 id : SV_DispatchThreadID, uint gi : SV_GroupIndex) {
     if (gi == 0) {
         largest_asked = 0;
         all_asked = 0;
+        largest_dispatch_asked = 0;
     }
     if (active && kind <= 1) {
         // Draws: vertex or index count, then instances.
@@ -121,11 +132,24 @@ void main(uint3 id : SV_DispatchThreadID, uint gi : SV_GroupIndex) {
         draw_counts = uint2(count, instances);
     } else if (active && kind == 2) {
         uint3 g = src_args.Load3(src_at);
+        // Diagnostics (VICTORY_INDIRECT_GROUP_CAP): what the record asked for, before any bound.
+        uint asked_groups = groups_asked(g);
+        if (asked_groups > 0) {
+            uint was;
+            InterlockedMax(largest_dispatch_asked, asked_groups, was);
+        }
         // Up to WIDEST groups in x run as asked (`widest`).
         g = min(g, uint3(g.x <= WIDEST ? WIDEST : 65535u, 65535u, 65535u));
         // x * y fits 32 bits where it is looked at; the whole count may not.
         if ((g.y != 0 && g.x > GROUPS / g.y) || (g.z != 0 && g.x * g.y > GROUPS / g.z)) {
             g = uint3(0, 0, 0);
+        }
+        // The review cap (VICTORY_INDIRECT_GROUP_CAP=<n>): a record that would run more groups
+        // than the cap runs the cap's groups instead, and the list's notes count it.
+        if (CAP != 0u && groups_asked(g) > CAP) {
+            uint told;
+            budget.InterlockedAdd(24, 1u, told);
+            g = uint3(CAP, 1u, 1u);
         }
         cost = g.x * g.y * g.z * 64u;
         groups = g;
@@ -204,6 +228,12 @@ void main(uint3 id : SV_DispatchThreadID, uint gi : SV_GroupIndex) {
         uint was;
         budget.InterlockedMax(4, largest_asked, was);
         budget.InterlockedAdd(8, all_asked, was);
+    }
+    // Diagnostics (VICTORY_INDIRECT_GROUP_CAP): the largest group count a dispatch record asked
+    // for, in the budget's next words (design section 144).
+    if (gi == 0 && kind == 2 && n > 0 && largest_dispatch_asked > 0) {
+        uint was;
+        budget.InterlockedMax(20, largest_dispatch_asked, was);
     }
     if (!active) {
         return;
@@ -322,10 +352,30 @@ fn rest() -> u32 {
     u32::from(std::env::var("VICTORY_INDIRECT_REST").is_ok_and(|v| v == "1"))
 }
 
+/// The most groups one indirect dispatch record runs under the review switch
+/// `VICTORY_INDIRECT_GROUP_CAP=<n>` (0 or unset: no cap; design section 144). The title's
+/// legitimate records ask for 47,760-115,200 tile groups and one for 2^20; a record asking for
+/// far more than the frame's own work is a candidate for the sparse device loss the frame's
+/// stopped list reports as an indirect dispatch (design sections 130-143).
+pub(crate) fn dispatch_cap() -> u32 {
+    static CAP: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
+    *CAP.get_or_init(|| {
+        std::env::var("VICTORY_INDIRECT_GROUP_CAP")
+            .ok()
+            .and_then(|v| v.parse::<u32>().ok())
+            .unwrap_or(0)
+    })
+}
+
 /// The clamp compiled from `source` (ours, or in the benchmark the one it
 /// replaced).
 fn make_from(device: &ID3D12Device, source: &str) -> windows::core::Result<Clamp> {
-    let source = &format!("#define WIDEST {}u\n#define REST {}\n{source}", widest(wide_card(device)), rest());
+    let source = &format!(
+        "#define WIDEST {}u\n#define REST {}\n#define CAP {}u\n{source}",
+        widest(wide_card(device)),
+        rest(),
+        dispatch_cap()
+    );
     // The system's compiler, else DXC (`crate::hlsl`): Wine's builtin
     // d3dcompiler_47 refuses this shader's raw buffer loads, and without it
     // every indirect draw and dispatch is dropped (kc/nvidia).

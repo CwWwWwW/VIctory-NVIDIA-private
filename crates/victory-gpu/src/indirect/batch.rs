@@ -47,6 +47,14 @@ groupshared uint costs[64];
 groupshared uint fits[64];
 groupshared uint largest_asked;
 groupshared uint all_asked;
+// Diagnostics (VICTORY_INDIRECT_GROUP_CAP, design section 144), as in the one-record clamp.
+groupshared uint largest_dispatch_asked;
+uint groups_asked(uint3 g) {
+    if (g.y != 0u && g.x > 0xFFFFFFFFu / g.y) return 0xFFFFFFFFu;
+    uint n = g.x * g.y;
+    if (g.z != 0u && n > 0xFFFFFFFFu / g.z) return 0xFFFFFFFFu;
+    return n * g.z;
+}
 uint load(uint source, uint at) {
     if (source == 0) return src0.Load(at);
     if (source == 1) return src1.Load(at);
@@ -67,6 +75,7 @@ void main(uint3 id : SV_DispatchThreadID, uint gi : SV_GroupIndex) {
     if (gi == 0) {
         largest_asked = 0;
         all_asked = 0;
+        largest_dispatch_asked = 0;
     }
     // As the clamp of one execution (`super::SOURCE`) bounds them.
     if (active) {
@@ -85,9 +94,19 @@ void main(uint3 id : SV_DispatchThreadID, uint gi : SV_GroupIndex) {
             cost = record[0] * record[1];
         } else if (kind == 2) {
             uint3 g = uint3(record[0], record[1], record[2]);
+            uint asked_groups = groups_asked(g);
+            if (asked_groups > 0) {
+                uint was;
+                InterlockedMax(largest_dispatch_asked, asked_groups, was);
+            }
             g = min(g, uint3(g.x <= WIDEST ? WIDEST : 65535u, 65535u, 65535u));
             if ((g.y != 0 && g.x > GROUPS / g.y) || (g.z != 0 && g.x * g.y > GROUPS / g.z)) {
                 g = uint3(0, 0, 0);
+            }
+            if (CAP != 0u && groups_asked(g) > CAP) {
+                uint told;
+                budget.InterlockedAdd(24, 1u, told);
+                g = uint3(CAP, 1u, 1u);
             }
             cost = g.x * g.y * g.z * 64u;
             record[0] = g.x;
@@ -164,6 +183,10 @@ void main(uint3 id : SV_DispatchThreadID, uint gi : SV_GroupIndex) {
         uint was;
         budget.InterlockedMax(4, largest_asked, was);
         budget.InterlockedAdd(8, all_asked, was);
+    }
+    if (gi == 0 && kind == 2 && n > 0 && largest_dispatch_asked > 0) {
+        uint was;
+        budget.InterlockedMax(20, largest_dispatch_asked, was);
     }
     if (!active) {
         return;

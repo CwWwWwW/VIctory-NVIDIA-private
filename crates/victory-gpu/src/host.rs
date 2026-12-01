@@ -2826,6 +2826,11 @@ static MESH_GROUPS: [std::sync::atomic::AtomicU64; 2] = [const { std::sync::atom
 /// largest cost of one (told from 2^22 on), likewise.
 static BUDGET_NOTES: [std::sync::atomic::AtomicU64; 2] = [const { std::sync::atomic::AtomicU64::new(0) }; 2];
 
+/// Indirect dispatch records' own numbers (`VICTORY_INDIRECT_GROUP_CAP`, design section 144):
+/// the largest group count a dispatch record asked for in a list's last run, before any bound, and
+/// how many records the review cap cut. The clamp writes them in the budget's words 5 and 6.
+static CAP_NOTES: [std::sync::atomic::AtomicU64; 2] = [const { std::sync::atomic::AtomicU64::new(0) }; 2];
+
 /// Whether a list's indirect-work budget lives in the card's own memory
 /// (`VICTORY_INDIRECT_CARD_BUDGET=0` keeps it in memory the CPU maps, as
 /// before). The clamp charges it with atomics, at least two in a row for
@@ -11436,7 +11441,10 @@ impl HostList {
                 let (refused, biggest) = (words.add(3).read_volatile(), words.add(4).read_volatile());
                 BUDGET_NOTES[0].fetch_add(u64::from(refused), Ordering::Relaxed);
                 BUDGET_NOTES[1].fetch_max(u64::from(biggest), Ordering::Relaxed);
-                for k in 0..5 {
+                let (dispatch_asked, capped) = (words.add(5).read_volatile(), words.add(6).read_volatile());
+                CAP_NOTES[0].fetch_max(u64::from(dispatch_asked), Ordering::Relaxed);
+                CAP_NOTES[1].fetch_add(u64::from(capped), Ordering::Relaxed);
+                for k in 0..7 {
                     words.add(k).write_volatile(0);
                 }
             });
@@ -11471,7 +11479,7 @@ impl HostList {
         };
         // SAFETY: a live buffer.
         let at = unsafe { card.GetGPUVirtualAddress() };
-        let zeros = [0u64, 4, 8, 12, 16].map(|offset| D3D12_WRITEBUFFERIMMEDIATE_PARAMETER {
+        let zeros = [0u64, 4, 8, 12, 16, 20, 24].map(|offset| D3D12_WRITEBUFFERIMMEDIATE_PARAMETER {
             Dest: at + offset,
             Value: 0,
         });
@@ -11513,7 +11521,7 @@ impl HostList {
                 D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
                 D3D12_RESOURCE_STATE_COPY_SOURCE,
             )]);
-            self.list.CopyBufferRegion(mapped, offset + 4, card, 4, 16);
+            self.list.CopyBufferRegion(mapped, offset + 4, card, 4, 24);
             crate::barstat::rb(&self.list, &[transition(
                 card,
                 D3D12_RESOURCE_STATE_COPY_SOURCE,
@@ -14421,6 +14429,17 @@ impl Meter {
         tracing::info!(
             "indirect mesh dispatches: the largest group count asked for {mesh_largest} (run: at most 65535), {mesh_groups:.0} groups asked per frame; {refused:.2} indirect records a frame ran empty for want of their list's budget (2^27), the largest cost of one {biggest} (0: under 2^22)"
         );
+        // (Design section 144) What dispatch records asked for before the clamp, and how many the
+        // review cap cut: the sparse loss's stopped list is an indirect compute dispatch, and a
+        // record asking for far more groups than the frame's work is what would run for seconds.
+        let dispatch_asked = CAP_NOTES[0].swap(0, Ordering::Relaxed);
+        let dispatch_capped = CAP_NOTES[1].swap(0, Ordering::Relaxed) as f64 / frames;
+        let cap = crate::indirect::dispatch_cap();
+        if dispatch_asked > 0 || dispatch_capped > 0.0 {
+            tracing::info!(
+                "indirect dispatch records: the largest group count asked for {dispatch_asked}, before the clamp (a record runs at most 2^20 groups and is left empty past it); {dispatch_capped:.2} a frame ran the review cap (VICTORY_INDIRECT_GROUP_CAP={cap})"
+            );
+        }
         crate::indirect::merge::line(frames);
         upq::line(frames);
         crate::shadow::exact_line(frames);
