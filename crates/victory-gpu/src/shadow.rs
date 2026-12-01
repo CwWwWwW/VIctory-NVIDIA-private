@@ -1404,9 +1404,10 @@ static TOUCHED: Mutex<Vec<std::sync::Weak<Shadow>>> = Mutex::new(Vec::new());
 pub(crate) fn upcheck_info(shadow: &Shadow) -> String {
     let card = shadow.card.as_ref().map_or(0, |c| c.size);
     format!(
-        "{:#x}+{:#x} card={card} written={} changes_only={} title_sends={} no_mirror={}",
+        "{:#x}+{:#x} card={card} class={:?} written={} changes_only={} title_sends={} no_mirror={}",
         shadow.start,
         shadow.len,
+        crate::residency::class_of(&shadow.buffer),
         shadow.written(),
         shadow.changes_only.load(Ordering::Relaxed),
         shadow.title_sends(),

@@ -3352,3 +3352,45 @@ here (recorded; the option's trade-off is section 71's). The next test that can 
 check of section 82 extended from "carded copies only" to **every range the layer gives the card** (the
 send rings' upload memory, the card-side copies, the ahead buffers), compared against each live carded
 copy's range at creation and at ring rotation - an overlap names the writer.
+
+## 87. The divergent copy's card side is a fresh device-local UAV buffer, and the full send of zeros is not what the compare later reads
+
+Sections 80-86 followed the one remaining divergent copy `0xafa3d0000+0x800000` (8 MB) through its
+initialization, send plan and history. This round established what its card side actually is and found
+a contradiction that points at the transfer, not the reference.
+
+**Class of the copy.** The check's description line now prints the card side's residency class:
+
+```
+up-copy check at rest, differing copies: 0xafa3d0000+0x800000 card=8388608 class=DeviceLocal written=false changes_only=false title_sends=false no_mirror=false
+```
+
+`class=DeviceLocal` places it: not a pool-cut buffer and not one of the CPU-mapped card buffers the
+earlier zeroing experiments touched, but a **fresh committed device-local buffer** from
+`Host::uav_buffer_now` (`CreateCommittedResource`, `D3D12_HEAP_TYPE_DEFAULT`,
+`D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS`, state COMMON, nothing written). The catalog's rule for
+such a resource is that the runtime does **not** zero it: its contents are whatever the heap had.
+
+**The contradiction.** Section 86's trace shows the copy's one send carried the whole 8 MB from its CPU
+side, whose first bytes were **zeros** - by the trace's own accounting that send should have written zeros
+over the card side. The at-rest check still reads non-zero bytes there on every pass afterwards. So
+either
+
+1. the send's **destination address on the card is not where the check reads** - the send plan uses the
+   copy's cached GPU address (`Shadow::gpu`, captured at creation) while the check reads
+   `shadow.buffer.GetGPUVirtualAddress()` fresh: if the resource were ever replaced or re-created
+   (grow, hand-over, a release-and-remake path) the two would part and the send would write the old
+   range while the compare reads the new one, or
+2. something writes the fresh buffer's range after the send.
+
+The first is cheaper to test and is the next step: print both addresses (`Shadow::gpu`,
+`buffer.GetGPUVirtualAddress()`) in the per-copy history line and in the send's trace, and check whether
+the send's destination VA equals the buffer's. If they part, the fix is to stop caching the address for
+these copies (or to update it wherever the buffer can change) - a real defect of the default path; if
+they agree, the write-after-send candidates remain and the next instrument is the range-overlap check
+extended to the send rings and the card-side copies (section 86).
+
+Independent of that answer, `uav_buffer_now`'s fresh buffer is uninitialized and a copy's card side
+**can be read before its first send** (that is exactly this state): the fix for the invariant is to zero
+it on the card when it is made (a clear or a small upload copy, since it is not CPU-mapped) or to send
+the copy's own bytes at creation - both are cheap to gate behind a switch and A/B on this check's line.

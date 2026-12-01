@@ -954,13 +954,30 @@ has its fallback (design section 22), and the decisions replay in unit tests wit
   write through a freed piece, an eviction path restoring elsewhere). The card-side-copies test
   (`VICTORY_CARD_BUFFERS=0`) is infeasible here: the allocator dies right after the world from the
   option's +9.9 GB console private (8,575 lines, no device removal; recorded). Suite 964/0/59.
-- Next, in order: (1) extend the section-82 overlap check from carded copies to **every range the layer
-  gives the card** (send rings' upload memory, card-side copies, ahead buffers) and compare it against
-  each live carded copy's range at creation and at ring rotation - an overlap names the writer of the
-  one divergent copy; also check the pool's `ahead` buffers for double hand-out. Then split the class
-  gate into its own switch (`VICTORY_UPCOPY_NO_MIRROR=1`) so a sparse-capable check can watch the
-  sparse path; (2) watch the adaptive default under a quiet machine and a heavy world (it is the first
-  default that reads the card's own budget); (3) a slot-eviction design for the 17.7 thousand held
-  copies (the existing opt-in eviction evicted nothing on this title - its conditions never held - the
-  census's per-class count is the figure to move); (4) same-stage comparisons, failure counting and
+- Round 85 (2026-12-02): the divergent copy's card side is a fresh device-local UAV buffer, and the
+  full send of zeros is not what the compare later reads (design section 87). The check's description
+  line now prints the card side's residency class: `0xafa3d0000+0x800000 card=8388608
+  class=DeviceLocal` - a fresh committed device-local buffer from `Host::uav_buffer_now`
+  (`CreateCommittedResource`, DEFAULT heap, ALLOW_UNORDERED_ACCESS, state COMMON), which the runtime
+  does not zero - not a pool cut and not one of the CPU-mapped card buffers the earlier zeroing
+  experiments touched. Contradiction: the trace's send carried the whole 8 MB from a CPU side whose
+  bytes were zeros, which should have put zeros there, yet the check reads non-zero bytes afterwards.
+  Either (1) the send's destination address differs from where the check reads - the plan uses the
+  copy's cached `Shadow::gpu` captured at creation while the check reads
+  `buffer.GetGPUVirtualAddress()` fresh (they part only if the resource was replaced), or (2)
+  something writes the fresh buffer's range after the send. Next: print both addresses in the history
+  and send traces and compare - if they part, stop caching the address (or update it where the buffer
+  can change); if they agree, extend the overlap check to the send rings and card-side copies. Either
+  way `uav_buffer_now`'s fresh buffer is uninitialized and a card side can be read before its first
+  send: zero it on the card at creation (a clear or a small upload copy, it is not CPU-mapped) or send
+  the copy's bytes at creation, behind a switch, A/B on the check's line. Suite 964/0/59 (card_steps
+  parallel-load flake once, green on rerun).
+- Next, in order: (1) the two-address comparison (cached `Shadow::gpu` vs
+  `buffer.GetGPUVirtualAddress()`) in the history and send traces, then the fix it points at; and the
+  zero-on-the-card or first-send-at-creation invariant for `uav_buffer_now` buffers (switch, A/B); then
+  split the class gate into its own switch (`VICTORY_UPCOPY_NO_MIRROR=1`) so a sparse-capable check can
+  watch the sparse path; (2) watch the adaptive default under a quiet machine and a heavy world (it is
+  the first default that reads the card's own budget); (3) a slot-eviction design for the 17.7 thousand
+  held copies (the existing opt-in eviction evicted nothing on this title - its conditions never held -
+  the census's per-class count is the figure to move); (4) same-stage comparisons, failure counting and
   small revertible commits; no default is left on this laptop's numbers alone.
