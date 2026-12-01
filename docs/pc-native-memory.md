@@ -4465,3 +4465,57 @@ configuration under a first-chance handler that records the caller, then fix; (2
 use the gated sparse configuration as the TDR oracle and rerun the sparse-vs-dense A/B; (3) the
 dense-shadow verifier of section 121 remains the mainline lead for the sparse TDR; (4) fix, rerun A/B,
 retry S3; then S4, adaptive defaults, slot eviction, final A/B and cleanup.
+
+## 125. The r115/r117 crash: a descriptor view write nothing could fix, and crash signatures that vary (worklist round 99)
+
+Worklist round 99 (2026-12-01). Section 124 left the gated sparse configuration crashing with the
+check's sparse adapter cleared, and named the remaining candidates. This round replaced the guessing
+with a recorder: `crates/victory-gpu/src/host/crashnote.rs`, armed only while
+`VICTORY_UPCOPY_CHECK=1`, keeps every first-chance exception cheaply in a table by faulting
+instruction (the last data address, its page's state and protection, and the count) and the last eight
+access violations whole with their stacks; a last-chance vectored handler (registered with First=0,
+which runs before the title's own crash reporter) writes the table, the ring and the unhandled
+exception to `VICTORY_CRASH_NOTE`. `upcheck::mark(site, copy)` records where the check last was (sites
+1-12: the send-side look, order, reads, the look at rest, the readback after a send, the look's body,
+`Shadow::take`/`copy`/`merge_under_writes`, note, declared, fetched) and the account prints it. Two
+tests: the page the code runs on is committed and writable; `mark`/`where_now` round-trip.
+
+Runs, same command as r115/r117 (`VICTORY_PRE_STATE=sparse`, `VICTORY_UPCOPY_CHECK=1`,
+`VICTORY_UPCOPY_NO_MIRROR=1`):
+
+- `s5-sparse-gate-r118`: world_reached=False. The **last** fault was an access violation at our own
+  instruction (`record+0xe70`, i.e. `descriptor.rs:2118`), the inline `write_unaligned` of a view's
+  three words at a title descriptor handle, called from `create_placed_srv` (`descriptor.rs:2251`)
+  after `heap_hooks::write` had returned false, so the direct write was taken. The same instruction
+  had faulted 3,426 times before, and each earlier fault was resolved by the layer's own fault
+  handling (the write watch makes such pages writable again); the last one was not. 38,493
+  first-chance access violations were seen in the run at about ten instructions; the check's own look
+  code is not among them (contrast section 124's remaining candidates).
+- `s5-sparse-gate-r119`, the same command: world_reached=False, and the unhandled exception was a
+  **different one**: `0xe06d7363`, a C++ exception, not an access violation. The configuration's crash
+  is therefore not one site: its signature varies between runs (r115/r117 an AV in ucrtbase, r118 an
+  AV at `descriptor.rs:2118`, r119 an unhandled C++ exception). That points at state corruption or a
+  lifetime race in the class-gate + check combination rather than at one code path.
+
+Controls and figures. r116 (dense pre-state, same check and gate) is clean. r113/r114 (check without
+the class gate) were degenerate but clean. Placement lines at the failure point: r118 - pre-state
+holders 0 pieces in 0 copies, 1 no-mirror copy, 0 promotions; r116 - 0 sparse pieces, 478 no-mirror
+copies, 411 promoted. The sparse holder had not promoted in either, so the sparse/dense difference at
+this stage is small; what the gate turns on under the check is the no-mirror class (copies with no CPU
+side yet).
+
+Labels: the faulting instruction and its caller are SOURCE-CONFIRMED (disassembly of `record` at
+`0x14069f5d0` plus `addr2line`); the run results are EXPERIMENTALLY-VERIFIED. That the check's own
+look code is not among the faulting sites is EXPERIMENTALLY-VERIFIED for these two runs (INFERRED as a
+general statement). The cause of the varying crashes is UNKNOWN. The direct write's assumption - that
+a title descriptor handle `heap_hooks` does not own is writable - is SOURCE-CONFIRMED and is now the
+first suspect: the page is made writable by the layer's write watch, so a handle whose page is
+recycled or unmapped between the hook test and the write is a lifetime hole to close.
+
+Next: (1) repeat the gated sparse run at this commit to measure signature variability, and run the same
+check+gate with `VICTORY_NO_MIRROR=0` as the class control; (2) audit the descriptor direct-write path
+(`descriptor::record`, `heap_hooks::touches`/`pieces`, the write watch's page bookkeeping) for the
+lifetime hole; (3) once the check survives, use the gated sparse configuration as the TDR oracle and
+rerun the sparse-vs-dense A/B; (4) the dense-shadow verifier of section 121 remains the mainline lead
+for the sparse TDR; (5) fix, retune, retry S3; then S4, adaptive defaults, slot eviction, final A/B and
+cleanup.

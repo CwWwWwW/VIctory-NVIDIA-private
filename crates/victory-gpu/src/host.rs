@@ -6527,6 +6527,7 @@ mod torn;
 mod traffic;
 pub(crate) mod two_queues;
 pub(crate) mod upcheck;
+pub(crate) mod crashnote;
 mod uav_pool;
 mod upq;
 #[cfg(feature = "diagnostics")]

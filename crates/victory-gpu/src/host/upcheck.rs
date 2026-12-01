@@ -30,7 +30,31 @@ use crate::shadow::Shadow;
 
 pub(crate) fn on() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("VICTORY_UPCOPY_CHECK").is_some_and(|v| v == "1"))
+    *ON.get_or_init(|| {
+        let on = std::env::var_os("VICTORY_UPCOPY_CHECK").is_some_and(|v| v == "1");
+        if on {
+            super::crashnote::arm();
+        }
+        on
+    })
+}
+
+/// Where the check last was, for a fault's own account (design section 125): the site's number and
+/// the copy it was for. The sites: 1 the send-side look, 2 the order, 3 the reads, 4 the look at
+/// rest, 5 the readback after a send, 6 the look's body, 7 a copy's refresh (`Shadow::take`), 8 a
+/// copy's take from title memory (`Shadow::copy`), 9 a merge under writes, 10 a note, 11 a
+/// declaration, 12 a fetch.
+static WHERE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// Records that the check is now at `site`, for a fault's account.
+pub(crate) fn mark(site: u64, copy: u64) {
+    WHERE.store((site << 48) | (copy & 0xffff_ffff_ffff), Ordering::Relaxed);
+}
+
+/// The site [`mark`] last recorded, and its copy.
+pub(crate) fn where_now() -> (u64, u64) {
+    let packed = WHERE.load(Ordering::Relaxed);
+    (packed >> 48, packed & 0xffff_ffff_ffff)
 }
 
 /// One dispatch looks at up to a piece: `words` words of the card's buffer
@@ -107,6 +131,7 @@ const MOST: usize = 128 << 20;
 /// Offsets `[at, at + was.len())` of `copy`'s CPU side held `was` and hold
 /// `new` from here on. (Whole words: a word only partly in it is left out.)
 pub(crate) fn note(copy: u64, at: usize, was: &[u8], new: &[u8]) {
+    mark(10, copy);
     let skip = at.wrapping_neg() & 3;
     let n = was.len().min(new.len()).saturating_sub(skip) & !3;
     if n == 0 {
@@ -157,6 +182,7 @@ pub(super) fn record(
     list: &ID3D12GraphicsCommandList,
     dirty: &[(std::sync::Arc<Shadow>, crate::shadow::DirtyRanges)],
 ) -> Option<Looks> {
+    mark(1, 0);
     let mut noted = std::mem::take(&mut *NOTED.lock().unwrap_or_else(|e| e.into_inner()));
     let mut all: Vec<(std::sync::Arc<Shadow>, Taken)> = Vec::new();
     let mut total = 0;
@@ -281,6 +307,7 @@ static KNOWN: Mutex<BTreeMap<u64, Known>> = Mutex::new(BTreeMap::new());
 
 /// Offsets `[from, to)` of a copy were declared as written.
 pub(super) fn declared(copy: u64, from: usize, to: usize) {
+    mark(11, copy);
     let mut known = KNOWN.lock().unwrap_or_else(|e| e.into_inner());
     let known = known.entry(copy).or_default();
     if !known.declared.iter().any(|r| r.0 <= from && to <= r.1) {
@@ -290,6 +317,7 @@ pub(super) fn declared(copy: u64, from: usize, to: usize) {
 
 /// A piece from offset `at` on of a copy was fetched.
 pub(super) fn fetched(copy: u64, at: usize) {
+    mark(12, copy);
     let mut known = KNOWN.lock().unwrap_or_else(|e| e.into_inner());
     known.entry(copy).or_default().fetched.insert(at / PIECE, crate::frame::current());
 }
@@ -331,6 +359,7 @@ static CROSSED: Mutex<(u64, Crossed)> = Mutex::new((0, BTreeMap::new()));
 /// (nothing waits for it), and no later one knows that it was too early but
 /// for the landing's own write.
 pub(super) fn reads(runs: &[&HostList]) {
+    mark(3, 0);
     let mut writes: Vec<(std::sync::Arc<Shadow>, usize, usize)> = Vec::new();
     let mut all = Vec::new();
     for item in &super::line().line {
@@ -388,6 +417,7 @@ static MISPLACED: Mutex<(u64, Misplaced)> = Mutex::new((0, BTreeMap::new()));
 /// destination, or shaders of it write there, or an earlier copy of it put
 /// there for what lies between; and a source that shaders of it write first.
 pub(super) fn order(runs: &[&HostList]) {
+    mark(2, 0);
     let (mut read, mut written, mut copied): (Vec<(usize, usize)>, Vec<(usize, usize)>, Vec<(usize, usize)>) =
         (Vec::new(), Vec::new(), Vec::new());
     let meets = |all: &[(usize, usize)], from: usize, to: usize| all.iter().rev().find(|r| r.0 < to && from < r.1).copied();
@@ -451,6 +481,7 @@ struct Differs {
 /// lock is held): compares every copy in the card's memory with its CPU
 /// side, every few seconds.
 pub(super) fn at_rest(host: &Host) {
+    mark(4, 0);
     static LAST: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
     let now = now_ms();
     if now < LAST.load(Ordering::Relaxed) + 4000 {
@@ -521,6 +552,7 @@ pub(super) fn run(host: &Host, f: impl FnOnce(&ID3D12GraphicsCommandList)) -> Op
 
 /// The words that differ.
 fn look(host: &Host) -> Option<u64> {
+    mark(6, 0);
     let copies = crate::shadow::carded_copies();
     // (Before anything that can fail. Nothing declares or fetches meanwhile:
     // what is known of copies that are gone is let go, or `KNOWN` would keep
@@ -1629,6 +1661,7 @@ fn read_first_bytes(host: &Host, shadow: &std::sync::Arc<crate::shadow::Shadow>)
 /// After a submission's sync list has run: the target copy's card side, read back at once (design
 /// section 93's experiment). The first sixteen bytes as the card holds them right after the send.
 pub(super) fn readback_after_send(host: &Host, shadow: &std::sync::Arc<crate::shadow::Shadow>) {
+    mark(5, shadow.id());
     let Some(first) = read_first_bytes(host, shadow) else {
         tracing::warn!("history: the readback after the send could not be made");
         return;
