@@ -1411,4 +1411,22 @@ table path).
   (`VICTORY_UPCOPY_NO_MIRROR=1`), phase 4 S3/S4, adaptive-default review, slot eviction, final A/B and
   obsolete-path cleanup. GDKX resumes only after memory workstreams 1-2 are complete (goal revision 4).
 
+## Round 106 (2026-12-01): the UAV descriptor over the target is created but never bound through `readable`
+
+Worklist round 77, design section 104. Added the gap instrument (`note_title_range` + a `readable` probe
+for UAV table views whose `buffer_copy` does not resolve) to cover both outcomes of the per-draw
+table-entry walk. Run `run-patrol9-r77` (120 s; CHECK=1, HISTORY_START=0xafa3d0000, PATROL=1, FRAMES=0;
+logs `C:\work\run-r276.log`, `run-patrol9-r77.err.log`): world_reached=True, failure_lines=0, no device
+removals, no leftover process; release build exit 0. Writer routes for the target are still only
+`descriptor uav view` (whole 8 MB at view creation) and `send list` (the zeros send); **gap hits 0 and
+table-view hits 0**, so the descriptor is never bound through `readable`'s paths; at-rest patrol 11
+changes / 16 observations, title_changed=0. Lib suite ran 962/2/59; both failures pass alone - known
+flakes, diagnostics off in tests.
+- Next, in order (memory-only): (1) audit the batched-draw path (`draw.rs` `batches`), dynamically made
+  tables whose entries bypass `readable`, and root-parameter paths that reuse the materialised
+  descriptor; then declare the writes (or mark the class) with a deterministic test + same-stage A/B;
+  (2) confirm the target's at-rest report is consistent with its class; (3) class gate switch
+  (`VICTORY_UPCOPY_NO_MIRROR=1`), phase 4 S3/S4, adaptive-default review, slot eviction, final A/B and
+  obsolete-path cleanup. GDKX resumes only after memory workstreams 1-2 are complete (goal revision 4).
+
 

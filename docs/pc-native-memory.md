@@ -3778,3 +3778,37 @@ exempt from the up-copy equality check and handled by merge (or the write must b
 Acceptance: the at-rest report for the target becomes consistent with its class (exempt as written, or 0
 differing after the declarations), backed by the same-stage A/B.
 
+
+## 104. The gap instrument: the target's UAV descriptor is created, but never bound through the paths
+## `readable` walks
+
+Round 77 read the code that would declare writes for the descriptor found in section 103. `buffer_uav`
+(`descriptor/host.rs`) materialises a real D3D12 unordered-access view over the resolved host copy's
+buffer; at bind time `draw.rs::readable` is the one place that (a) refreshes a table view's range and
+(b) for `ResourceType::Uav` with a storing stage declares `shadow.shader_writes(list, address, len, 0)`
+(line 7458). Both table-binding paths call it: `table_entry` (line 5612) and the fresh-table loops
+(5777, 5825, 5836). So if the target's UAV was bound through either, the round-98 instrument would have
+fired; it never did.
+
+**New instrument (SOURCE-CONFIRMED):** `upcheck::note_title_range(route, address, len)` logs once when
+a title-memory range names the target copy's span, and `readable` calls it - plus
+`note_uav_va(..., "... (gpu)")` - for every UAV table view whose `buffer_copy` does **not** resolve.
+Together with the already-present resolved-path instrument this covers both outcomes of the table-view
+walk.
+
+**Run (`run-patrol9-r77`, 120 s; CHECK=1, HISTORY_START=0xafa3d0000, PATROL=1, FRAMES=0; logs
+`C:\work\run-r276.log`, `run-patrol9-r77.err.log`).** world_reached=True, failure_lines=0, no device
+removals, no leftover process; release build exit 0. Results:
+
+* the view-creation instrument still fires once (`descriptor uav view`, whole 8 MB) and the initial send
+  fires once (`send list`, whole 8 MB, the zeros send of section 98);
+* **gap hits 0 and table-view hits 0**: the UAV descriptor over the target is never bound through
+  `readable`'s paths, neither resolved nor unresolved;
+* the at-rest patrol still saw 11 changes in 16 observations with `title_changed=0`.
+
+So the writer's binding path is outside the table-entry walk the layer performs per draw: the candidates
+are the batched-draw path (`draw.rs` `batches`, where tables are bound for a batch rather than walked
+per draw), a dynamically made table whose entries bypass `readable`, or a root-parameter path that
+reuses the materialised descriptor without a `table_entry` visit. The next round audits those three
+paths for a binding of the descriptor materialised in section 103 and then declares the writes (or marks
+the class appropriately) with a deterministic test and a same-stage A/B.
