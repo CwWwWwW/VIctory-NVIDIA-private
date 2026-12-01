@@ -726,10 +726,23 @@ has its fallback (design section 22), and the decisions replay in unit tests wit
   300-500 MB a minute is the title streaming ~12 new D3D12 objects a second (its world's own memory
   management), not a leak of the layer: the copy architecture is verified flat and the memory-wall
   question is the object count, as sections 54-55 said from the other side. Suite 964/0/59.
-- Next, in order: (1) decide whether anything can bound the *title's* resource population legally: the
-  layer releases host copies but cannot make the title stop creating objects; the measurable lever left
-  is the layer's own per-object cost (host textures 27 thousand, windows 3.4 thousand, placed resources
-  40 thousand) - if a slot/placed-resource design can share objects, the 0.43 MB/object figure prices it;
+- Round 66 (2026-12-02): the superseded placed resources priced (design section 68). The resource's COM
+  count is now read (object::references) and the supersede counts, for every stale placed resource,
+  whether only the table holds it: in a 180 s run 8,924 stale resources found, **8,924 with refcount 1
+  (the table alone), 0 held by views or lists** - and the raw pointers in the caches (host-written map,
+  seed map) are forgotten before a release (texture::forget_resource). A release is implemented behind
+  VICTORY_PLACED_RESOURCE=1 (off by default): forget caches, remove the table entry, release the box.
+  One 180 s run with it on: world reached, 0 GPU failures, 4,067 resources released, the table 38,405
+  against 48,446 (-10 thousand), resources made 60,124 against 66,012 - and host private 13,339 MB
+  against 13,180 MB: no win outside the run scatter. What a placed resource still costs the driver after
+  its host copy is gone is small. The switch stays off as verified-safe groundwork for a host that needs
+  the object count lower; the references census and release counters stay in the ledger. Suite 964/0/59
+  (two runs with a flake cluster in between: host::card_steps and watch::a_late_fault each failed once,
+  both green on rerun - recorded, not attributed).
+- Next, in order: (1) the object-count project's last untried lever: sharing objects for the layer's own
+  populations (windows 3.4 thousand, host textures 27 thousand, placed 38-40 thousand) needs the per-
+  object price of *our* objects now that the placed resources' release showed theirs is small: price
+  host textures and windows the same way (release/free and measure) before designing a shared heap;
   (2) a slot-eviction design for the 17.7 thousand held copies (the existing opt-in eviction evicted
   nothing on this title - its conditions never held - the census's per-class count is the figure to move);
   (3) the sparse pair repeated for the one device removal, and the net-memory A/B repeated if the class

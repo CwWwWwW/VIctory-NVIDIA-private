@@ -831,6 +831,20 @@ pub(crate) fn host_written_like(address: u64, desc: &[u32; 14]) -> Option<This> 
 /// texture their levels are taken from at their first use ([`seed_pending`]).
 static SEEDS: Mutex<Option<HashMap<usize, usize>>> = Mutex::new(None);
 
+/// Forgets the raw pointers to a placed resource released for good (`crate::resource`'s supersede,
+/// design section 68): these caches hold a resource's address without a reference, so they must not
+/// outlive it.
+pub(crate) fn forget_resource(at: usize) {
+    {
+        let mut written = HOST_WRITTEN_AT.lock().unwrap_or_else(|e| e.into_inner());
+        written.retain(|_, row| row.5 != at);
+    }
+    let mut seeds = SEEDS.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(seeds) = seeds.as_mut() {
+        seeds.retain(|_, &mut source| source != at);
+    }
+}
+
 /// A title texture the host copied into at `address` whose levels a view
 /// with description words `desc` can take: the same width, height and
 /// layers, the same bytes per element or block, no fewer levels.

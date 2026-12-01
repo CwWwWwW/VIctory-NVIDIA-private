@@ -2729,3 +2729,32 @@ the driver about 0.4 MB of host working memory; it stops when the world's stream
 cannot make those objects go away without changing what the title may create (its memory management
 is the game's own), but it can be measured, and the number now is. The copy architecture itself is
 verified flat; the memory-wall question becomes the object count, as sections 54-55 first said.
+
+## 68. The superseded placed resources are held by the table alone - and releasing them is safe but not yet worth it
+
+Section 67 priced a title-facing resource at about 0.43 MB of host private, so the placed resources the
+layer keeps "for the run" (one per address and description the title ever viewed - 40-48 thousand of
+them, of which the supersede of section 60 finds 8-9 thousand stale) were the next population to
+price. Two facts had to be established before releasing any: whether anything but the table holds
+them, and whether the caches hold their pointers without a reference.
+
+**The references.** The resource's COM count is now read (`object::references`) and the supersede
+counts, for every stale placed resource it finds, whether only the table holds it. In a 180-second
+run: 8,924 stale resources found, **8,924 with refcount 1 (the table alone), 0 held by anything
+else** - views and lists do not hold placed resources. The raw pointers that do exist in the caches
+(the host-written map and the seed map, both keyed by resource address without a reference) are
+forgotten before a release (`texture::forget_resource`).
+
+**The release, implemented behind `VICTORY_PLACED_RESOURCE=1`** (off by default): when a new
+description takes a placed address, each superseded resource that only the table holds is forgotten
+from the caches, removed from the table and released (its box freed; `resource_release`). One
+180-second run with it on: world reached, **0 GPU failures**, 4,067 resources released, the table
+38,405 against the 48,446 of the run before (-10 thousand), resources made 60,124 against 66,012 -
+and the host private **13339 MB against 13,180 MB: no win outside the run scatter**. The released
+resources are evidently not what the 0.43 MB per object is; their memory had mostly been released
+with their host copies, and what a placed resource still costs the driver is small.
+
+**Decision.** The switch stays off: it is a verified-safe groundwork (one run, no failures, the
+references data says nothing else holds them) for a host that needs the object count lower, but on
+this title it buys no measured memory. The references census (8,924 / 0) and the release counters stay
+in the ledger.

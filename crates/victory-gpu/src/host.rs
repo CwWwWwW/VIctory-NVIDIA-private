@@ -14622,7 +14622,7 @@ impl Meter {
                     crate::resource::RESOURCES_MADE.load(AtomicOrdering::Relaxed),
                 ];
                 tracing::info!(
-                    "host ledger now: title copies in the PC's memory {} MB (windows {} MB), mirrors {} MB (arena {} + shared {} + private {}), host textures alive {} ({} MB, of them {} MB filled from title memory; by class: {}), placed host copies released when a new texture took their address {} of {} found ({} MB), of the live ones the sweep could take {} ({} MB) and something holds {} ({} MB), put off for the PC's memory {} ({} made after the spares were freed), objects now: host pipelines made {} ({} waiting on their first ask), windows {}, depth twins {}, placed textures {}, resources made {}; texture staging alive {} MB, card-side copies {} MB, direct placements {} MB; the process: {} MB resident, {} MB committed",
+                    "host ledger now: title copies in the PC's memory {} MB (windows {} MB), mirrors {} MB (arena {} + shared {} + private {}), host textures alive {} ({} MB, of them {} MB filled from title memory; by class: {}), placed host copies released when a new texture took their address {} of {} found ({} MB; of those resources, still held by the table alone {} and by something else {}, resources released {}), of the live ones the sweep could take {} ({} MB) and something holds {} ({} MB), put off for the PC's memory {} ({} made after the spares were freed), objects now: host pipelines made {} ({} waiting on their first ask), windows {}, depth twins {}, placed textures {}, resources made {}; texture staging alive {} MB, card-side copies {} MB, direct placements {} MB; the process: {} MB resident, {} MB committed",
                     crate::residency::fallback_live_bytes() >> 20,
                     windows[1] >> 20,
                     (arena + crate::shadow::MIRROR_SHARED_BYTES.load(AtomicOrdering::Relaxed) + crate::shadow::PRIVATE_CPU_BYTES.load(AtomicOrdering::Relaxed)) >> 20,
@@ -14636,6 +14636,9 @@ impl Meter {
                     superseded[1],
                     superseded[0],
                     superseded[2] >> 20,
+                    superseded[3],
+                    superseded[4],
+                    superseded[5],
                     copies_census[0],
                     copies_census[1] >> 20,
                     copies_census[2],

@@ -133,6 +133,14 @@ pub(crate) fn add_ref_alive(this: This) -> bool {
     .is_ok()
 }
 
+/// The reference count of one of our objects (a title resource's owners: the table, lists and views
+/// that hold it), for the placed-resource population question (design section 68).
+#[cfg_attr(not(windows), allow(dead_code))]
+pub(crate) fn references(this: This) -> u32 {
+    // SAFETY: `this` is one of our objects, not freed yet.
+    unsafe { &*this }.refs.load(Ordering::Acquire)
+}
+
 /// Whether `this` still has at least one live reference: `false` once its
 /// count has reached 0 and it is being released.
 #[cfg_attr(not(windows), allow(dead_code))]

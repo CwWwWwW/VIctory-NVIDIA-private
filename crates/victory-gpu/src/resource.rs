@@ -4778,8 +4778,16 @@ static PLACED_TEXTURES: std::sync::Mutex<std::collections::BTreeMap<(u64, [u32; 
 /// Placed textures whose address the title gave a new description, and whose host copies were
 /// released because of it, since the start: found, released, and the bytes released
 /// (`VICTORY_TEXTURE_SUPERSEDE=0` keeps them; design section 60).
-pub(crate) static PLACED_SUPERSEDED: [std::sync::atomic::AtomicU64; 3] =
-    [const { std::sync::atomic::AtomicU64::new(0) }; 3];
+pub(crate) static PLACED_SUPERSEDED: [std::sync::atomic::AtomicU64; 6] =
+    [const { std::sync::atomic::AtomicU64::new(0) }; 6];
+
+/// Whether the resource of a superseded placed texture is released too when only the table holds it
+/// (`VICTORY_PLACED_RESOURCE=1`, first measured in design section 68; off until runs show it safe and
+/// worth it).
+fn release_placed_resources() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("VICTORY_PLACED_RESOURCE").is_ok_and(|v| v.trim() == "1"))
+}
 
 /// Whether a new description at a placed texture's address releases the older descriptions' host
 /// copies there (`VICTORY_TEXTURE_SUPERSEDE=0`: no).
@@ -4797,6 +4805,14 @@ fn supersede_on() -> bool {
 fn release_superseded_copy(at: usize) {
     use std::sync::atomic::Ordering::Relaxed;
     PLACED_SUPERSEDED[0].fetch_add(1, Relaxed);
+    // How many of the superseded resources only the table holds now (the candidates for releasing
+    // the resource itself, not only its host copy; design section 68), and how many something else
+    // still holds.
+    if crate::object::references(at as This) == 1 {
+        PLACED_SUPERSEDED[3].fetch_add(1, Relaxed);
+    } else {
+        PLACED_SUPERSEDED[4].fetch_add(1, Relaxed);
+    }
     // SAFETY: a placed texture's resource is never released (the table holds it for the run).
     let r = unsafe { &*(at as *const Resource) };
     if !r.host.placed.load(Relaxed) || crate::texture::host_wrote(at) {
@@ -5061,10 +5077,10 @@ pub(crate) fn texture_at(address: u64, desc: &[u32; 14]) -> Option<This> {
     // the new texture's - so they are released now instead of being swept as mapped and idle. The
     // older resources stay (views and lists made for them name the address as before), and a use
     // makes the copy again from whatever the address holds then. Off: VICTORY_TEXTURE_SUPERSEDE=0.
-    let mut superseded: Vec<usize> = Vec::new();
+    let mut superseded: Vec<((u64, [u32; 14]), usize)> = Vec::new();
     if supersede_on() {
-        for (_, &at) in map.range((address, [0u32; 14])..=(address, [u32::MAX; 14])) {
-            superseded.push(at);
+        for (&key, &at) in map.range((address, [0u32; 14])..=(address, [u32::MAX; 14])) {
+            superseded.push((key, at));
         }
     }
     map.insert((address, *desc), out as usize);
@@ -5081,8 +5097,22 @@ pub(crate) fn texture_at(address: u64, desc: &[u32; 14]) -> Option<This> {
     );
     // (The table's lock goes before anything below takes it again.)
     drop(map);
-    for at in superseded {
+    for (key, at) in superseded {
         release_superseded_copy(at);
+        // The resource itself: only when nothing but the table holds it (refcount 1) and the run's
+        // switch says so. Its raw pointers in the texture caches are forgotten first, then the table's
+        // entry goes, then the box (design section 68).
+        if release_placed_resources() && crate::object::references(at as This) == 1 {
+            crate::texture::forget_resource(at);
+            {
+                let mut map = PLACED_TEXTURES.lock().unwrap_or_else(|e| e.into_inner());
+                if map.get(&key) == Some(&at) {
+                    map.remove(&key);
+                }
+            }
+            resource_release(at as This);
+            PLACED_SUPERSEDED[5].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        }
     }
     // Over a texture the host copied into, of another block format: its
     // levels from that texture, not from title memory.
