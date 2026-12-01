@@ -1794,6 +1794,41 @@ fn patrol(host: &Host) {
     *last = obs;
 }
 
+/// `VICTORY_UPCOPY_PATROL=1`: a title-memory range about to be read or written by a descriptor-table
+/// view names the target copy's span (design section 104). Logs once per route; the fallback when
+/// [`note_writer_shadow`] cannot run because the view's buffer copy did not resolve.
+pub(crate) fn note_title_range(route: &'static str, address: u64, len: u64) {
+    if !patrol_on() {
+        return;
+    }
+    let mut target: Option<(u64, u64, u64)> = None;
+    for shadow in crate::shadow::carded_copies() {
+        if !crate::shadow::history_target(&shadow) {
+            continue;
+        }
+        let (start, size) = shadow.span();
+        target = Some((start, size, shadow.id()));
+        break;
+    }
+    let Some((start, size, id)) = target else {
+        return;
+    };
+    if address < start.saturating_add(size) && start < address.saturating_add(len.max(1)) {
+        static SAID: std::sync::Mutex<Option<std::collections::BTreeSet<&'static str>>> =
+            std::sync::Mutex::new(None);
+        let mut said = SAID.lock().unwrap_or_else(|e| e.into_inner());
+        if said.get_or_insert_with(std::collections::BTreeSet::new).insert(route) {
+            tracing::warn!(
+                route,
+                at = format_args!("{address:#x}+{len:#x}"),
+                target = format_args!("{start:#x}+{size:#x}"),
+                copy = id,
+                "patrol: a descriptor-table view names the target copy's span (design section 104)"
+            );
+        }
+    }
+}
+
 /// `VICTORY_UPCOPY_PATROL=1`: a root UAV is about to be set over the GPU virtual address range
 /// `[gpu, gpu + len)` (design section 101). Logs once per route if that range overlaps the target
 /// copy's card buffer - a cached, stale or aliased GPU virtual address, whichever code produced it.

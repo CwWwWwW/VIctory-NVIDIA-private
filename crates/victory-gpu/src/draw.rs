@@ -7431,6 +7431,16 @@ fn readable(list: &HostList, kind: ResourceType, view: &View) {
     #[cfg(feature = "diagnostics")]
     let mut mark = crate::copystat::stage_mark();
     const UNORDERED_ACCESS: u32 = 0x8;
+    // The patrol's gap instrument (design section 104): a UAV table view whose buffer copy does not
+    // resolve - and whether its range names the target copy's span.
+    if crate::host::upcheck::patrol_on()
+        && kind == ResourceType::Uav
+        && crate::descriptor::host::buffer_copy(view).is_none()
+        && let Some((a, n)) = crate::descriptor::host::buffer_range(view)
+    {
+        crate::host::upcheck::note_title_range("descriptor-table uav unresolved", a, n);
+        crate::host::upcheck::note_uav_va("descriptor-table uav unresolved (gpu)", a, n);
+    }
     let placed = crate::descriptor::host::placed_texture(view);
     let view = placed.as_ref().unwrap_or(view);
     // Buffer views read title memory: their range is copied at submission;
