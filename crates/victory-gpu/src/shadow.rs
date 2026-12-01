@@ -751,12 +751,17 @@ unsafe impl Send for PrePiece {}
 
 impl PrePiece {
     fn new() -> Option<PrePiece> {
-        if let Some((at, view)) = mirror_take(PIECE as u64) {
+        // `VICTORY_SPARSE_PRIVATE=1` (review switch, design section 141): pieces in private pages of
+        // ours instead of views of the mirror file's arena - tells the file-view-per-piece mechanism
+        // apart from the sparse holder's semantics.
+        if !crate::asked_for!("VICTORY_SPARSE_PRIVATE")
+            && let Some((at, view)) = mirror_take(PIECE as u64)
+        {
             PRE_PIECES.fetch_add(1, Ordering::Relaxed);
             PRE_PIECE_BYTES.fetch_add(PIECE as u64, Ordering::Relaxed);
             return Some(PrePiece { at, view, bytes: PIECE, private: false });
         }
-        #[cfg(test)]
+        #[cfg(windows)]
         {
             use windows_sys::Win32::System::Memory::{MEM_COMMIT, MEM_RESERVE, PAGE_READWRITE, VirtualAlloc};
             // SAFETY: fresh, zero-filled process pages owned by this piece until it drops.
@@ -776,7 +781,7 @@ impl Drop for PrePiece {
         PRE_PIECES.fetch_sub(1, Ordering::Relaxed);
         PRE_PIECE_BYTES.fetch_sub(self.bytes as u64, Ordering::Relaxed);
         if self.private {
-            #[cfg(test)]
+            #[cfg(windows)]
             {
                 use windows_sys::Win32::System::Memory::{MEM_RELEASE, VirtualFree};
                 // SAFETY: base of this piece's VirtualAlloc reservation, released once.

@@ -888,3 +888,13 @@ Recovered state: branch at `6fe9ffe` (remote in sync, normal release, tree clean
 One-window block: `ts-dense-base` clean; `ts-dense-title-1` and `ts-dense-title-2` (dense + explicit `VICTORY_SEND_TITLE=1`) both clean; `ts-sparse-ctrl` **device lost**. Detail: `VICTORY_SEND_TITLE` is `toggled!` = on unless 0, and the dense baseline's own counter line already reads `title-memory sends forced ... 2433 sends` - the dense configuration sends promoted class copies from title memory anyway. So the send source is not the differentiator; with both configurations on title sends, the only structural difference left is the pre-state holder (dense mirror vs sparse declared pieces) and its readers/merges.
 
 Next: build the sparse-against-dense verifier (design 121, narrowed): a dense verification mirror alongside the sparse holder at promotion, maintained by the same writes, compared at every piece read in the merges/refresh, reporting copy/offset/values/call site and a coverage count (pages the mirror has and the pieces do not). Behind a review switch (off by default). Then run the sparse arm and fix what it names. Then the dense-shadow verifier's remaining coverage question; S3/S4, adaptive defaults, slot eviction, final A/B and cleanup.
+
+## Round 115 (2026-12-01): card steps ruled out; private-piece sparse runs are 2/2 clean where the arena-view baseline is 3/3 failing
+
+Recovered state: branch at `f0fe8c9` (remote in sync, normal release). Priority: memory workstreams 1-2. Selected item: handoff 143's narrowed verifier question, taken first to the pieces' storage mechanism.
+
+Card steps (negative): `cs-base-1/2` (default `VICTORY_CARD_STEPS=2`) both device lost; `cs-off-1` lost, `cs-off-2` clean with `=0` - no separation, not the cause.
+
+PrePiece audit + experiment: sparse pieces are 64 KiB views of the shared mirror-file arena (one `MapViewOfFile` per piece, thousands per run, immediate first-fit reuse, no coalescing); dense mirrors take one view per copy. Review switch `VICTORY_SPARSE_PRIVATE=1` puts pieces in private `VirtualAlloc` pages instead (off by default), build ok (tests 968/1 first run = known flake). Same window: `pp-priv-1`, `pp-priv-2` **clean (2/2)**; `pp-base-1` **device lost**; with the preceding window's `cs-base-1/2` losses that is 2/2 clean vs 3/3 failing. First positive separation in this line - INFERRED, small samples.
+
+Next: (1) paired 3+3 interleaved repeat; (2) audit the arena lifecycle for double-give/stale-view races and for pieces reusing a live dense mirror's range; (3) fix (private pieces or one mapping per copy) with memory/performance figures; then the paired counting block, S3/S4, adaptive defaults, slot eviction, final A/B and cleanup.
