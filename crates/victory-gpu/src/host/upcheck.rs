@@ -531,23 +531,50 @@ fn look(host: &Host) -> Option<u64> {
     let pass = pass(host)?;
     // (copy, offset, bytes)
     let mut pieces: Vec<(std::sync::Arc<Shadow>, usize, usize)> = Vec::new();
+    let (mut dense, mut sparse, mut no_cpu, mut dirty_skipped) = (0u64, 0u64, 0u64, 0u64);
     for shadow in &copies {
         // What has not gone up yet differs rightly.
         let dirty = shadow.card_dirty_now();
         let len = shadow.span().1 as usize & !3;
-        // The sparse holder's CPU side is the pieces it made, not the whole copy (design section 78).
-        let spans: Vec<(usize, usize)> = match (shadow.card_sides(), shadow.sparse_pieces()) {
-            (Some((None, ..)), Some(spans)) => spans,
-            (Some((Some(_), ..)), _) => (0..len).step_by(PIECE).map(|at| (at, PIECE.min(len - at))).collect(),
-            // No CPU side yet: nothing to compare against.
-            _ => continue,
+        // The CPU side is the pieces of a sparse holder, or the whole copy's bytes (a dense holder,
+        // shared or file-backed; the staging a copy has is a GPU buffer only when it is shared).
+        let spans: Vec<(usize, usize)> = match shadow.sparse_pieces() {
+            Some(spans) => {
+                sparse += 1;
+                spans
+            }
+            None if shadow.pre_state_bytes(0, len).is_some() => {
+                dense += 1;
+                (0..len).step_by(PIECE).map(|at| (at, PIECE.min(len - at))).collect()
+            }
+            None => {
+                // No CPU side yet: nothing to compare against.
+                no_cpu += 1;
+                continue;
+            }
         };
+        if shadow.card_sides().is_none() {
+            // Not in the card's memory after all.
+            no_cpu += 1;
+            continue;
+        }
         for (at, n) in spans {
             if at < len && !dirty.iter().any(|&(a, b)| a < at + n && b > at) {
                 pieces.push((shadow.clone(), at, n.min(len - at)));
+            } else {
+                dirty_skipped += 1;
             }
         }
     }
+    tracing::info!(
+        pieces = pieces.len(),
+        copies = copies.len(),
+        dense,
+        sparse,
+        no_cpu,
+        dirty_skipped,
+        "up-copy check: the look's pieces before the empty return (design section 78)"
+    );
     if pieces.is_empty() {
         return Some(0);
     }
@@ -560,15 +587,24 @@ fn look(host: &Host) -> Option<u64> {
         if !shadow.card_sides().is_some_and(|(staging, ..)| staging.is_none()) {
             continue;
         }
-        let Some(spans) = shadow.sparse_pieces() else { continue };
         let len = (shadow.span().1 as usize).min(u32::MAX as usize);
         let Some((scratch, data)) = host.shared_buffer(len as u64) else { continue };
-        // SAFETY: the mapping holds `len` bytes; zeroed first, then the pieces' bytes.
+        // SAFETY: the mapping holds `len` bytes; zeroed first, then the CPU side's bytes.
         unsafe { std::ptr::write_bytes(data, 0, len) };
-        for (lo, hi) in spans {
-            if let Some(bytes) = shadow.pre_state_bytes(lo, hi - lo) {
-                // SAFETY: inside the scratch's `len` bytes and the piece's own bytes.
-                unsafe { std::ptr::copy_nonoverlapping(bytes.as_ptr(), data.add(lo), hi - lo) };
+        match shadow.sparse_pieces() {
+            Some(spans) => {
+                for (lo, hi) in spans {
+                    if let Some(bytes) = shadow.pre_state_bytes(lo, hi - lo) {
+                        // SAFETY: inside the scratch's `len` bytes and the piece's own bytes.
+                        unsafe { std::ptr::copy_nonoverlapping(bytes.as_ptr(), data.add(lo), hi - lo) };
+                    }
+                }
+            }
+            None => {
+                if let Some(bytes) = shadow.pre_state_bytes(0, len) {
+                    // SAFETY: inside the scratch's `len` bytes and the dense holder's bytes.
+                    unsafe { std::ptr::copy_nonoverlapping(bytes.as_ptr(), data, len) };
+                }
             }
         }
         scratches.push((shadow.id(), scratch, data));

@@ -856,12 +856,25 @@ has its fallback (design section 22), and the decisions replay in unit tests wit
   pieces on every pass - the piece list came out empty, which is what the dirty ranges being
   everywhere at that moment would do. What is in the tree: the adapter, the counter line and the two
   Shadow accessors, diagnostics only (behind VICTORY_UPCOPY_CHECK), no default-path behavior.
-- Next, in order: (1) the next sparse run with the check on reads the new counter line and says why the
-  pieces are empty (copies skipped by the new match, or every piece dirty at rest in sparse mode); if
-  dirty, compare only the pieces no send has in flight; (2) watch the adaptive default under a quiet
-  machine and a heavy world (it is the first default that reads the card's own budget): re-run the two
-  180 s runs when the desktop is quiet, and a run with the card at a different fill to see the switch
-  flip; (3) a slot-eviction design for the 17.7 thousand held copies (the existing opt-in eviction
-  evicted nothing on this title - its conditions never held - the census's per-class count is the figure
-  to move); (4) same-stage comparisons, failure counting and small revertible commits; no default is
-  left on this laptop's numbers alone.
+- Round 77 (2026-12-02): the up-copy check disables the class it was meant to watch - and with its
+  coverage fixed it reports differences (design section 79; sections 77-78 annotated). `no_mirror()`
+  reads `toggled!(VICTORY_NO_MIRROR) && ... && !upcheck::on()` (shadow.rs:605): with the check on the
+  no-mirror class is **off**, so every "sparse with the up-copy check" run was a dense run (the
+  ledger: 0 copies with no CPU side, 0 pre-state holders) - that is why they were clean and why no
+  sparse piece appeared. What the adapter did buy: the check used to bind only a shared-buffer
+  staging, so it compared 1 copy / 174 MB; with the scratch buffer for any CPU side (dense file-backed
+  or sparse) it now covers **829 copies / 767 MB**, and at rest it reports thousands of pieces whose
+  card bytes are not the CPU side's (frame 867: 2.3M words, frame 1192: 19.6M in 1,503 pieces) -
+  either a real divergence the old check could not see or an artifact of the adapter (copies whose
+  authoritative CPU side is not pre_state_bytes), to triage piece by piece. Diagnostics only; the
+  class gate is left as it is. Suite 964/0/59.
+- Next, in order: (1) triage the up-copy check's at-rest differences: per differing copy, is it a
+  file-backed dense mirror whose card side legitimately differs (tiled/aliased/placed copies, or a
+  write the merge has not taken) or a real divergence? The per-copy detail lines (as_cpu/as_card/other)
+  are there; then split the class gate (its own switch, `VICTORY_UPCOPY_NO_MIRROR=1`) so a
+  sparse-capable check can actually watch the sparse path; (2) watch the adaptive default under a quiet
+  machine and a heavy world (it is the first default that reads the card's own budget); (3) a
+  slot-eviction design for the 17.7 thousand held copies (the existing opt-in eviction evicted nothing
+  on this title - its conditions never held - the census's per-class count is the figure to move);
+  (4) same-stage comparisons, failure counting and small revertible commits; no default is left on this
+  laptop's numbers alone.

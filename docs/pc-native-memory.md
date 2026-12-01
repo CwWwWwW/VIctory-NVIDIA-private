@@ -3022,6 +3022,9 @@ mistake the event log's GPU error would not show by itself.
 The suite after the revert: 964 passed; the load-sensitive `host::card_steps` test failed in the
 parallel run twice and passes alone (recorded, not attributed).
 
+> **Corrected by section 79:** the up-copy check's switch turns the no-mirror class **off**
+> (shadow.rs:605), so the sparse runs in this section and section 78 were dense runs; their
+> "clean" results say nothing about the sparse holder. The tool's coverage was fixed in section 79.
 ## 77. The sparse removal: compare-limited and up-copy check, and why the check cannot see sparse copies
 
 Section 76 left two evidence paths: the up-copy check (`VICTORY_UPCOPY_CHECK=1`) on the sparse pieces,
@@ -3049,6 +3052,8 @@ the tool's own missing adapter, not a new mechanism.
 failed once (a full rerun was 964/0/59 and another only the card_steps one): both pass on rerun and
 alone - load-sensitive parallel tests, recorded, not attributed.
 
+> **Annotated by section 79:** the check's switch keeps the no-mirror class off, so the runs here
+> (and the empty piece list) were dense runs; section 79 fixes the coverage and records what it found.
 ## 78. The up-copy check's sparse adapter: built, and its at-rest look finds no pieces yet
 
 Section 77 found the up-copy check skips sparse copies because it binds the copy's staging buffer as
@@ -3074,3 +3079,37 @@ whether copies are being skipped by the new match or every piece is dirty at res
 only (behind `VICTORY_UPCOPY_CHECK`), no behavior on the default path. If the counts show the pieces
 are being filtered as dirty, the fix is to compare only the pieces no send has in flight (what the check
 already tries to do with `card_dirty_now`, which sparse mode evidently reports differently).
+
+## 79. The up-copy check disables the class it was meant to watch - and with its coverage fixed it reports differences
+
+Two findings, one from the code and one from the fixed check.
+
+**The check turns the sparse path off.** `shadow::no_mirror()` reads
+`crate::toggled!("VICTORY_NO_MIRROR") && ... && !crate::host::upcheck::on()` (shadow.rs:605): with
+`VICTORY_UPCOPY_CHECK=1` the no-mirror class is **off** for the whole run. So every "sparse with the
+up-copy check" run of sections 77-78 was a **dense** run: the ledger of the last one shows "copies with
+no CPU side yet (VICTORY_NO_MIRROR): 0 copies ...; pre-state holders (VICTORY_PRE_STATE): 0 pieces ...
+in 0 copies". That explains both why those runs were clean and why no sparse piece ever appeared: the
+check cannot see the sparse holder because its own switch removes it. The new counter line in `look`
+(dense/sparse/no_cpu) showed exactly that: 829 copies, dense 829, sparse 0.
+
+**What the adapter did buy.** The check used to bind the copy's staging buffer as the CPU side, which
+only exists for a *shared-buffer* mirror; file-backed mirrors (the default here) and private ones have
+no such buffer, so the old check compared **1 copy / 174 MB**. With the scratch adapter (any CPU side -
+dense or sparse - copied into one scratch buffer per copy) the at-rest look now covers **829 copies /
+767 MB**. And it reports:
+
+```
+up-copy check at rest: 829 copies, 767 MB; 19629902 words in 1503 pieces of them differ from the CPU's side frame=1192
+```
+
+thousands of pieces whose card bytes are not the CPU side's at rest, growing over the run (frames 867:
+2.3M words, frame 1192: 19.6M). This is either a real divergence the old check could not see (its
+purpose) or an artifact of the adapter (a copy whose authoritative CPU side is not
+`pre_state_bytes`: tiled, aliased or placed copies, or writes that legitimately leave the card and the
+mirror apart until a merge). It must be triaged piece by piece before any conclusion; the tool, its
+scratch buffers and the per-copy classification counters are now in place for that.
+
+**Code state**: diagnostics only (behind `VICTORY_UPCOPY_CHECK`), default path unchanged; the class
+gate at shadow.rs:605 is left as it is - a sparse-capable check needs that gate split into its own
+switch, which is the next step if the piece evidence is what is needed.
