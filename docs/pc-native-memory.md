@@ -4211,3 +4211,28 @@ So the sparse pre-state path's hang is real and reproducible in both builds, wit
 time. The next step remains the in-flight reset instrument of section 117: it is now the most direct way
 to distinguish "a lifetime hole exposed by sparse timing" from "a GPU-side stall that sparse timing
 triggers", and the dense control shows the run to instrument can be made cleanly comparable.
+
+## 119. The in-flight reset instrument: HostList has no per-list submission fence, so it needs one first
+
+Round 92 started section 117's instrument and found the one structural fact that decides how to build it:
+`HostList` (host.rs 1891) has an `allocator`, the `list`, `deferred`, `scratch`/`shared_scratch`, texture
+`states`/`twins`, `alias_tracker`, `prelude`, `budget`, `card_budget`, `indirect_args`, `batch_args`,
+`coming`, `epoch`, `title_calls`, `indirect_run`, `holding`, `has_placed`, `upscale`, `hudless`,
+`left_open` and the mesh flag - but **no field recording the fence of the last submission that named the
+list**. The landing machinery knows it (`Late::Run(flight)` carries `flight.lists` and the handoff's
+`fence`; `FINISHED` holds the last landed fence), and `list::recycle`/`HostList::reset` run only for the
+lists whose submission `ran`, but nothing on the list itself can be checked at `reset`/`give_prelude` to
+prove it.
+
+So the instrument is a small cross-subsystem change, specified exactly: (1) add a
+`submitted_upto: AtomicU64` to `HostList`, set to the handoff's fence value when the list is added to the
+flight at submission (the same place the handoff is given its `fence`); (2) in `HostList::reset`,
+`give_prelude` and every `allocator.Reset` point for a list, compare it against `FINISHED` (the landed
+fence): if `submitted_upto > FINISHED`, count a violation and warn once with the list's number, the
+fence values and the call path - that is exactly "reset while a submission naming the list may still be
+in the air"; (3) run the sparse configuration with it on: the section-115/116 event either trips it
+(lifetime hole named) or not (move to list/allocator creation under contention, or a GPU-side stall
+DRED cannot name).
+
+This round's context ran out before the change could be written, tested and run; the specification above
+is the exact next action, and the repository state (handoff Round 121) carries it.

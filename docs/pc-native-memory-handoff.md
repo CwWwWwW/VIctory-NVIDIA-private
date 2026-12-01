@@ -1694,3 +1694,21 @@ reproducible in both builds with a clean control each time. No code change this 
   by-address one-buffer rewrite); (3) adaptive-default review, slot eviction, final A/B and
   obsolete-path cleanup. GDKX resumes only after memory workstreams 1-2 are complete (goal revision 4).
   Repository: HEAD `3f2c2e9` before this round's commit; clean after it.
+
+## Round 121 (2026-12-01): the in-flight reset instrument needs a per-list submission fence first
+
+Worklist round 92, design section 119. Started the in-flight reset instrument: `HostList` has no field
+recording the fence of the last submission that named it (struct fields audited at host.rs 1891), so the
+instrument needs that field first: (1) add `submitted_upto: AtomicU64`, set to the handoff fence when the
+list is added to the flight at submission; (2) in `HostList::reset`, `give_prelude` and every allocator
+reset point for a list, compare against `FINISHED` and warn once with list number/fence values/call path
+if `submitted_upto > FINISHED`; (3) run the sparse configuration with it on - it either names the
+lifetime hole or moves the lead to list/allocator creation under contention or a GPU-side stall DRED
+cannot name. The session's context ran out before the change could be written, tested and run; no code
+change this round.
+- Next, in order (memory-only): (1) implement the three steps above, run sparse with the instrument, fix
+  what it names, rerun the sparse-vs-dense A/B, retry S3; (2) S4 (dense-mirror deletion / by-address
+  one-buffer rewrite) with the attempt/control discipline; (3) adaptive-default review, slot eviction,
+  final A/B and obsolete-path cleanup. GDKX resumes only after memory workstreams 1-2 are complete (goal
+  revision 4). Repository: HEAD `3970fea` before this round's commit; clean after it. Context exhausted:
+  a new session should start from this entry's next steps and the handoff's design references.
