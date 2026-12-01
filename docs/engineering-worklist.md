@@ -928,3 +928,13 @@ Recovered state: branch `feat/pc-native-memory` at `8157612` (clean), release bu
 - First run with cap 65,536 (`cap65-2`, sparse): device lost (failure_lines=2, 0x887A0006) at frame ~1,309, after the pipeline's first bind at frame 1080; completed frames' dispatch asks 20,000-24,544 groups, 0.00 records cut. One sample; the fatal list's own notes are not printed (the list never ends).
 - Next: cap 8,192/1,024 to rule the executed grid in or out; DRED with the cap; if the grid is out, the sparse holder race (design 142 option d) and resource lifetime/aliasing.
 
+
+## 2026-12-02, round 119: the cap is not the mechanism; the failing list's clamp notes become readable at the removal
+
+Recovered state: branch `feat/pc-native-memory` at `679e510` (clean). Owner direction: stop knob-turning, pin the root cause.
+
+- `VICTORY_INDIRECT_GROUP_CAP=8192` (sparse): `cap8k-1` clean, `cap8k-2` lost, so a small group cap does not remove the loss (design 146).
+- Built the removal-time read of the failing list's clamp notes: with `VICTORY_INDIRECT_CARD_BUDGET=0` the budget words are in the CPU's mapping, a registry of mapped budget slots lets `Host::fail` print, after the device is gone, the largest groups a dispatch record asked for, the cap cuts, the threads charged and the largest cost of every live list (`budget_words_now`, `budget_notes_now`, `BUDGET_SLOTS`). Build 0, tests 969/0/59 after the known flake.
+- `bn-1`/`bn-2` (sparse, card budget mapped): both clean - a weak lead only; the built release has the `fail` line and no run has produced it yet.
+- Next: `bn-3`/`bn-4` until a loss, read the clamp-notes line, then follow the interpretation in design 146.
+

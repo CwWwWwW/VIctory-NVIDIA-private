@@ -1096,6 +1096,23 @@ pub(crate) fn log_removal_context() {
         video[3] >> 20
     );
     tracing::error!("at the removal, the layer's memory: {}", crate::residency::placement_at_removal());
+    // (Design section 146) What the lists alive at the removal's clamps wrote into the memory the
+    // CPU maps, when the budget is kept there (`VICTORY_INDIRECT_CARD_BUDGET=0`): the largest group
+    // count a dispatch record asked for (word 5), how many the review cap cut (6), the threads
+    // charged (0) and the largest cost (4). These are read after the device is gone, so they are
+    // the words written before it stopped - the failing list's own numbers.
+    let notes: Vec<[u32; 8]> = budget_notes_now().into_iter().filter(|w| w[5] != 0 || w[6] != 0).collect();
+    if !notes.is_empty() {
+        let said: Vec<String> = notes
+            .iter()
+            .take(12)
+            .map(|w| format!("asked {} groups, cut {}, {} threads charged, largest cost {}", w[5], w[6], w[0], w[4]))
+            .collect();
+        tracing::error!(
+            "at the removal, the lists' clamp notes ({} of them; readable with VICTORY_INDIRECT_CARD_BUDGET=0): {said:?}",
+            notes.len()
+        );
+    }
     if trail_on() || dred_any() {
         tracing::error!("when the host device went: {}", removal_context());
         if dred_any() {
@@ -2826,6 +2843,13 @@ static MESH_GROUPS: [std::sync::atomic::AtomicU64; 2] = [const { std::sync::atom
 /// largest cost of one (told from 2^22 on), likewise.
 static BUDGET_NOTES: [std::sync::atomic::AtomicU64; 2] = [const { std::sync::atomic::AtomicU64::new(0) }; 2];
 
+/// The mapped budget slots of the lists alive now (design section 146): their data pointers, so a
+/// lost device can read the words its clamps wrote before it stopped. With the card's own copy of
+/// the budget (`card_budget`, on by default) the words are only written at a list's end, so this
+/// says nothing about an in-flight list; `VICTORY_INDIRECT_CARD_BUDGET=0` makes the clamp write
+/// them into the memory the CPU maps.
+static BUDGET_SLOTS: Mutex<Vec<usize>> = Mutex::new(Vec::new());
+
 /// Indirect dispatch records' own numbers (`VICTORY_INDIRECT_GROUP_CAP`, design section 144):
 /// the largest group count a dispatch record asked for in a list's last run, before any bound, and
 /// how many records the review cap cut. The clamp writes them in the budget's words 5 and 6.
@@ -2910,6 +2934,7 @@ impl Budget {
     fn new() -> Option<Budget> {
         if !budget_pack() {
             let (b, d) = host()?.shared_buffer(BUDGET_SLOT)?;
+            BUDGET_SLOTS.lock().unwrap_or_else(|e| e.into_inner()).push(d as usize);
             return Some(Budget::Own(b, d as usize));
         }
         let mut slabs = BUDGET_SLABS.lock().unwrap_or_else(|e| e.into_inner());
@@ -2948,6 +2973,31 @@ impl Budget {
             Budget::Packed(slot) => (&slot.buffer, slot.offset),
         }
     }
+}
+
+impl Drop for Budget {
+    fn drop(&mut self) {
+        let data = match self {
+            Budget::Own(_, data) => *data,
+            Budget::Packed(slot) => slot.data,
+        };
+        BUDGET_SLOTS.lock().unwrap_or_else(|e| e.into_inner()).retain(|&p| p != data);
+    }
+}
+
+/// Diagnostics (design section 146): the budget words of every list alive now, read while the
+/// registry is held so a slot cannot be freed under the read: the budget (0), the clamp's notes
+/// (1-6) and the review ring's head (7).
+pub(crate) fn budget_notes_now() -> Vec<[u32; 8]> {
+    let slots = BUDGET_SLOTS.lock().unwrap_or_else(|e| e.into_inner());
+    slots
+        .iter()
+        .map(|&data| {
+            // SAFETY: the slot is registered, and it unregisters under this same lock.
+            let words = unsafe { std::slice::from_raw_parts(data as *const u32, 8) };
+            [words[0], words[1], words[2], words[3], words[4], words[5], words[6], words[7]]
+        })
+        .collect()
 }
 
 /// What a list leaves out when it closes (`VICTORY_CLOSE_LEAN`): `notes` 1,
@@ -9677,10 +9727,27 @@ impl Host {
     /// at and what the draws and dispatches in flight there run (or, in
     /// lists that never started, the pipelines they bind).
     fn removal_data(&self, runs: &[&HostList]) -> String {
-        let Ok(dred) = self.device.cast::<ID3D12DeviceRemovedExtendedData1>() else {
-            return String::new();
-        };
+        // (Design section 146) The in-flight lists' budget words, read from the memory the CPU
+        // maps: with `VICTORY_INDIRECT_CARD_BUDGET=0` the clamp writes them there itself, so they
+        // say what the failing list's clamps saw before the GPU stopped; with the card's own copy
+        // they are the words of the last completed list end.
         let mut text = String::new();
+        for run in runs {
+            if let Some(w) = run.budget_words_now()
+                && (w[0] != 0 || w[1] != 0 || w[4] != 0 || w[5] != 0 || w[6] != 0)
+            {
+                text.push_str(&format!(
+                    "; a list's budget notes ({}): {} threads charged, mesh asked {} groups ({} in all), \
+                     {} records refused for the budget, the largest cost {} (0: under 2^22), dispatch \
+                     records asked for up to {} groups, {} cut by the review cap, ring head {}",
+                    if card_budget() { "card's copy: the last completed end" } else { "mapped: as the clamps left it" },
+                    w[0], w[1], w[2], w[3], w[4], w[5], w[6], w[7]
+                ));
+            }
+        }
+        let Ok(dred) = self.device.cast::<ID3D12DeviceRemovedExtendedData1>() else {
+            return text;
+        };
         let mut fault_va = None;
         // SAFETY: the outputs are the runtime's, valid while the device
         // lives; nodes are walked as linked, histories have their counts.
@@ -11416,6 +11483,19 @@ impl HostList {
 
     /// The host address of the list's indirect-work budget, zeroed at each
     /// submission of the list from the first use after a reset on.
+    /// Diagnostics (design section 146): the list's budget words as the clamp left them in the
+    /// memory the CPU maps - the budget (0), the clamp's notes (1-6) and the review ring's head
+    /// (7). With the card's own copy (`card_budget`, on by default) these are the words of the last
+    /// completed list end and not what an in-flight list's clamps wrote; the caller prints which.
+    pub(crate) fn budget_words_now(&self) -> Option<[u32; 8]> {
+        let data = self.budget.get()?.as_ref()?.data();
+        // SAFETY: the list's own mapped budget slot (256 bytes). It is read after the device may
+        // be gone: the clamp writes it on the card's behalf, and the notes copy writes it at the
+        // end of a completed list.
+        let words = unsafe { std::slice::from_raw_parts(data as *const u32, 8) };
+        Some([words[0], words[1], words[2], words[3], words[4], words[5], words[6], words[7]])
+    }
+
     pub(crate) fn budget(&self) -> Option<u64> {
         // (`VICTORY_BUDGET_PACK=1`: a slot of a shared buffer; memory stack by skornuta,
         // skornuta/victory-memory-stack 57fb136, GPL-3.0.)
