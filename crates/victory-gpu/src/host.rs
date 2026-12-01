@@ -7263,6 +7263,7 @@ impl Host {
                                 list.SetComputeRootSignature(&shared.batch_root);
                                 list.SetPipelineState(&shared.batch_pso);
                                 list.SetComputeRootShaderResourceView(2, jobs_gpu);
+                                upcheck::note_uav_va("compare differs (batch)", differs_gpu, u64::from(size));
                                 list.SetComputeRootUnorderedAccessView(4, differs_gpu);
                                 bound_batch = Some(true);
                             }
@@ -7282,6 +7283,7 @@ impl Host {
                             if bound_batch != Some(false) {
                                 list.SetComputeRootSignature(&shared.root);
                                 list.SetPipelineState(&shared.pso);
+                                upcheck::note_uav_va("compare differs", differs_gpu, u64::from(size));
                                 list.SetComputeRootUnorderedAccessView(3, differs_gpu);
                                 bound_batch = Some(false);
                             }
@@ -7501,6 +7503,7 @@ impl Host {
                                     list.SetComputeRootSignature(&shared.batch_root);
                                     list.SetPipelineState(&shared.batch_pso);
                                     list.SetComputeRootShaderResourceView(2, jobs_gpu);
+                                    upcheck::note_uav_va("compare differs (plan, batch)", differs_gpu, u64::from(key.size));
                                     list.SetComputeRootUnorderedAccessView(4, differs_gpu);
                                     bound_batch = Some(true);
                                     last_bound = (0, 0);
@@ -7526,6 +7529,7 @@ impl Host {
                                 if bound_batch != Some(false) {
                                     list.SetComputeRootSignature(&shared.root);
                                     list.SetPipelineState(&shared.pso);
+                                    upcheck::note_uav_va("compare differs (plan)", differs_gpu, u64::from(key.size));
                                     list.SetComputeRootUnorderedAccessView(3, differs_gpu);
                                     bound_batch = Some(false);
                                     last_bound = (0, 0);
@@ -7546,6 +7550,7 @@ impl Host {
                     } else {
                         list.SetComputeRootSignature(&shared.root);
                         list.SetPipelineState(&shared.pso);
+                        upcheck::note_uav_va("compare differs (ranges)", differs_gpu, 1);
                         list.SetComputeRootUnorderedAccessView(3, differs_gpu);
                         let mut last_bound = (0u64, 0u64);
                         for r in plan.ranges.iter().filter(|r| r.compared) {
