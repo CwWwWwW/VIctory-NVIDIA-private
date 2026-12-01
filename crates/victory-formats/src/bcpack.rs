@@ -1940,8 +1940,12 @@ mod tests {
                             bits: [r.u8(), r.u8()],
                             ..Default::default()
                         };
-                        r.u16();
-                        for v in &mut ix.ix.as_flattened_mut()[..31] {
+                        // Microsoft's decoder reads the widths word after the two width bytes as
+                        // pixel 0's index: the stored indices land one pixel late and the last
+                        // spills into set 1, which no entry uses (0 bits). The optimized decoder
+                        // reads the same 32 words; this reference must too (checked against
+                        // BCPack.dll, worklist round 64).
+                        for v in ix.ix.as_flattened_mut() {
                             *v = r.u16() as i16;
                         }
                         (ep, ix)
@@ -3351,8 +3355,10 @@ mod tests {
             );
         }
     }
-    /// Diagnostic (ignored by default): the one-block BC7 record the oracle-parity tests fail on,
-    /// with its ctrl7 code, mode/partition/rotation and the first differing byte (worklist round 61-62).
+    /// Diagnostic (ignored by default): the one-block BC7 record the oracle-parity tests failed on
+    /// before round 64, with its ctrl7 code, mode/partition/rotation and the first differing byte
+    /// (worklist rounds 61-62). Superseded: round 64 found the reference oracle's dictionary parse
+    /// was the wrong side; the record is kept as the reproduction the parity tests now pass on.
     #[test]
     #[ignore = "diagnostic: run with --ignored --nocapture"]
     fn find_bc7_divergence() {
@@ -3436,7 +3442,12 @@ mod tests {
                     let mut want = vec![0u8; blocks * block_bytes];
                     decode(bc, &src, &mut got, t).unwrap();
                     ref_oracle::decode(bc, &src, &mut want, rt).unwrap();
-                    same(&got, &want, block_bytes, &format!("{label} BC{bc} {blocks} blocks"));
+                    same(
+                        &got,
+                        &want,
+                        block_bytes,
+                        &format!("{label} BC{bc} {blocks} blocks"),
+                    );
                 }
             }
         }
@@ -3658,7 +3669,12 @@ mod tests {
                 let r_want = ref_oracle::decode(bc, &src, &mut want, rt);
                 assert_eq!(r_got, r_want, "noise round {round} BC{bc}");
                 if r_got.is_ok() {
-                    same(&got, &want, block_bytes, &format!("noise ok round {round} BC{bc}"));
+                    same(
+                        &got,
+                        &want,
+                        block_bytes,
+                        &format!("noise ok round {round} BC{bc}"),
+                    );
                 }
             }
         }
@@ -3755,6 +3771,53 @@ mod tests {
             let mut got = vec![0u8; want.len()];
             decode(bc, &std::fs::read(&path).unwrap(), &mut got, &t).unwrap();
             assert!(got == want, "{}", path.display());
+            n += 1;
+        }
+        assert!(n > 0);
+    }
+
+    /// Diagnostic (ignored): decodes packed streams produced by the official BCPack.dll
+    /// compressor and compares with the original blocks it round-trips (worklist round 64).
+    #[test]
+    #[ignore = "diagnostic: run with --ignored and BCPACK_EXTERNAL_DIR set"]
+    fn external_packed_streams() {
+        let dir = std::env::var_os("BCPACK_EXTERNAL_DIR").expect("BCPACK_EXTERNAL_DIR");
+        let t = Tables::builtin().unwrap();
+        let rt = ref_oracle::RefTables::builtin().unwrap();
+        let mut n = 0;
+        for entry in std::fs::read_dir(&dir).unwrap() {
+            let path = entry.unwrap().path();
+            if path.extension().and_then(|e| e.to_str()) != Some("packed") {
+                continue;
+            }
+            let name = path.file_stem().unwrap().to_string_lossy().into_owned();
+            let Some(bc) = name
+                .split('_')
+                .nth(1)
+                .and_then(|p| p.strip_prefix("bc"))
+                .and_then(|v| v.parse::<u8>().ok())
+            else {
+                continue;
+            };
+            let want = std::fs::read(path.with_extension("raw")).unwrap();
+            let src = std::fs::read(&path).unwrap();
+            let mut got = vec![0u8; want.len()];
+            decode(bc, &src, &mut got, &t).unwrap();
+            let mut reference = vec![0u8; want.len()];
+            ref_oracle::decode(bc, &src, &mut reference, &rt).unwrap();
+            let block = match bc {
+                1 | 4 => 8,
+                _ => 16,
+            };
+            let diff_our = first_mismatch(&got, &want, block);
+            let diff_ref = first_mismatch(&reference, &want, block);
+            eprintln!(
+                "{name}: bc={bc} blocks={} bytes={}, our==official: {:?}, oracle==official: {:?}",
+                want.len() / block,
+                want.len(),
+                diff_our,
+                diff_ref
+            );
             n += 1;
         }
         assert!(n > 0);
