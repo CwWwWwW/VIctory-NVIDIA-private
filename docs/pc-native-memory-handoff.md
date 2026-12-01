@@ -1488,3 +1488,22 @@ check during run 1, short runs), so the default was not flipped.
   gate switch (`VICTORY_UPCOPY_NO_MIRROR=1`), phase 4 S3/S4, adaptive-default review, slot eviction, final
   A/B and obsolete-path cleanup. GDKX resumes only after memory workstreams 1-2 are complete (goal
   revision 4).
+
+## Round 110 (2026-12-01): clean picked-default A/B - =1 lost the device, =2 blew the memory
+
+Worklist round 81, design section 108. Three sequential 120 s-gameplay runs, no diagnostics, nothing else
+running (`C:\work\ab2-picked-*`): off = world_reached, failure_lines=0, fps median 15.8, CPU-mapped VRAM
+13,295 MB, no device loss; `VICTORY_PICKED_WRITES=1` = **device lost (0x887A0006, fence 6903),
+failure_lines=2**, fps median 6.6; `VICTORY_PICKED_WRITES=2` = world_reached, failure_lines=0, fps
+median 7.3, **CPU-mapped VRAM 23,984 MB** (no-CPU-side copies 470 -> 0). Default NOT flipped: `=1` is
+unstable and both stages about halve the frame rate; `=2` blows the CPU-mapped memory category. Per the
+implementation-defect-first rule this is a defect of the current picked cost model (345.8 MB/frame
+declared, whole-span declarations, CPU-side promotion for every picked copy, no budget/headroom gate).
+- Next, in order (memory-only): (1) budget picked declarations (changed ranges only, per-submission cap,
+  cheap per-copy written state); (2) measured-headroom adaptive gate for the class (enable only while
+  measured VRAM/CPU-side headroom is above a threshold, measured every frame, not hard-coded for this
+  laptop); (3) repeat the clean A/B and only then decide the default; (4) if the device loss survives a
+  memory-safe budget, run the diagnostics build with VICTORY_D3D12_DEBUG=1 to name the hung command;
+  (5) class gate switch (`VICTORY_UPCOPY_NO_MIRROR=1`), phase 4 S3/S4, adaptive-default review, slot
+  eviction, final A/B and obsolete-path cleanup. GDKX resumes only after memory workstreams 1-2 are
+  complete (goal revision 4).

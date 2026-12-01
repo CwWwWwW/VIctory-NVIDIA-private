@@ -3907,3 +3907,35 @@ usable: a concurrent `cargo check` ran during the first run and the runs are too
 the picked class is now correctly accounted for, and its default (off -> `=1` -> `=2`) still needs a
 clean same-stage A/B - no concurrent load, longer steady-state window, fps median plus the memory
 figures above - before the universality rule can be applied to it.
+
+## 108. Clean picked-default A/B: `=1` lost the device, `=2` blew the memory - neither can be a default yet
+
+Round 81 repeated the picked-default A/B cleanly: three sequential 120 s-gameplay runs, no diagnostics,
+nothing else running, same world stage (`C:\work\ab2-picked-*`, logs `C:\work\victory-test\run-ab2-*`):
+
+| run | fps median (last 40 lines) | CPU-mapped VRAM (last placement) | no-CPU-side copies | DXGI local | device loss | failure_lines |
+| --- | --- | --- | --- | --- | --- | --- |
+| off  | 15.8 | 13,295 MB | 470 | 6,508 MB | none | 0 |
+| `=1` | 6.6  | 3,454 MB  | 0   | 6,157 MB | **yes (0x887A0006, fence 6903)** | **2** |
+| `=2` | 7.3  | **23,984 MB** | 0 | 6,519 MB | none | 0 |
+
+So neither picked stage is a default candidate on this evidence: `=1` (declare/compare only) **lost the
+device** - `relay: the device was lost before fence value 6903 was reached ... device removed: GPU no
+longer responds to commands (0x887A0006)` - and both stages about halve the frame rate in this stage;
+`=2` (landing) stayed alive but promoted CPU sides for every picked copy (no-CPU-side copies 470 -> 0)
+and drove the CPU-mapped VRAM category from 13.3 GB to 24.0 GB; the earlier 60 s A/B showed the same
+direction (5,295 -> 10,898 MB for stage 2). Treating this as an implementation defect rather than a
+hardware limit (the owner's rule): the current picked implementation declares the **whole span of every
+found copy with every submission that may write it** (345.8 MB/frame measured in section 106), hashes it
+on the card, and promotes a CPU side for every declared copy - with no budget, no memory-headroom gate
+and no defence against the resulting device loss.
+
+Next work, in order: (1) budget the picked declarations - declare only the ranges the compare actually
+found changed since the last declaration, cap the declared MB per submission, and keep a per-copy
+"written" state that costs nothing when unchanged; (2) a measured-headroom adaptive gate for the class
+("defaults may depend on the host's own measured figures"): enable picked handling only while the
+layer's own measured VRAM/CPU-side headroom stays above a threshold, off otherwise - measured every
+frame, not hard-coded for this laptop; (3) repeat the clean A/B and only then decide the default; (4)
+if the device loss survives a memory-safe budget, run the diagnostics build with
+`VICTORY_D3D12_DEBUG=1` to name the hung command. The off-side evidence is clean in all three runs
+(world reached, failure_lines=0, no error lines), so the regression is inside the picked path.
