@@ -403,3 +403,16 @@ So the changing write arrives through a path in none of the layer's records - th
 
 Next, in order (memory-only): (1) GPU-address-range instrumentation: at every point where the layer sets a root UAV (our own passes and the title's) compare the VA range against the target's buffer range and log route/range on overlap - this catches stale/aliased descriptors regardless of who built them; (2) a frame-granularity patrol (one 64-byte readback per frame) to date the write and correlate with the per-frame subsystem lines; (3) fix the root cause with a deterministic test + same-stage A/B (acceptance: patrol change rate 0), then the class gate switch (`VICTORY_UPCOPY_NO_MIRROR=1`), phase 4 S3/S4, adaptive-default review, slot eviction, final A/B and obsolete-path cleanup. GDKX resumes only after memory workstreams 1-2 are done.
 
+## 2026-12-01, round 72: the frame-granularity patrol - the target copy changes almost every frame
+
+Recovered state: branch `feat/pc-native-memory` at `80095c3` (clean). Priority: memory workstreams 1-2 before GDKX. Selected item: date the changing write (handoff Round 100 next step, item 2).
+
+Change (`crates/victory-gpu/src/host/upcheck.rs`, `src/host.rs`; diagnostics only, off by default): `patrol_frame` reads the target copy's first 16 bytes at every settled moment (once a present at most), records frame number and `host::submissions()` before the read, logs `info` every 120 unchanged looks and `warn` with frames/bytes/submission deltas on a change; hooked next to `upcheck::at_rest` at host.rs's two settled-moment sites.
+
+Verification (EXPERIMENTALLY-VERIFIED):
+- `cargo test -p victory-gpu --lib` = **964 passed / 0 failed / 59 ignored** (26.81 s, clean); release build exit 0.
+- Title run `run-patrol5-r72` (120 s, same switches; logs `C:\work\run-r263.log`, `run-patrol5-r72.err.log`): world_reached=True, failure_lines=0, no device removals, no leftover process.
+- The patrol caught **91 changes between adjacent frames**, with **9-180 submissions between the two frames (median 30)** (e.g. frame=1193 was_frame=1190, submissions 8046:8046 -> 8095:8095, delta 49); 21 at-rest looks still reported the copy differing. The per-frame readback+wait costs frame rate in a diagnostic run (start screen 2-5 fps). So the write runs essentially every frame among a few dozen submissions - the next granularity is the submission.
+
+Next, in order (memory-only): (1) submission-granularity patrol: append a 64-byte copy of the target to a small shared ring in each recorded submission's list (or a sampled subset), read the ring at the next settled moment and identify the submission index where the bytes changed, then correlate that index with the submission's recorded contents/name (the layer's per-submission diagnostics already name submissions); (2) fix the root cause with a deterministic test and a same-stage A/B (acceptance: at-rest differing copies for the target 0), then the class gate switch (`VICTORY_UPCOPY_NO_MIRROR=1`), phase 4 S3/S4, adaptive-default review, slot eviction, final A/B and obsolete-path cleanup. GDKX resumes only after memory workstreams 1-2 are done.
+

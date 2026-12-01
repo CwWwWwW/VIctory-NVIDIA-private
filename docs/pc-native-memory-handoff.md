@@ -1319,4 +1319,22 @@ failure_lines=0, no device removals.
   eviction, final A/B and obsolete-path cleanup. GDKX resumes only after memory workstreams 1-2 are
   complete (goal revision 4).
 
+## Round 101 (2026-12-01): the target copy's card side changes almost every frame
+
+Worklist round 72, design section 99. Added the frame-granularity patrol (`upcheck::patrol_frame`, off
+by default with `VICTORY_UPCOPY_PATROL=1`): at every settled moment the target's first 16 bytes are read
+back and dated with the frame number and the submission counters. Run `run-patrol5-r72` (120 s, same
+switches; logs `C:\work\run-r263.log`, `run-patrol5-r72.err.log`): world_reached=True,
+failure_lines=0, no device removals, no leftover process; tests 964/0/59 clean; release build exit 0.
+**91 changes between adjacent frames**, 9-180 submissions between the looks (median 30); 21 at-rest
+looks still report the copy differing. The instrument costs frame rate in diagnostic runs (start screen
+2-5 fps). So the write runs every frame among a few dozen submissions - next: submission granularity.
+- Next, in order (memory-only): (1) append a 64-byte copy of the target to a ring in each recorded
+  submission's list (or a sampled subset), read the ring at the next settled moment and find the
+  submission where the bytes change, correlating its index with the layer's per-submission names;
+  (2) fix the root cause with a deterministic test and a same-stage A/B (acceptance: 0 differing at-rest
+  reports for the target), then the class gate switch (`VICTORY_UPCOPY_NO_MIRROR=1`), phase 4 S3/S4,
+  adaptive-default review, slot eviction, final A/B and obsolete-path cleanup. GDKX resumes only after
+  memory workstreams 1-2 are complete (goal revision 4).
+
 

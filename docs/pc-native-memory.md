@@ -3640,3 +3640,22 @@ descriptor regardless of which code built it. A frame-granularity patrol (one 64
 frame, not per 10 s) would then say which frame the write lands on, to correlate with the run's
 per-frame subsystem lines.
 
+## 99. The frame-granularity patrol: the target copy's card side changes almost every frame
+
+Section 98's next instrument, and its first run. **Design (SOURCE-CONFIRMED, `upcheck::patrol_frame`):**
+with `VICTORY_UPCOPY_PATROL=1`, each settled moment (the two places `host.rs` calls
+`upcheck::at_rest`, once a present at most) also reads the target copy's first sixteen bytes with the
+same 64-byte readback, and records the frame number and `host::submissions()` taken before it. An
+`info` line every 120 unchanged looks keeps the instrument alive; a change logs a `warn` with the two
+frame numbers, the bytes and the submission deltas. Diagnostics only, off by default: the extra
+readback and wait per present costs frame rate in a diagnostic run (the start screen fell to 2-5 fps),
+so this is not a default-on instrument.
+
+**Run (`run-patrol5-r72`, same switches, 120 s; logs `C:\work\run-r263.log`,
+`run-patrol5-r72.err.log`).** world_reached=True, failure_lines=0, no device removals, no leftover
+process; `victory-gpu --lib` 964/0/59 clean; release build exit 0. The patrol caught **91 changes
+between adjacent frames**, with **9-180 submissions between the two frames (median 30)** - e.g.
+`frame=1193 was_frame=1190 ... submissions=8046:8046 -> 8095:8095 delta=49 begun, 49 finished`. The
+21 at-rest looks still reported the copy as differing. So the write happens essentially every frame
+among a few dozen submissions, not in a rare phase, and the next granularity is the submission.
+
