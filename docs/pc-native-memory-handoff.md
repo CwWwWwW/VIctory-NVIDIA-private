@@ -1805,3 +1805,22 @@ blocks the check as the sparse oracle until diagnosed.
   TDR; (3) fix, rerun the sparse-vs-dense A/B, retry S3; (4) S4; (5) adaptive-default review, slot
   eviction, final A/B and obsolete-path cleanup. GDKX resumes only after memory workstreams 1-2 complete.
   Repository: HEAD `298f1a4` before this round's commit; no code change this round.
+
+## Round 125 (2026-12-01): the r115 crash is sparse-specific - the dense pre-state with the same check and gate is clean
+
+Worklist round 96, design section 123. Bisected the section-122 crash with one run:
+`s5-dense-gate-r116` (`VICTORY_PRE_STATE=full` + `VICTORY_UPCOPY_CHECK=1` + `VICTORY_UPCOPY_NO_MIRROR=1`,
+the same check and class gate as r115, dense pre-state) is **clean** (world_reached=True at 21:21:36,
+failure_lines=0, full 60 s gameplay). r115 (sparse + the same check and gate) crashed the title on the start
+screen with `0xc0000005 at ucrtbase.dll+0xeda30` (read 0x0) before the world. So the crash is specific to
+the **sparse pre-state under the up-copy check**, not the check+gate combination; it is a CPU-side title
+crash, different from the sparse TDR. The up-copy check cannot be the sparse oracle until it is fixed.
+- Next, in order (memory-only): (1) reproduce the gated sparse run keeping the crash (the title's dump went
+  to the transient `T:` and is gone) or with a first-chance handler, and add focused bounds logging/asserts
+  to the upcheck sparse adapter's per-copy path (id, span len, sparse spans, scratch mapping) so the
+  faulting copy is named - candidates are upcheck.rs 609-635/650-671 and the upcheck-gated note paths in
+  shadow.rs (7525/8098/8145); (2) once the check survives, use the gated sparse configuration as the TDR
+  oracle, plus the sparse-vs-dense A/B; (3) the dense-shadow verifier of design section 121 remains the
+  mainline lead for the sparse TDR; (4) fix, rerun the A/B, retry S3; (5) S4; (6) adaptive-default review,
+  slot eviction, final A/B and obsolete-path cleanup. GDKX resumes only after memory workstreams 1-2
+  complete. Repository: HEAD `08513e1` before this round's commit; no code change this round.
