@@ -3324,6 +3324,33 @@ mod tests {
         }
     }
 
+    /// The first byte where the optimized decoder and the reference oracle differ, with the block
+    /// it lies in and the byte's offset in that block. A diagnostic for the oracle-parity
+    /// failures (engineering worklist round 61).
+    fn first_mismatch(got: &[u8], want: &[u8], block: usize) -> Option<(usize, usize, usize)> {
+        if got == want {
+            return None;
+        }
+        let bytes = block.max(1);
+        for (i, (&a, &b)) in got.iter().zip(want.iter()).enumerate() {
+            if a != b {
+                return Some((i, i / bytes, i % bytes));
+            }
+        }
+        Some((got.len().min(want.len()), 0, 0))
+    }
+
+    /// Asserts two decodes are equal, naming the first differing byte when they are not.
+    fn same(got: &[u8], want: &[u8], block: usize, what: &str) {
+        if let Some((at, block_at, in_block)) = first_mismatch(got, want, block) {
+            let lo = at.saturating_sub(8);
+            panic!(
+                "{what}: first difference at byte {at} (block {block_at}, +{in_block:#x}); got {:02x?}, want {:02x?}",
+                &got[lo..(at + 8).min(got.len())],
+                &want[lo..(at + 8).min(want.len())],
+            );
+        }
+    }
     /// Bit-exact oracle parity across all 6 formats (`BC1`, `BC3`, `BC4`, `BC5`, `BC6H`, `BC7`),
     /// both `Tables::builtin()` and synthetic tables, at strip-boundary block counts and with
     /// short, long, and reset multi-fragment streams.
@@ -3380,7 +3407,7 @@ mod tests {
                     let mut want = vec![0u8; blocks * block_bytes];
                     decode(bc, &src, &mut got, t).unwrap();
                     ref_oracle::decode(bc, &src, &mut want, rt).unwrap();
-                    assert_eq!(got, want, "{label} BC{bc} {blocks} blocks");
+                    same(&got, &want, block_bytes, &format!("{label} BC{bc} {blocks} blocks"));
                 }
             }
         }
@@ -3530,7 +3557,7 @@ mod tests {
                 let r_want = ref_oracle::decode(bc, &src[..cut], &mut want, &builtin_ref);
                 assert_eq!(r_got, r_want, "BC{bc} truncated at {cut}/{}", src.len());
                 if r_got.is_ok() {
-                    assert_eq!(got, want, "BC{bc} ok at {cut}");
+                    same(&got, &want, block_bytes, &format!("BC{bc} ok at {cut}"));
                 }
             }
         }
@@ -3602,7 +3629,7 @@ mod tests {
                 let r_want = ref_oracle::decode(bc, &src, &mut want, rt);
                 assert_eq!(r_got, r_want, "noise round {round} BC{bc}");
                 if r_got.is_ok() {
-                    assert_eq!(got, want, "noise ok round {round} BC{bc}");
+                    same(&got, &want, block_bytes, &format!("noise ok round {round} BC{bc}"));
                 }
             }
         }

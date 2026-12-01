@@ -1042,14 +1042,20 @@ has its fallback (design section 22), and the decisions replay in unit tests wit
   - their behaviour is undocumented, so no stub was invented. Verification: the new test 1 passed;
   earlier this round full hle suite 423 passed / 1 known xmem load flake, formats 81 passed / 3
   pre-existing bcpack oracle_parity failures.
-- Next, in order: (1) the BCPack oracle-parity failures (selected next: demonstrated defect - the
-  optimized decoder and the crate's own reference oracle disagree for BC7 at HEAD; plan: reduce the
-  first failing case to one block, diff the two decoders byte by byte, fix the wrong side with
-  source/document evidence, add the reduced vector as a regression test, run bcpack tests + full
-  formats suite + a same-stage title run); then the GDKX corpus factory (C1/C2) and the remaining
-  header calibrations (d3d12_xs.h/d3d12shader_xs.h vs victory-gpu tables, XG computer oracle);
-  (2) the patrol instrument for the post-send writer of the one memory copy, then split the class gate
-  into its own switch (VICTORY_UPCOPY_NO_MIRROR=1); (3) watch the adaptive default under a quiet
-  machine and a heavy world; (4) a slot-eviction design for the 17.7 thousand held copies; (5)
-  same-stage comparisons, failure counting and small revertible commits; no default is left on this
-  laptop's numbers alone.
+- Round 91 (2026-12-02): the BCPack oracle-parity failures reduced to a one-block case (docs/engineering-
+  worklist.md round 61). Diagnostics added to the tests (first_mismatch/same: first differing byte with
+  block and offset), no decoder semantics touched: BC7 differs first at byte 12 of a 16-byte block
+  (bytes 0-11 agree), and the all-formats sweep reproduces it with **builtin tables, one block**, so the
+  minimal case is complete. INFERRED cause: the low-order index/weight-bit decoding path (bytes 12-15),
+  not the mode/partition/endpoint header. Next: instrument both decoders on that one block (mode and
+  partition from its ctrl7 code, indices written, bits consumed), find the first differing semantic
+  step, fix the wrong side (the oracle defines the contract), add the one-block vector as a regression
+  test, re-run the three parity tests + full formats suite + same-stage title run. Build at the round's
+  end: exit 0.
+- Next, in order: (1) fix the BCPack BC7 one-block divergence (above), then the GDKX corpus factory
+  (C1/C2) and the remaining header calibrations (d3d12_xs.h/d3d12shader_xs.h vs victory-gpu tables, XG
+  computer oracle); (2) the patrol instrument for the post-send writer of the one memory copy, then
+  split the class gate into its own switch (VICTORY_UPCOPY_NO_MIRROR=1); (3) watch the adaptive default
+  under a quiet machine and a heavy world; (4) a slot-eviction design for the 17.7 thousand held
+  copies; (5) same-stage comparisons, failure counting and small revertible commits; no default is
+  left on this laptop's numbers alone.
