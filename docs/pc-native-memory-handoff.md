@@ -1029,13 +1029,27 @@ has its fallback (design section 22), and the decisions replay in unit tests wit
   computers' size/alignment against layout_swizzle; then header calibration (d3d12_xs.h/
   d3d12shader_xs.h vs victory-gpu, XGameErr.h vs HLE literals); the bcpack oracle-parity failures are
   a separate open item (oracle presence/provenance).
-- Next, in order: (1) the GDKX corpus factory (C1/C2 of the GDK document): expand the reference corpus
-  (PS/VS/MS/lib, wave64, -Zi PDB variants, both console targets), scripted field diff against
-  native.rs, and use the official `-dumpbin` as the reference for a GFX10 decode differential; then the
-  header calibration items (d3d12_xs.h/d3d12shader_xs.h against victory-gpu's tables, XGameErr.h
-  against HLE literals) and the XG computer oracle; (2) the patrol instrument for the post-send writer
-  of the one memory copy, then split the class gate into its own switch (`VICTORY_UPCOPY_NO_MIRROR=1`)
-  so a sparse-capable check can watch the sparse path; (3) watch the adaptive default under a quiet
+- Round 90 (2026-12-02): xmem.h calibrated against the HLE module (docs/engineering-worklist.md round
+  60). The extracted GXDK header (read-only E: package; workspace copies under C:\work\gdkx-extract)
+  was compared field by field with crates/victory-hle/src/modules/xmem.rs: the flag constants
+  (XMEM_CPU/GRAPHICS/GRAPHICS_32BIT_ADDRESS/TOOL/MAPPABLE/2MB_ALIGN, bandwidth bits, 0x1000..0x7000
+  address fields), XMEM_BASIC_INFORMATION (0x40 bytes: host 0x30 + XMemFlags + TagCode + TagFourCC[4])
+  and XMEM_WORKING_SET_STATISTICS (0x78 bytes: the crate's WorkingSet 0x50 + WorkingSetTail 0x28) all
+  match. No behavioural defect found; the round's code change is a regression test
+  (header_layouts_are_matched) locking those sizes/offsets and the flag/address mapping. Open
+  (UNKNOWN): the title's imports of the header functions the module does not export (XMemMakeTag,
+  XMemGetPhysicalMemoryLayout, XMemSetAllocationHooks, XMemGetAllocationStatistics, XMemResumeWriteWatch)
+  - their behaviour is undocumented, so no stub was invented. Verification: the new test 1 passed;
+  earlier this round full hle suite 423 passed / 1 known xmem load flake, formats 81 passed / 3
+  pre-existing bcpack oracle_parity failures.
+- Next, in order: (1) the BCPack oracle-parity failures (selected next: demonstrated defect - the
+  optimized decoder and the crate's own reference oracle disagree for BC7 at HEAD; plan: reduce the
+  first failing case to one block, diff the two decoders byte by byte, fix the wrong side with
+  source/document evidence, add the reduced vector as a regression test, run bcpack tests + full
+  formats suite + a same-stage title run); then the GDKX corpus factory (C1/C2) and the remaining
+  header calibrations (d3d12_xs.h/d3d12shader_xs.h vs victory-gpu tables, XG computer oracle);
+  (2) the patrol instrument for the post-send writer of the one memory copy, then split the class gate
+  into its own switch (VICTORY_UPCOPY_NO_MIRROR=1); (3) watch the adaptive default under a quiet
   machine and a heavy world; (4) a slot-eviction design for the 17.7 thousand held copies; (5)
   same-stage comparisons, failure counting and small revertible commits; no default is left on this
   laptop's numbers alone.
