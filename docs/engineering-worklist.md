@@ -768,3 +768,15 @@ Measurements: `s5-sparse-base-gpu-r131` (default sparse, clean), paired with gpu
 Counting at the faithful build: default sparse r129 device-lost (fence 5840), r130 failed with a new signature (`0x887A0004` host GPU failure, 21 submissions sent ahead of 228 lists, no breadcrumbs; then `0x887A0006`), r131 clean. With r126/r127/r128: **4 failures in 6 default sparse runs** (3 device-lost, 1 unsupported-then-removed; 2 clean). Sparse remains broken and intermittent.
 
 Next: (1) pair the failing default sparse configuration with `hwwatch.ps1` and keep the trace, plus a dense clean run of the same stage for comparison; (2) align the hw trace with the layer's frame lines (preparing / on the GPU / copying back) and fence waits to decide which side stalls first; (3) look into r130's `0x887A0004` path; (4) diagnostics build + DRED for the hanging list; (5) the dense-shadow verifier (design 121) as the other lead.
+
+## Round 103 (2026-12-01): pipeline bisect - the sparse device loss rises as the late/relay waits narrow
+
+Recovered state: branch at `f36485d` (clean). Priority: memory workstreams 1-2. Selected item: the which-side-stalls-first / memory-peak questions of design 128, answered this round by bisecting the submission pipeline.
+
+DRED (diagnostics build + `VICTORY_D3D12_DRED=1`, `s5-sparse-dred-r134`): device lost at fence 6226; the device-removed report printed 602 breadcrumb entries, **336 with done < count**, list names None and no stopped-op/page-fault section - so the report cannot name the hanging list yet.
+
+Bisect (all `VICTORY_PRE_STATE=sparse`, release): `VICTORY_RELAY=0` (relay and late off) **clean 2/2** (r135, r136); `VICTORY_LATE_WAIT=1` (settle waits for everything) **clean 2/2** (r137, r142); `VICTORY_LATE_WAIT=2` (exact waits) **2 failures in 3** (r140 fence 6148, r141 fence 11274, r138 clean); default stage 3 **6 failures in 8** (r126, r128, r129, r133, r134 device lost; r139 the `0x887A0004` signature; r127, r131 clean). `VICTORY_RELAY_COPY=0` at default stage (r139) also failed. So the loss needs the late/relay pipeline and its rate rises as the waits narrow: a race the extra waiting masks, exposed by the sparse pre-state (INFERRED, small samples, intermittent). Memory pressure is present in clean and failing runs alike (private 14.9-15.0 GB, 1-2 GB commit headroom).
+
+Signature defect noted: r130/r139 report `0x887A0004` (DXGI_ERROR_UNSUPPORTED) as the removed reason where others report `0x887A0006` - a reporting defect to fix.
+
+Next: (1) audit the sparse refresh (`Sparse::fill_from_title` via `Shadow::take`/`copy`) against the declared/not-landed ranges of flights - the wait the stages remove is exactly protection for those ranges; (2) mirror-budget A/B (`VICTORY_MIRROR_FILE_MB=0`) for the memory input; (3) DRED report last-op/stopped-list; (4) fix the removed-reason reporting; (5) dense-shadow verifier (design 121); then S3/S4, adaptive defaults, slot eviction, final A/B and cleanup.

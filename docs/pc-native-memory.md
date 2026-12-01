@@ -4575,3 +4575,25 @@ Counting at the faithful build (the site marks now no-op unless the check is on,
 What the numbers do not yet say: whether the CPU stalls first (the GPU then idles because nothing is submitted) or the GPU hangs first (the CPU then stalls waiting for a fence that never comes). The layer's own frame line separates preparing (CPU), on the GPU, and copying back (waiting), so the next traces are compared line by line with the hw CSV of the same run.
 
 Next: (1) run the failing default sparse configuration paired with `hwwatch.ps1` and keep the trace; compare it with a dense clean run of the same stage; (2) align the hw trace with the layer's frame lines (preparing / on the GPU / copying back) and the fence waits to decide which side stalls first; (3) r130's `0x887A0004` signature needs a closer look (it is a different reporting path: 21 submissions sent ahead, 228 lists, no breadcrumbs); (4) then the diagnostics build with DRED for the command list that hangs; (5) the dense-shadow verifier of section 121 stays the other mainline lead.
+
+## 129. The sparse device loss follows the narrowing of the late/relay waits: clean with the pipeline off and at stage 1, failing from stage 2 on (worklist round 103)
+
+Worklist round 103 (2026-12-01). Design section 128 left two questions: which side stalls first, and whether the loss follows the memory peaks. This round bisected the layer's submission pipeline instead, and got a clean gradient.
+
+DRED first (diagnostics build, `VICTORY_D3D12_DRED=1`, run `s5-sparse-dred-r134`): world reached, device lost at fence 6226, and the device-removed report was made: `device-removed data; breadcrumbs (done/count, list)` with **602 breadcrumb entries of which 336 have done < count** (110/154, 0/2, 0/430, ...), every list name None, and no page-fault or stopped-op section in what is printed. So the report exists but does not yet name the hanging list: the next step on that path is to print the last completed breadcrumb operation and the queue's stopped list.
+
+Pipeline bisect (all `VICTORY_PRE_STATE=sparse`, release build, harness defaults):
+
+- **Relay and `late` off** (`VICTORY_RELAY=0`; the log's 'what shaders wrote is copied back by a thread of its own' line is absent): `r135` and `r136` both **clean**.
+- **Stage 1** (`VICTORY_LATE_WAIT=1`: settle points wait for everything): `r137`, `r142` both **clean**.
+- **Stage 2** (`VICTORY_LATE_WAIT=2`: exact waits): `r138` clean, `r140` device lost at fence 6148, `r141` device lost at fence 11274 - **2 failures in 3**.
+- **Stage 3** (default, the relay alone with presents sent ahead): `r126`, `r128`, `r129`, `r133`, `r134` device lost (fences 7229, 7192, 5840, 2689, 6226), `r139` the other signature (`0x887A0004` with 23 sent-ahead submissions of 227 lists), against `r127`, `r131` clean - **6 failures in 8**.
+- `VICTORY_RELAY_COPY=0` at the default stage (`r139`, fetch on the drawing queue): failed; the signature is the `0x887A0004` one, not a fence value.
+
+So the loss needs the late/relay pipeline (0 of 2 with it off, 10 of 17 with it on in this commit family) and **its rate rises as the waits narrow**: 0/2 at stage 1, 2/3 at stage 2, 6/8 at stage 3. It is therefore not the stage-3 present-ahead path alone; the common factor is a wait that the later stages remove. That is the shape of a race the extra waiting masks, and the sparse pre-state is what it exposes. INFERRED, not proven: the samples are small and the loss is intermittent.
+
+Memory pressure is present in clean and failing runs alike: process private 14.9-15.0 GB with 1.0-2.0 GB of commit headroom on this 16 GB machine (`r137` clean, `r140` failing), the 12 GB mirror file reserved. It stays a testable input (owner's observation, section 128) and the mirror-budget A/B is the next cheap test of it.
+
+Signature item: `r130` and `r139` report `0x887A0004` (DXGI_ERROR_UNSUPPORTED) as the device-removed reason beside sent-ahead counts where other runs report `0x887A0006`; that looks like a defect in our removed-reason reporting (the wrong HRESULT source), recorded as a separate item to fix and check (UNKNOWN which HRESULT the device returned).
+
+Next: (1) audit the one wait the stages remove against the sparse holder: the refresh that fills sparse pieces from title memory (`PreState::fill_from_title`, `Sparse::fill_from_title`, reached from `Shadow::take`/`copy`) must not fill piece bytes that lie in a flight's declared and not yet landed ranges - the dense path is protected by the before-lock; find whether the sparse path cuts those ranges out (this round already ruled out the bulk of the holder: `card_merge`/`card_merge_relay` take a piece only when `bytes_mut` finds it, and count a miss otherwise); (2) the mirror-budget A/B for the memory input; (3) the DRED report's last-op/stopped-list fields; (4) fix the removed-reason reporting; (5) the dense-shadow verifier of section 121; then S3/S4, adaptive defaults, slot eviction, final A/B and cleanup.
