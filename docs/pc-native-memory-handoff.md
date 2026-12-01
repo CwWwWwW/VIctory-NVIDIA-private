@@ -1507,3 +1507,22 @@ declared, whole-span declarations, CPU-side promotion for every picked copy, no 
   (5) class gate switch (`VICTORY_UPCOPY_NO_MIRROR=1`), phase 4 S3/S4, adaptive-default review, slot
   eviction, final A/B and obsolete-path cleanup. GDKX resumes only after memory workstreams 1-2 are
   complete (goal revision 4).
+
+## Round 111 (2026-12-01): picked cost measured - ~322 MB a frame declared for rare changes
+
+Worklist round 82, design section 109. The picked per-frame line now also prints the changed pieces the
+compare reports (`CHANGED` counter in `picked::found`). Run `run-ab3-picked-cost-r87` (60 s; only
+VICTORY_PICKED_WRITES=1; logs `C:\work\run-r288.log`, `run-ab3-picked-cost-r87.err.log`):
+world_reached=True, failure_lines=0, no device loss in 60 s (the section-108 loss was at 120 s), fps
+median 7.6, CPU-mapped VRAM 7,127 MB, no-CPU-side copies 0; **~321.8 MB declared for picked views per
+frame**, 21-25 MB looked at, 587 unordered heap views, 44 buffers found written; after discovery the
+slice shows ~0.0-3.7 changed pieces/frame because found copies are declared whole every submission. The
+cost model is the defect: whole-span re-declaration each submission for copies found by rare small
+changes.
+- Next, in order (memory-only): (1) rewrite the picked path - persistent per-copy picked-written state
+  (`Shadow::writing` protection) and compare-and-land found copies through the bounded per-frame slice
+  (VICTORY_PICKED_MB, 32 MB default), landing only ranges the compare finds changed, instead of whole
+  spans each submission; (2) measured-headroom adaptive gate for the class; (3) repeat the clean A/B and
+  only then decide the default; (4) class gate switch (`VICTORY_UPCOPY_NO_MIRROR=1`), phase 4 S3/S4,
+  adaptive-default review, slot eviction, final A/B and obsolete-path cleanup. GDKX resumes only after
+  memory workstreams 1-2 are complete (goal revision 4).

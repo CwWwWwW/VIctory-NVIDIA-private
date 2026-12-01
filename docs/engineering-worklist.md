@@ -544,3 +544,18 @@ Experiment (EXPERIMENTALLY-VERIFIED): three sequential 120 s-gameplay runs, no d
 Decision: **do not flip the picked default.** `=1` is unstable (device loss) and both stages about halve the frame rate in this stage; `=2` stays alive but promotes a CPU side for every picked copy and blows the CPU-mapped category from 13.3 GB to 24.0 GB. Per the owner's implementation-defect-first rule this is a defect of the current picked cost model, not a hardware limit: it declares the whole span of every found copy with every submission that may write it (345.8 MB/frame measured in round 79), hashes it on the card, and promotes CPU sides with no budget, no measured-headroom gate and no device-loss defence. Recorded in design section 108.
 
 Next, in order (memory-only): (1) budget picked declarations - declare only ranges the compare found changed since the last declaration, cap declared MB per submission, keep a per-copy written state that costs nothing when unchanged; (2) add a measured-headroom adaptive gate for the class (enable only while measured VRAM/CPU-side headroom stays above a threshold, measured every frame) per the owner's defaults rule; (3) repeat the clean A/B and only then decide the default; (4) if the device loss survives a memory-safe budget, run the diagnostics build with VICTORY_D3D12_DEBUG=1 to name the hung command; (5) then class gate switch (`VICTORY_UPCOPY_NO_MIRROR=1`), phase 4 S3/S4, adaptive-default review, slot eviction, final A/B and obsolete-path cleanup. GDKX resumes only after memory workstreams 1-2 are done.
+
+## 2026-12-01, round 82: picked cost measured - ~322 MB a frame declared for rare changes
+
+Recovered state: branch `feat/pc-native-memory` at `8f233e5` (clean). Priority: memory workstreams 1-2 before GDKX. Selected item: measure the picked cost model before rewriting it (handoff Round 110 next step 1).
+
+Change (`crates/victory-gpu/src/picked.rs`; diagnostics only): a `CHANGED` counter incremented by `picked::found` and the per-frame line extended with `{changed} pieces found changed`.
+
+Verification:
+- `cargo test -p victory-gpu --lib` = **964 passed / 0 failed / 59 ignored** (clean); release build exit 0.
+- Run `run-ab3-picked-cost-r87` (60 s; VICTORY_PICKED_WRITES=1; logs `C:\work\run-r288.log`, `run-ab3-picked-cost-r87.err.log`): world_reached=True, failure_lines=0, no device loss in 60 s (the section-108 loss was at 120 s), fps median 7.6, CPU-mapped VRAM 7,127 MB, no-CPU-side copies 0.
+- Cost figures: steady **~321.8 MB declared for picked views per frame**, 21-25 MB looked at in turn, 587 unordered heap views, 44 buffers found written; after discovery the slice prints ~0.0-3.7 changed pieces/frame because found copies are declared whole every submission (their changes go through the declared-write path, not the slice).
+
+Conclusion: the current picked implementation re-declares the whole span of every found copy every submission (~322 MB/frame) although each was found by a rare small change - the cost model is the defect. Recorded in design section 109.
+
+Next, in order (memory-only): (1) rewrite the picked path: persistent per-copy picked-written state (`Shadow::writing` protection) + compare-and-land the found copies through the bounded per-frame slice (VICTORY_PICKED_MB, 32 MB default), landing only the ranges the compare finds changed, instead of declaring whole spans; (2) measured-headroom adaptive gate for the class (section 108); (3) repeat the clean A/B and only then decide the default; (4) class gate switch (`VICTORY_UPCOPY_NO_MIRROR=1`), phase 4 S3/S4, adaptive-default review, slot eviction, final A/B and obsolete-path cleanup. GDKX resumes only after memory workstreams 1-2 are done.

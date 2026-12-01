@@ -3939,3 +3939,29 @@ frame, not hard-coded for this laptop; (3) repeat the clean A/B and only then de
 if the device loss survives a memory-safe budget, run the diagnostics build with
 `VICTORY_D3D12_DEBUG=1` to name the hung command. The off-side evidence is clean in all three runs
 (world reached, failure_lines=0, no error lines), so the regression is inside the picked path.
+
+## 109. Picked cost measured: ~322 MB a frame declared for buffers whose discovered changes are rare
+
+Round 82 added the missing cost figure to the picked per-frame line (design section 108's next step): a
+`CHANGED` counter incremented by `picked::found` and printed per frame alongside the declared and looked
+MB. Run (`run-ab3-picked-cost-r87`, 60 s gameplay, `VICTORY_PICKED_WRITES=1`, no other switches; logs
+`C:\work\run-r288.log`, `run-ab3-picked-cost-r87.err.log`), measured while it lasted:
+
+* steady state **~321.8 MB declared for picked views per frame**, 21-25 MB looked at in turn, 587
+  unordered heap views registered, **44 buffers found written** (each announced once);
+* after discovery the looked-slice line prints ~0.0-3.7 pieces found changed per frame - by design the
+  slice only walks copies not yet found (the found ones are declared whole every submission, so their
+  changes are handled by the general declared-write compare/land path and never by the slice);
+* the 60 s run itself: world_reached=True, failure_lines=0, no device loss (the section-108 device loss
+  was at 120 s), fps median 7.6, CPU-mapped VRAM 7,127 MB, no-CPU-side copies 0.
+
+So the picked implementation re-declares the **whole span of every found copy on every submission that
+may write it** - about 322 MB a frame - while each such copy was found because a rare, small change
+appeared. The cost model is the defect (section 108's conclusion, now measured). The fix to implement
+next: keep the per-copy picked-written state persistent (the `Shadow::writing` protection and the
+copy's written class) and run the found copies' compare-and-land through the same bounded per-frame
+slice the not-yet-found copies already use (32 MB a frame, `VICTORY_PICKED_MB`), landing only the ranges
+the compare finds changed, instead of declaring whole spans every submission. With the measurement
+above that turns ~322 MB/frame of declaration into at most one 32 MB slice a frame plus the bytes that
+actually changed; the measured-headroom gate of section 108 then decides whether the class runs at all
+on a given host.
