@@ -4136,3 +4136,34 @@ refresh, the sends fill pieces and the compare lists read the copies: a piece fi
 list is in flight, or a sync list ordered against a promotion, is the shape that would stall; (4) if the
 report's fault address is present in the full DRED dump (the log has the multi-line report - re-read it
 around `device removed` in `run-s3-sparse-dred-r103.err.log`), use it to name the resource.
+
+## 116. Source audit of the sparse path: its GPU-visible submission path is unchanged, so the hang is a
+## timing-exposed lifetime race - the prelude/allocator reuse is the lead
+
+Round 89 audited the sparse pre-state code for the section-115 hang (no run this round; SOURCE-CONFIRMED
+where noted):
+
+* `Shadow::promote` (shadow.rs 8261) with sparse: installs a sparse holder (`install_sparse`) and fills
+  only the **declared** ranges (`ensure_declared`); it does **not** install `card.staging` and does not
+  fill the not-yet-sent dirty ranges that the dense `promote_with` fills. Dense promotion sets the
+  staging; a sparse-promoted copy keeps `card.staging = None`, so its sends take the `class_no_mirror`
+  branch (`snapshot_title_ranges`, title memory) instead of a staging copy - behaviourally consistent
+  with the class's documented source (title memory), so this asymmetry is recorded but is not by itself a
+  bug.
+* `declare_pre_state`/`promote` failure paths call `crate::host::fail` (a clean adapter/device failure
+  message), not a hang - the observed event (GPU stops responding, DEVICE_HUNG) is not these paths.
+* **The sparse pre-state is CPU-host memory only** (a set of 64 KiB pieces); it changes no GPU resource,
+  descriptor, barrier or command recorded into the lists. So the GPU cannot be hung by sparse *data*;
+  the hang must be a **pre-existing timing/lifetime race that sparse's cheaper promotion exposes**
+  (fewer allocations, fewer page faults, different submission-thread timing).
+* The DRED evidence of section 115 fits a list/allocator lifetime race: our own host lists stopped with
+  breadcrumbs showing only `BEGIN_COMMAND_LIST` and nothing completed - the shape of a list whose command
+  memory was reset/reused under the GPU (or whose allocator was reset while its list was still
+  executing), rather than of a bad command. The host's prelude pool (`PRELUDES`,
+  `VICTORY_PRELUDE_POOL`, 256 kept) and every allocator reset are the places that can do this.
+
+Next: audit the prelude-pool give-back/reset conditions and the list-in-flight tracking (a prelude may
+only be reset after the fence that follows its last submission has signalled; a list must not be reused
+while in flight), add a diagnostics counter/assertion for "a list or its allocator reset while its
+submission may still be in the air", reproduce the sparse event with that instrument on, fix the
+lifetime hole, then rerun the sparse-vs-dense A/B and only then retry S3. Keep sparse opt-in until then.

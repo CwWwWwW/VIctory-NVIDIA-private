@@ -1638,3 +1638,22 @@ them), rather than a malformed command. No code change this round.
   adaptive-default review, slot eviction, final A/B and obsolete-path cleanup. GDKX resumes only after
   memory workstreams 1-2 are complete (goal revision 4). Repository: HEAD `c7f94ae` before this round's
   commit; clean after it.
+
+## Round 118 (2026-12-01): source audit - sparse GPU submission unchanged; lifetime race the lead
+
+Worklist round 89, design section 116. Audited the sparse pre-state code after the section-115 hang lead:
+`promote`'s sparse path installs the holder and fills only declared ranges (no `card.staging`, unlike
+dense `promote_with`), and its failure paths call `host::fail` (clean) - not the observed DEVICE_HUNG;
+the sparse pre-state is CPU-host memory only and changes no GPU resource/command/barrier, so the GPU
+cannot be hung by sparse data. The event is therefore best explained as a pre-existing timing/lifetime
+race exposed by sparse's cheaper promotion, and the DRED shape (our lists stopped at BEGIN_COMMAND_LIST
+with empty breadcrumbs) fits command memory being reset/reused under the GPU or an allocator reset while
+its list may still execute: the prelude pool (`PRELUDES`/`VICTORY_PRELUDE_POOL`, 256 kept) and every
+allocator reset are the places to audit. No code change this round; sparse stays opt-in.
+- Next, in order (memory-only): (1) audit prelude give-back/reset conditions and list-in-flight tracking;
+  add a diagnostics counter/assertion for "a list or its allocator reset while its submission may still
+  be in the air"; reproduce the sparse event with it on; fix the lifetime hole; rerun the sparse-vs-dense
+  A/B; then retry S3; (2) S4 (dense-mirror deletion / by-address one-buffer rewrite) with the
+  attempt/control discipline; (3) adaptive-default review, slot eviction, final A/B and obsolete-path
+  cleanup. GDKX resumes only after memory workstreams 1-2 are complete (goal revision 4). Repository:
+  HEAD `e1128a5` before this round's commit; clean after it.
