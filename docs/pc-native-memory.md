@@ -2597,3 +2597,35 @@ during the runs (1-2 pipelines each, at 5 s intervals), with 12 and 11 gate defe
 `retried=0`). A unit test (`an_out_of_memory_refusal_is_put_off_not_refused`) covers the code
 classification and that the deferral flag is set. Suite: 963 passed / 0 failed / 59 ignored (the new
 test included).
+
+## 64. A host texture creation refused for want of memory is put off too, not refused for good
+
+**The same defect one layer down.** A title texture's host copy is made lazily on first use; if the
+host refused the creation, the resource was marked refused for the run (`Hosted::refused`) and
+never tried again - its draws sample nothing for the rest of the run. That is right for a
+description the host cannot make and wrong for out-of-memory, which is what killed the pipelines
+before section 63. The texture path also had no "free the spares and try once more" step, which the
+upload buffers already had (`make_or_free_and_retry`).
+
+**What was changed.** (1) The host's two texture creation calls are wrapped in
+`make_or_free_and_retry` with the spare pool's release: a creation refused with `E_OUTOFMEMORY` is
+tried once more after the spares are freed, and the ledger says how many were made that way. (2) If
+it still fails for memory, the resource is **not** marked refused: a `retry_at` on its host side
+makes a use within the next second pass by, and the next use after that tries again; the ledger
+counts "put off for the PC's memory N (M made after the spares were freed)". Any other failure stays
+a permanent refusal, as before. Thread-local, the failing creation leaves a flag its caller reads to
+tell the two apart (a unit test covers the flag being taken once).
+
+**Assumptions and trade-offs.** A creation failure is not deterministic when it is the system's
+out-of-memory (the condition changes by the second) and is deterministic for a description the host
+rejects; the two must not share a cache entry. The cost is that a texture the host cannot make now is
+retried once a second while it is used, as the pipeline maker does; the drawings that need it are
+dropped until it is made.
+
+**Verification and what was not seen.** Two title runs under the same pressure (60 s of world):
+world reached, 0 GPU failures, median preparing 44 / 49 ms, host private 12,385 / 12,834 MB - the
+ordinary shape, and the pipeline put-offs of section 63 continued (788 / 402 lines, **no** "host
+pipelines failed" line). The texture path was **not exercised**: the ledger's put-off count stayed 0
+in both runs (no "no host texture" warning either), so this round verifies the code and its test, not
+the path under pressure. It is recorded as such; the next runs under heavier pressure are where the
+counter would show.

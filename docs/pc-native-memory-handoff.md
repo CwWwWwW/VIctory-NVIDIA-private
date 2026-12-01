@@ -680,13 +680,27 @@ has its fallback (design section 22), and the decisions replay in unit tests wit
   deterministic (cacheable for the run); out-of-memory is not (invalid state/shader caps are). Cost:
   a pipeline is asked for again while memory stays short, at most once a second as the gate's own
   deferral already did. New unit test an_out_of_memory_refusal_is_put_off_not_refused; suite 963/0/59.
+- Round 62 (2026-12-02): the same out-of-memory treatment for host texture creations (design
+  section 64). A host copy the host refused was marked refused for the run (its draws sample nothing
+  after); now the two creation calls are wrapped in make_or_free_and_retry with the spare pool (a
+  memory refusal is tried once more after the spares are freed, and the ledger counts those), and a
+  refusal that stands for memory is not permanent: retry_at makes the next second's uses pass by and
+  the next use after that try again, counted as "put off for the PC's memory N (M made after the
+  spares were freed)". Any other failure stays a permanent refusal; a thread-local flag tells the two
+  apart (unit test a_texture_creation_out_of_memory_is_told_apart). Two title runs under the same
+  pressure: world reached, 0 GPU failures, median preparing 44 / 49 ms, host private 12,385 / 12,834
+  MB, and section 63's pipeline put-offs continued (788 / 402 lines, no "host pipelines failed"
+  line). The texture path itself was not exercised - the put-off count stayed 0 in both runs and no
+  "no host texture" warning appeared - so this round verifies the code and its test, not the path
+  under pressure; recorded. Suite 963/0/59 after a rerun (the known load-sensitive
+  host::card_steps flake failed once).
 - Next, in order: (1) a slot-eviction design for the 17.7 thousand held copies (the object population
   the census leaves): the existing opt-in slot eviction evicted nothing on this title (its conditions
   - only slots a draw makes again, none shown by a table lately - never held), so either its
   conditions are wrong for the bindless tables this title keeps or the copies are genuinely live; the
   census's per-class count is the figure to move, measured with two runs per arm; (2) the same
-  deferral treatment for the other host creations that can return E_OUTOFMEMORY (descriptors, texture
-  uploads and buffers) where the current path is a permanent refusal; (3) the sparse pair repeated for
-  the one device removal, and the net-memory A/B repeated if the class is ever made to place more
-  again; (4) same-stage comparisons, failure counting and small revertible commits; no default is
-  left on this laptop's numbers alone.
+  deferral treatment for the other host creations that can return E_OUTOFMEMORY (descriptor heaps,
+  command lists, queue allocations, the remaining uncached creation sites); (3) the sparse pair
+  repeated for the one device removal, and the net-memory A/B repeated if the class is ever made to
+  place more again; (4) same-stage comparisons, failure counting and small revertible commits; no
+  default is left on this laptop's numbers alone.

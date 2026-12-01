@@ -1383,6 +1383,9 @@ struct Hosted {
     used: std::sync::atomic::AtomicU64,
     /// The host refused to make it: not tried again.
     refused: std::sync::atomic::AtomicBool,
+    /// When it may be tried again after the host was short of memory making it (`crate::host::now_ms`;
+    /// 0: now) - an out-of-memory refusal is not a refusal for good (design section 64).
+    retry_at: std::sync::atomic::AtomicU64,
     /// Its host copy was let go as idle once.
     gone: std::sync::atomic::AtomicBool,
     /// A texture of [`PLACED_TEXTURES`].
@@ -1876,7 +1879,9 @@ fn hosted(this: This, make: bool) -> Option<Made> {
     }
     let mut made = r.host.made.lock().unwrap_or_else(|e| e.into_inner());
     if made.is_none() {
-        if !make || r.host.refused.load(Relaxed) {
+        // An out-of-memory refusal is retried a second later, not refused for good (design section 64).
+        let wait = r.host.retry_at.load(Relaxed);
+        if !make || r.host.refused.load(Relaxed) || (wait != 0 && crate::host::now_ms() < wait) {
             return None;
         }
         let clear = r
@@ -1942,6 +1947,16 @@ fn hosted(this: This, make: bool) -> Option<Made> {
             },
         };
         let Some(texture) = texture else {
+            // The host was short of memory, not unable: try again after a second (as a pipeline whose
+            // compile the memory guard put off is), and say so in the ledger. Any other failure is the
+            // host's own answer for this texture and is not tried again.
+            if take_texture_oom() {
+                r.host
+                    .retry_at
+                    .store(crate::host::now_ms().saturating_add(1_000), Relaxed);
+                TEXTURE_OOM[0].fetch_add(1, Relaxed);
+                return None;
+            }
             r.host.refused.store(true, Relaxed);
             return None;
         };
@@ -4046,6 +4061,26 @@ pub(crate) fn texture_copy_census() -> [u64; 4] {
     [free, free_bytes, held, held_bytes]
 }
 
+/// Host textures whose creation the host refused for want of memory and which were put off for a
+/// retry rather than refused for good: (put off, made on a later try), for the memory ledger
+/// (design section 64).
+#[cfg(windows)]
+pub(crate) static TEXTURE_OOM: [std::sync::atomic::AtomicU64; 2] =
+    [const { std::sync::atomic::AtomicU64::new(0) }; 2];
+
+#[cfg(windows)]
+std::thread_local! {
+    /// Set when a host texture creation on this thread failed for want of memory
+    /// ([`host_texture_as`], `Create*Resource`); the caller decides between a retry and a refusal.
+    static TEXTURE_OOM_THREAD: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Whether the last host texture creation on this thread failed for want of memory, and clears it.
+#[cfg(windows)]
+fn take_texture_oom() -> bool {
+    TEXTURE_OOM_THREAD.with(|oom| oom.replace(false))
+}
+
 /// How many textures placed in title memory have a resource of ours
 /// (never released), for the memory line.
 #[cfg(all(windows, feature = "diagnostics"))]
@@ -4231,7 +4266,10 @@ fn host_texture_as(
         }
     }
     let mut texture: Option<ID3D12Resource> = None;
-    let made = if reserved {
+    // A creation the host refuses for want of memory is tried once more after the spares are freed
+    // (the upload buffers' rule), and a refusal that stands is counted as memory's if it was that.
+    let (made, freed) = crate::host::make_or_free_and_retry(
+        || if reserved {
         // The card's own layout of 64 KiB tiles, which a reserved texture
         // must have.
         d.layout = D3D12_TEXTURE_LAYOUT_64KB_UNDEFINED_SWIZZLE.0 as u32;
@@ -4270,9 +4308,20 @@ fn host_texture_as(
                 &mut texture,
             )
         }
-    };
+        },
+        crate::host::free_all_spares,
+    );
+    if freed != 0 {
+        tracing::info!(freed, made = made.is_ok(), "a host texture refused for want of memory is made after the spares were freed");
+    }
+    if made.is_ok() && freed != 0 {
+        TEXTURE_OOM[1].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    }
     if let Err(e) = &made {
         crate::residency::allocation_error(e);
+        if e.code() == windows::Win32::Foundation::E_OUTOFMEMORY {
+            TEXTURE_OOM_THREAD.with(|oom| oom.set(true));
+        }
         tracing::warn!(error = %e, desc = ?d, reserved, "no host texture");
     }
     if !reserved
@@ -4439,6 +4488,7 @@ fn hand_out_resource(
             clear: (!clear.is_null()).then(|| unsafe { clear.cast::<[u32; 5]>().read_unaligned() }),
             used: std::sync::atomic::AtomicU64::new(0),
             refused: std::sync::atomic::AtomicBool::new(false),
+            retry_at: std::sync::atomic::AtomicU64::new(0),
             gone: std::sync::atomic::AtomicBool::new(false),
             placed: std::sync::atomic::AtomicBool::new(false),
             wanted: std::sync::atomic::AtomicU32::new(u32::MAX),
@@ -5248,6 +5298,16 @@ pub(crate) fn test_buffer(width: u64) -> This {
 mod tests {
     use super::*;
     use crate::object::slot;
+
+    /// A host texture creation that failed for want of memory is taken once and only from the thread
+    /// it failed on (design section 64); a genuine refusal is not.
+    #[test]
+    fn a_texture_creation_out_of_memory_is_told_apart() {
+        assert!(!take_texture_oom(), "nothing set");
+        TEXTURE_OOM_THREAD.with(|oom| oom.set(true));
+        assert!(take_texture_oom());
+        assert!(!take_texture_oom(), "taken once");
+    }
 
     #[test]
     fn unregistering_page_pools_reclaims_their_records() {

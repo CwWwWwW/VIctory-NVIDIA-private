@@ -3377,7 +3377,7 @@ pub fn trim_spare_chunks() -> u64 {
 /// refused for want of memory ([`Host::upload_buffer`]): those spares are upload and shared
 /// buffers in the same budget, the PC's memory the card may use, which can run out while the
 /// PC still has memory free. The bytes freed.
-fn free_all_spares() -> u64 {
+pub(crate) fn free_all_spares() -> u64 {
     let chunks: Vec<(Chunk, u64)> = {
         let mut spare = SPARE.lock().unwrap_or_else(|e| e.into_inner());
         spare.bytes = 0;
@@ -3407,8 +3407,8 @@ fn free_all_spares() -> u64 {
 /// What `make` gives, and when it failed for want of memory (`E_OUTOFMEMORY`)
 /// what it gives once more after `free` gave memory back; with the bytes
 /// `free` gave back (0: not asked again).
-fn make_or_free_and_retry<T>(
-    make: impl Fn() -> windows::core::Result<T>,
+pub(crate) fn make_or_free_and_retry<T>(
+    mut make: impl FnMut() -> windows::core::Result<T>,
     free: impl FnOnce() -> u64,
 ) -> (windows::core::Result<T>, u64) {
     match make() {
@@ -14612,8 +14612,9 @@ impl Meter {
                 let tex_line = tex_line.join(", ");
                 let superseded = crate::resource::PLACED_SUPERSEDED.each_ref().map(|c| c.load(AtomicOrdering::Relaxed));
                 let copies_census = crate::resource::texture_copy_census();
+                let texture_oom = crate::resource::TEXTURE_OOM.each_ref().map(|c| c.load(AtomicOrdering::Relaxed));
                 tracing::info!(
-                    "host ledger now: title copies in the PC's memory {} MB (windows {} MB), mirrors {} MB (arena {} + shared {} + private {}), host textures alive {} ({} MB, of them {} MB filled from title memory; by class: {}), placed host copies released when a new texture took their address {} of {} found ({} MB), of the live ones the sweep could take {} ({} MB) and something holds {} ({} MB), texture staging alive {} MB, card-side copies {} MB, direct placements {} MB; the process: {} MB resident, {} MB committed",
+                    "host ledger now: title copies in the PC's memory {} MB (windows {} MB), mirrors {} MB (arena {} + shared {} + private {}), host textures alive {} ({} MB, of them {} MB filled from title memory; by class: {}), placed host copies released when a new texture took their address {} of {} found ({} MB), of the live ones the sweep could take {} ({} MB) and something holds {} ({} MB), put off for the PC's memory {} ({} made after the spares were freed), texture staging alive {} MB, card-side copies {} MB, direct placements {} MB; the process: {} MB resident, {} MB committed",
                     crate::residency::fallback_live_bytes() >> 20,
                     windows[1] >> 20,
                     (arena + crate::shadow::MIRROR_SHARED_BYTES.load(AtomicOrdering::Relaxed) + crate::shadow::PRIVATE_CPU_BYTES.load(AtomicOrdering::Relaxed)) >> 20,
@@ -14631,6 +14632,8 @@ impl Meter {
                     copies_census[1] >> 20,
                     copies_census[2],
                     copies_census[3] >> 20,
+                    texture_oom[0],
+                    texture_oom[1],
                     crate::texture::live_staging_bytes() >> 20,
                     card[8] >> 20,
                     crate::residency::direct_live_bytes() >> 20,
