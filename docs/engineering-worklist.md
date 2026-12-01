@@ -898,3 +898,13 @@ Card steps (negative): `cs-base-1/2` (default `VICTORY_CARD_STEPS=2`) both devic
 PrePiece audit + experiment: sparse pieces are 64 KiB views of the shared mirror-file arena (one `MapViewOfFile` per piece, thousands per run, immediate first-fit reuse, no coalescing); dense mirrors take one view per copy. Review switch `VICTORY_SPARSE_PRIVATE=1` puts pieces in private `VirtualAlloc` pages instead (off by default), build ok (tests 968/1 first run = known flake). Same window: `pp-priv-1`, `pp-priv-2` **clean (2/2)**; `pp-base-1` **device lost**; with the preceding window's `cs-base-1/2` losses that is 2/2 clean vs 3/3 failing. First positive separation in this line - INFERRED, small samples.
 
 Next: (1) paired 3+3 interleaved repeat; (2) audit the arena lifecycle for double-give/stale-view races and for pieces reusing a live dense mirror's range; (3) fix (private pieces or one mapping per copy) with memory/performance figures; then the paired counting block, S3/S4, adaptive defaults, slot eviction, final A/B and cleanup.
+
+## Round 116 (2026-12-01): private-piece sparse 2/3 clean vs arena 1/3 in one window, dense 2/2 - piece memory is a contributing factor, not the cure
+
+Recovered state: branch at `f96679a` (remote in sync, normal release, tests 969/0/59 on rerun). Priority: memory workstreams 1-2. Selected item: handoff 144 steps 1-2 (paired repeat + arena audit).
+
+3+3 interleaved in one window plus a dense control: sparse-private `pf-priv-1/2/3` **2/3 clean** (priv-3 lost); sparse-arena baseline `pf-base-1/2/3` **1/3 clean** (base-3 clean); dense control `dn-ctl-1/2` **2/2 clean**. Combined with section 141: private 4 clean in 5, arena 2 in 6. Direction survives, loss not removed; same-window dense clean excludes a bad window. Default unchanged (`VICTORY_SPARSE_PRIVATE` stays a review switch, off).
+
+Arena audit: take/give serialized by one mutex, no double-give found; raw slices from `bytes_mut`/`ptr` outlive the pieces mutex, clearing only via `demote_to_dense`/`PreState` drop - no proven race (UNKNOWN, not observed).
+
+Next: (1) latency analysis - frame-line distributions (preparing ms, frame ms) of failing sparse vs clean sparse vs dense from this window; does the failure follow a stall? (2) if yes, reduce holder cost (pooled pieces, one mapping per copy, fewer `copy_mapped` per fill) and re-run the paired block; (3) if not, implement the design-121 dense-shadow verifier for the coverage question; (4) S3 stays blocked until sparse is clean; then S4, adaptive defaults, slot eviction, final A/B and cleanup.
