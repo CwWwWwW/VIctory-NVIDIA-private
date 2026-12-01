@@ -700,3 +700,13 @@ Source correction (SOURCE-CONFIRMED): `no_mirror()` is false while the up-copy c
 `s5-sparse-gate-r115` (sparse+check+`VICTORY_UPCOPY_NO_MIRROR=1`): **did not reach the world**; the title crashed on the start screen with unhandled `0xc0000005 at ucrtbase.dll+0xeda30 (read 0x0)`. A CPU-side crash in the class-gate+check combination (opt-in, not mainline) that blocks the check as the sparse oracle until diagnosed; likely a null CPU side in the upcheck's sparse adapter (upcheck.rs 535-640).
 
 Next: (1) diagnose the r115 crash source-first (upcheck.rs sparse-adapter no-CPU-side paths vs `no_mirror()`/`pre_state_bytes`), then rerun the gated sparse configuration under the check; (2) the dense-shadow verifier of design 121 stays the mainline lead for the sparse TDR; (3) fix, rerun sparse-vs-dense A/B, retry S3; then S4, adaptive defaults, slot eviction, final A/B and cleanup.
+
+## 2026-12-01, round 96: the r115 crash is sparse-specific under the up-copy check; the dense pre-state with the same check and gate is clean
+
+Recovered state: branch `feat/pc-native-memory` at `08513e1` (clean). Priority: memory workstreams 1-2 before GDKX. Selected item: bisect the r115 crash (design section 122 next step). No code change this round - one run and the records.
+
+Run `s5-dense-gate-r116` (21:21-21:22; `VICTORY_PRE_STATE=full` + `VICTORY_UPCOPY_CHECK=1` + `VICTORY_UPCOPY_NO_MIRROR=1`, the same check/gate as r115, dense pre-state): **clean** - world_reached=True, failure_lines=0, full 60 s gameplay. r115 (sparse + same check/gate) crashed on the start screen (`0xc0000005 at ucrtbase.dll+0xeda30`, read 0x0, before world). So the crash is specific to the sparse pre-state under the check, not the check+gate combination (EXPERIMENTALLY-VERIFIED for the pair).
+
+Candidate loci (SOURCE-CONFIRMED reading, not confirmed): upcheck.rs 609-635 (sparse adapter scratch fill) and 650-671 (dispatch binding); shadow.rs 7525/8098/8145 upcheck-gated note paths that materialise a CPU-side slice. The title's crash dump went to the transient `T:` and is gone, so the next reproduce must keep the dump or add bounds logging that names the copy/offset.
+
+Next: (1) reproduce r115 with the crash kept (first-chance handler or a kept dump), adding per-copy bounds logging/asserts to the sparse adapter (id, span len, sparse spans, scratch mapping) so the faulting copy is named; (2) once the check survives, use the gated sparse configuration as the TDR oracle + sparse-vs-dense A/B; (3) the dense-shadow verifier (design 121) stays the mainline lead for the sparse TDR; (4) fix, rerun A/B, retry S3; then S4, adaptive defaults, slot eviction, final A/B and cleanup.
