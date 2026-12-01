@@ -1824,3 +1824,22 @@ crash, different from the sparse TDR. The up-copy check cannot be the sparse ora
   mainline lead for the sparse TDR; (4) fix, rerun the A/B, retry S3; (5) S4; (6) adaptive-default review,
   slot eviction, final A/B and obsolete-path cleanup. GDKX resumes only after memory workstreams 1-2
   complete. Repository: HEAD `08513e1` before this round's commit; no code change this round.
+
+## Round 126 (2026-12-01): the up-copy check's sparse adapter is guarded and cleared - the crash persists without its copies
+
+Worklist round 97, design section 124. Added bounds/null guards and one-shot naming to the sparse adapter
+(`upcheck.rs` 609-660): a scratch mapped at null or a sparse span outside its copy is counted, named once
+and left out; `cargo test -p victory-gpu --lib` = 967 passed / 0 failed / 59 ignored (first run hit the
+known flake, rerun passed); release build ok. Run `s5-sparse-gate-r117` (sparse + check + class gate):
+**world_reached=False**, the same unhandled `0xc0000005 at ucrtbase.dll+0xeda30` (read 0x0), and **no guard
+fired** - so the crash is not in the adapter's scratch fill. The last up-copy line before it was the
+at-rest look itself (824 copies, 79 MB, 0 differing words, frame 999). The faulting copy lies elsewhere in
+the class-gate + check + sparse combination (the submission-side looks, `upcheck_info`, or a shadow note
+path that materialises a CPU side for a copy without one).
+- Next, in order (memory-only): (1) bracket `upcheck::order`, `upcheck::reads`, the at-rest look's tail and
+  `crate::shadow::upcheck_info` with markers, or run the gated sparse configuration under a first-chance
+  handler that records the caller, then fix the named copy; (2) once the check survives, use the gated
+  sparse configuration as the TDR oracle and rerun the sparse-vs-dense A/B; (3) the dense-shadow verifier
+  of design section 121 remains the mainline lead for the sparse TDR; (4) fix, rerun the A/B, retry S3;
+  (5) S4; (6) adaptive-default review, slot eviction, final A/B and obsolete-path cleanup. GDKX resumes
+  only after memory workstreams 1-2 complete. Repository: HEAD `71cefdc` before this round's commit.
