@@ -461,6 +461,7 @@ pub(super) fn at_rest(host: &Host) {
         tracing::warn!("up-copy check: the look at rest could not be made");
     }
     look_for_stale();
+    patrol(host);
     tracing::info!(ms = began.elapsed().as_millis(), "up-copy check: the look at rest is done");
     LAST.store(now_ms(), Ordering::Relaxed);
 }
@@ -1578,26 +1579,144 @@ pub(crate) fn check_overlap(new: &std::sync::Arc<crate::shadow::Shadow>) {
     );
 }
 
+/// The target copy's first sixteen bytes as the card holds them now: a copy of our own, waited for.
+fn read_first_bytes(host: &Host, shadow: &std::sync::Arc<crate::shadow::Shadow>) -> Option<[u8; 16]> {
+    let (back, backd) = host.shared_buffer(64)?;
+    // SAFETY: the mapping holds 64 bytes.
+    unsafe { std::ptr::write_bytes(backd, 0xcd, 64) };
+    // SAFETY: live buffers, the range inside the copy's buffer.
+    run(host, |list| unsafe {
+        list.CopyBufferRegion(&back, 0, &shadow.buffer, 0, 64)
+    })?;
+    let mut out = [0u8; 16];
+    // SAFETY: the mapping; the copy has run.
+    out.copy_from_slice(unsafe { std::slice::from_raw_parts(backd, 16) });
+    Some(out)
+}
+
 /// After a submission's sync list has run: the target copy's card side, read back at once (design
 /// section 93's experiment). The first sixteen bytes as the card holds them right after the send.
 pub(super) fn readback_after_send(host: &Host, shadow: &std::sync::Arc<crate::shadow::Shadow>) {
-    let Some((back, backd)) = host.shared_buffer(64) else { return };
-    // SAFETY: the mapping holds 64 bytes.
-    unsafe { std::ptr::write_bytes(backd, 0xcd, 64) };
-    let ran = run(host, |list| {
-        // SAFETY: live buffers, the range inside the copy's buffer.
-        unsafe { list.CopyBufferRegion(&back, 0, &shadow.buffer, 0, 64) };
-    });
-    if ran.is_none() {
+    let Some(first) = read_first_bytes(host, shadow) else {
         tracing::warn!("history: the readback after the send could not be made");
         return;
-    }
-    // SAFETY: the mapping; the copy has run.
-    let first = unsafe { std::slice::from_raw_parts(backd, 16) };
+    };
     tracing::warn!(
         copy = shadow.id(),
         at = format_args!("{:#x}", shadow.span().0),
         got = format_args!("{:02x?}", first),
         "history: the target copy's card side right after the sync list (design section 93)"
     );
+}
+
+/// One patrol observation (design section 93's next instrument): the target copy's first bytes, the
+/// submission counters taken before the read (which itself adds one submission), and the instant.
+#[derive(Clone, Copy)]
+struct PatrolObs {
+    pass: u64,
+    ms: u64,
+    begun: u64,
+    finished: u64,
+    id: u64,
+    first: [u8; 16],
+}
+
+/// `VICTORY_UPCOPY_PATROL=1` with `VICTORY_UPCOPY_CHECK=1` and `VICTORY_HISTORY_START=<hex>`: every
+/// at-rest pass reads the target copy's first sixteen bytes again and prints the two observations
+/// between which they changed, with the submission counters of both - so whatever writes the copy's
+/// card side is bracketed between two recorded instants instead of inferred (design section 93).
+fn patrol(host: &Host) {
+    static ON: OnceLock<bool> = OnceLock::new();
+    if !*ON.get_or_init(|| std::env::var_os("VICTORY_UPCOPY_PATROL").is_some_and(|v| v == "1")) {
+        return;
+    }
+    static PATROL: std::sync::Mutex<Option<(PatrolObs, std::collections::VecDeque<PatrolObs>)>> =
+        std::sync::Mutex::new(None);
+    static NO_TARGET: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+    let copies = crate::shadow::carded_copies();
+    let Some(shadow) = copies.iter().find(|s| crate::shadow::history_target(s)) else {
+        if !NO_TARGET.swap(true, Ordering::Relaxed) {
+            tracing::warn!(
+                "patrol: no target copy in the card's memory yet (VICTORY_HISTORY_START)"
+            );
+        }
+        return;
+    };
+    let shadow = std::sync::Arc::clone(shadow);
+    // Taken before the readback's own submission, so a pass-to-pass delta counts only the title's
+    // and the layer's other submissions (the readback adds exactly one).
+    let (begun, finished) = crate::host::submissions();
+    let Some(first) = read_first_bytes(host, &shadow) else {
+        tracing::warn!("patrol: the target copy's first bytes could not be read");
+        return;
+    };
+    let mut state = PATROL.lock().unwrap_or_else(|e| e.into_inner());
+    let (last, ring) = state.get_or_insert_with(|| {
+        (
+            PatrolObs {
+                pass: 0,
+                ms: 0,
+                begun,
+                finished,
+                id: shadow.id(),
+                first,
+            },
+            std::collections::VecDeque::new(),
+        )
+    });
+    let pass = last.pass + 1;
+    let now = now_ms();
+    let obs = PatrolObs {
+        pass,
+        ms: now,
+        begun,
+        finished,
+        id: shadow.id(),
+        first,
+    };
+    let changed = last.first != obs.first || last.id != obs.id;
+    if changed {
+        let recent: Vec<String> = ring
+            .iter()
+            .chain(std::iter::once(&obs))
+            .map(|o| {
+                format!(
+                    "#{} t={}ms subs={}:{} id={} first={:02x?}",
+                    o.pass, o.ms, o.begun, o.finished, o.id, o.first
+                )
+            })
+            .collect();
+        tracing::warn!(
+            copy = shadow.id(),
+            at = format_args!("{:#x}", shadow.span().0),
+            from = format_args!("{:02x?}", last.first),
+            to = format_args!("{:02x?}", obs.first),
+            from_pass = last.pass,
+            from_ms = last.ms,
+            to_pass = obs.pass,
+            to_ms = obs.ms,
+            submissions_from = format_args!("{}:{}", last.begun, last.finished),
+            submissions_to = format_args!("{}:{}", obs.begun, obs.finished),
+            delta = format_args!(
+                "{} begun, {} finished",
+                obs.begun.wrapping_sub(last.begun),
+                obs.finished.wrapping_sub(last.finished)
+            ),
+            recent = %recent.join(" | "),
+            "patrol: the target copy's card side changed between two at-rest looks (design section 93)"
+        );
+    } else {
+        tracing::info!(
+            copy = shadow.id(),
+            pass,
+            subs = format_args!("{}:{}", obs.begun, obs.finished),
+            first = format_args!("{:02x?}", obs.first),
+            "patrol: the target copy's card side is unchanged"
+        );
+    }
+    ring.push_back(obs);
+    while ring.len() > 8 {
+        ring.pop_front();
+    }
+    *last = obs;
 }
