@@ -1843,3 +1843,22 @@ path that materialises a CPU side for a copy without one).
   of design section 121 remains the mainline lead for the sparse TDR; (4) fix, rerun the A/B, retry S3;
   (5) S4; (6) adaptive-default review, slot eviction, final A/B and obsolete-path cleanup. GDKX resumes
   only after memory workstreams 1-2 complete. Repository: HEAD `71cefdc` before this round's commit.
+
+## Round 127 (2026-12-01): bounded audit - `patrol_frame` is cleared, and this session's context is exhausted
+
+Worklist round 98 (audit only, no code change). Looked at the call that follows the last logged up-copy
+line before the r117 crash (`upcheck::at_rest` is followed in the same block by `upcheck::patrol_frame`,
+host.rs 9141-9144): `patrol_frame` returns at its first line unless `VICTORY_UPCOPY_PATROL=1`
+(`patrol_on()`, upcheck.rs 1920), which r115/r117 did not set - so the patrol is **cleared** as the r117
+crash site (SOURCE-CONFIRMED). The crash therefore lies in a later path of the class-gate + check + sparse
+combination (submission-side `upcheck::order`/`reads`, `upcheck::note`/`card_held`-style paths, or a
+shadow note path), to be bracketed with markers next.
+
+- This session's context is now exhausted. The repository is the memory: design sections 120-124,
+  worklist rounds 93-98 and handoff rounds 122-127 carry the full state, all committed and pushed
+  (`29b320d` at this entry). A new session continues from round 126/127's next steps: (1) bracket the
+  remaining upcheck look paths with markers or a first-chance caller recorder, fix the named copy;
+  (2) gated sparse configuration as the TDR oracle + sparse-vs-dense A/B; (3) the dense-shadow verifier
+  of design section 121 as the mainline lead; (4) fix, rerun A/B, retry S3; S4; adaptive defaults, slot
+  eviction, final A/B and cleanup. Keep the standing rules: owner fork only, append-only history, traces
+  retained, title runs through C:\work\victory-test, E: GDKX untouched.
