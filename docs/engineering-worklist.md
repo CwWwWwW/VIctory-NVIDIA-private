@@ -858,3 +858,15 @@ Code: `Shadow::pending_covers` + `State::watch_indirect` (`VICTORY_INDIRECT_WATC
 Run `iw-a` (default sparse + watch): device lost; pipeline `4fb416369fc50b6e` first bind at frame 945, removal 23 s later; the last watched records are all frame 945 and all show title 16 zeros, copy None, pending false at several argument addresses. So the executed arguments are not in title memory or in the pre-state - they are the card side's bytes written by earlier dispatches of the same frame and read by the clamp pass on the GPU; the CPU-side watch cannot see them and the stale-title-bytes variant is ruled out for these records.
 
 Next: (a) settlement experiment `VICTORY_INDIRECT_SETTLE=1` (land flights before preparing a single-record indirect dispatch) - if clean, implement the precise ordering fix and re-run the paired block; (b) GPU-side readback ring before the indirect execution; then the dense-shadow verifier, S3/S4, adaptive defaults, slot eviction, final A/B and cleanup.
+
+## Round 112 (2026-12-01): the precise indirect-argument wait implemented and exercised - 3 of 4 clean, so not the fix; the write-range bookkeeping is the gap
+
+Recovered state: branch at `1ff6395` (remote in sync). Priority: memory workstreams 1-2. Selected item: design 137 next step (a) - replace the blanket settle with a precise wait.
+
+Code: `host::wait_for_argument_writes(address, len)` (mirrors `land_before_remap`: checks `line.settling`/`touches(&line.written, ...)`, then `relay_wait(WHY_SYNC, ...)` or `settle_now`); called from `State::execute_indirect` for kind-2 max-1 dispatches behind `crate::toggled!("VICTORY_INDIRECT_WAIT")` - **on by default**; first eight waits log address/relay. Build ok; tests 969/0/59 (first two runs hit the known flake, third passed). Blanket settle kept as `VICTORY_INDIRECT_SETTLE=1` review experiment.
+
+Runs (default sparse, one window): `pw-a`, `pw-b`, `pw-c` clean; `pw-d` **device lost** (3/4 clean). Each run logged its eight waits (`relay=true`), so the path fires; the arm's recent in-window failure rates are 1/2-2/3, so 1/4 is lower but the loss is not gone. `pw-d` fails at a different moment (frame 1072 with fresh pixel/mesh pipelines vs the compute pipeline's first-bind frame 945 in section 136): the loss is not one dispatch, and the range wait does not cover it.
+
+Gap to audit next: a blanket settle lands every flight; the range wait only sees flights recorded in `line.written`. A flight that wrote the argument block but is missing from the declared write ranges would be missed - that is the write-range bookkeeping (`crate::shadow::declare_shader_writes`, `HostList` declared ranges, `Host::send_late` line bookkeeping), the next target.
+
+Next: (1) diagnostic: for a watched producer pipeline print its declared ranges and whether a later consumer's argument range is covered; (2) fix the bookkeeping or extend the wait to the copy's declared ranges; (3) paired in-window counting block (fix vs `VICTORY_INDIRECT_WAIT=0`); (4) dense-shadow verifier, then S3/S4, adaptive defaults, slot eviction, final A/B and cleanup.

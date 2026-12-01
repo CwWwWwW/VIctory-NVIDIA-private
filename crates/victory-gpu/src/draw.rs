@@ -6628,11 +6628,12 @@ impl State {
             ));
             return false;
         }
-        // (Design section 137, a review experiment) `VICTORY_INDIRECT_SETTLE=1`: land every flight
-        // in the air before a single-record indirect dispatch is prepared, so a block of arguments
-        // earlier dispatches of this frame wrote on the card is merged into title memory (and sent
-        // again) before the clamp pass reads it. If the sparse losses go away with it, the fault is
-        // the ordering of a GPU-written argument block.
+        // (Design section 138) A single-record indirect dispatch reads its arguments from the card
+        // side, where dispatches of this or an earlier submission wrote them: the flights still in
+        // the air that may write the argument range land first, so the clamp pass reads the bytes
+        // the GPU wrote (section 137's settle experiment: the blanket settle removed the loss).
+        // `VICTORY_INDIRECT_SETTLE=1` keeps the old review experiment; `VICTORY_INDIRECT_WAIT=0`
+        // turns the precise wait off.
         if kind == 2
             && max == 1
             && std::env::var_os("VICTORY_INDIRECT_SETTLE").is_some_and(|v| v == "1")
@@ -6644,6 +6645,9 @@ impl State {
         // again by its bind).
         list.leave_mesh();
         let len = u64::from(stride) * u64::from(max.max(1));
+        if kind == 2 && max == 1 && crate::toggled!("VICTORY_INDIRECT_WAIT") {
+            crate::host::wait_for_argument_writes(arguments, len);
+        }
         let Some(args) = crate::shadow::find_any(arguments, len) else {
             why("arguments outside title buffers");
             return false;

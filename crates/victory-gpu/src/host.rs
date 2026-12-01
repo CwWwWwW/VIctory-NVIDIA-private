@@ -5727,6 +5727,40 @@ pub(crate) fn land_before_remap(address: u64, len: u64) {
     }
 }
 
+/// Title memory `[address, address + len)` holds the argument block a single-record indirect
+/// dispatch is about to read. The dispatches that wrote it may be in flights still in the air, and
+/// the clamp pass reads the card side; waiting for exactly those flights keeps the arguments the
+/// ones the GPU wrote, without settling everything (design section 138; the blanket-settle
+/// experiment of section 137 showed the loss goes away with a settle, this is its precise form).
+/// On by default; `VICTORY_INDIRECT_WAIT=0` turns it off. Called from the recording thread, which
+/// is not the one that lands flights.
+pub(crate) fn wait_for_argument_writes(address: u64, len: u64) {
+    if !late() || len == 0 {
+        return;
+    }
+    let (from, to) = (address as usize, address.saturating_add(len) as usize);
+    let pending = {
+        let line = line();
+        line.settling || touches(&line.written, from, to)
+    };
+    if !pending {
+        return;
+    }
+    static SAID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    if SAID.fetch_add(1, Ordering::Relaxed) < 8 {
+        tracing::info!(
+            address = format_args!("{address:#x}+{len:#x}"),
+            relay = relay(),
+            "indirect arguments: waiting for the flights whose shaders may write them (design section 138)"
+        );
+    }
+    if relay() {
+        relay_wait(WHY_SYNC, |line| !line.settling && !touches(&line.written, from, to));
+    } else {
+        settle_now(WHY_SYNC);
+    }
+}
+
 /// [`settle_now`] at a present, and for a fence the title blocks on.
 pub(crate) fn settle_for_present() {
     settle_now(WHY_SYNC);
