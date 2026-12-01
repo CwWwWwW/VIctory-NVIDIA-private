@@ -6184,6 +6184,9 @@ fn buffer_uav(
         (shadow, address) = (home, start);
         own.FirstElement = 0;
     }
+    // The patrol's view-side instrument (design section 103): a UAV descriptor over the target copy's
+    // card buffer is how a title shader can write it with no `shader_writes` route in between.
+    crate::host::upcheck::note_writer_shadow("descriptor uav view", &shadow, format!("{address:#x}+{len:#x}"));
     // SAFETY: a live buffer.
     let flags = unsafe { shadow.buffer.GetDesc() }.Flags;
     if flags.0 & D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS.0 == 0 {
