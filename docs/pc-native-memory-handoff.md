@@ -1297,4 +1297,26 @@ never-written copy is the next thing to explain.
   S3/S4, adaptive-default review, slot eviction, final A/B and obsolete-path cleanup. GDKX resumes only
   after memory workstreams 1-2 are complete (goal revision 4).
 
+## Round 100 (2026-12-01): the send writes zeros and is not the writer - the changing write is outside every recorded route
+
+Worklist round 71, design section 98. Read the send path's existing plan-memory trace for the target in
+the round-70 run together with the patrol: the target appears in a send plan exactly once, with
+`runs=1 pairs=0` and `plan_first=Some([0;16])` - the plan memory held zeros, and pass 1 read zeros on the
+card side; `card_data()` (the sender's source) is the same pre-state `card_held()` (the patrol's CPU-side
+read) uses, so a repeated send would still pack zeros. No other recorded layer route fired for the
+target and no shader-binding route fired (Round 98); the builder's stores are weakened (host pipelines
+need `VICTORY_BVH_BUILDER=1`, off; memory reports 0 builds per frame) and the by-address route is ruled
+out. So the changing write comes through a path in none of the layer's records - remaining families: a
+layer GPU pass with a stale GPU VA, or a title command through an uncovered translation path (UNKNOWN).
+No code change this round; the evidence came from the round-70 logs. Repository state: HEAD `f49d06e`
+before this round's docs commit; tests last run 964/0/59 clean; title run run-patrol4-r70 world reached,
+failure_lines=0, no device removals.
+- Next, in order (memory-only): (1) GPU-address-range instrumentation at every root-UAV set (ours and
+  the title's), comparing the VA range against the target buffer's range and logging route/range on
+  overlap; (2) a frame-granularity patrol (one 64-byte readback per frame) to date the write; (3) fix
+  the root cause with a deterministic test and a same-stage A/B (acceptance: patrol change rate 0), then
+  the class gate switch (`VICTORY_UPCOPY_NO_MIRROR=1`), phase 4 S3/S4, adaptive-default review, slot
+  eviction, final A/B and obsolete-path cleanup. GDKX resumes only after memory workstreams 1-2 are
+  complete (goal revision 4).
+
 

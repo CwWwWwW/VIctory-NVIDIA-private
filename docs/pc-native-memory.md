@@ -3609,3 +3609,34 @@ just the first), and log the upload's origin/hash at `own.record`/upq bounce (th
 range, the first sixteen bytes the upload holds) plus whether the copy's dirty ranges are cleared after
 the send.
 
+## 98. The send writes zeros and is not the writer; the write is outside every recorded route
+
+Round 71 read the plan-memory trace the send path already prints for the target (design sections 91/92)
+in the round-70 run, and cross-read it with the patrol:
+
+* the target copy appears in a send plan exactly **once** in the run (`history: the send plan records a
+  copy`, 06:42:21), with `runs=1 pairs=0` and **`plan_first=Some([0;16])`** - the bytes the plan memory
+  holds for it are zeros, matching the CPU side and title memory;
+* the patrol's pass 1 (06:42:20) reads the card side as zeros too, and only later passes read the
+  changing heap-like values;
+* `card_data()` (the sender's source) is `data()` on the same pre-state the patrol's `card_held()` reads,
+  so a repeated send would also pack zeros - the send is **not** the writer of the garbage;
+* the only other route that ever fired in round 70 was that send list; no refresh, no
+  `gpu_writes`/`shader_writes`, no live-staging copy, no snapshot destination, no `card_steps` write,
+  and (section 96) no root-UAV or descriptor-table binding of the target to a shader.
+
+Two candidate families that were live in section 97 are also weakened or ruled out: the ray-tracing
+builder's stores (its host pipelines are only allowed with `VICTORY_BVH_BUILDER=1`, off in these runs,
+and the memory module reports 0 build dispatches per frame; its 17 per-frame dispatches only read by
+address), and the by-address raw-slot route (the target is not one of the numbered copies, and its
+`changes_only` is false). So the write that changes the target's card side arrives through a path that
+is in none of the layer's records: either one of the layer's own GPU passes writes through a stale GPU
+virtual address in a descriptor it builds (the only remaining layer-side family), or a title command
+reaches the buffer through a translation path not covered by the bind-side instruments (UNKNOWN). The
+next instrument is a GPU-address-range check rather than a per-route note: every point where the layer
+sets a root UAV (its own passes and the title's) compares the VA range against the target copy's
+buffer range, and logs route/buffer/range when they overlap - that would catch a stale or aliased
+descriptor regardless of which code built it. A frame-granularity patrol (one 64-byte readback per
+frame, not per 10 s) would then say which frame the write lands on, to correlate with the run's
+per-frame subsystem lines.
+

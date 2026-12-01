@@ -388,3 +388,18 @@ So the writer is the layer's own send path, not a title shader and not the host-
 
 Next, in order (memory-only): (1) instrument `own.record`/`upq` for the target: count every send-list fire (not just the first), log the upload slot, source range and the first 16 bytes the upload holds, and whether the copy's dirty ranges are cleared after the send; (2) then explain the whole-range dirty state (why a never-written copy is dirty for 8 MB) - the two readings are a repeated send with stale upload bytes, or one correct send followed by an uninstrumented writer; fix the root cause with a deterministic test and a same-stage A/B (acceptance: patrol change rate 0); (3) class gate switch (`VICTORY_UPCOPY_NO_MIRROR=1`), phase 4 S3/S4, adaptive-default review, slot eviction, final A/B and obsolete-path cleanup. GDKX line resumes only after workstreams 1-2 are done.
 
+## 2026-12-01, round 71: the send is exonerated - it writes zeros, and the changing write is outside every recorded route
+
+Recovered state: branch `feat/pc-native-memory` at `f49d06e` (clean). Priority: memory workstreams 1-2 before GDKX. Selected item: explain the whole-range send and the writer of the target copy's card side (handoff Round 99 next step). No code change this round - the evidence was already in the round-70 run's log (the send path's existing plan-memory trace plus the patrol).
+
+Findings (EXPERIMENTALLY-VERIFIED, from `C:\work\victory-test\run-patrol4-r70.err.log`):
+- the target copy appears in a send plan **exactly once** (`history: the send plan records a copy`, 06:42:21) with `runs=1 pairs=0` and **`plan_first=Some([0;16])`** - the plan memory holds zeros for it;
+- the patrol's pass 1 (06:42:20) reads zeros on the card side; later passes read the changing heap-like values;
+- `Shadow::card_data()` (the sender's source) is `Shadow::data()` on the same pre-state `card_held()` (the patrol's CPU-side read) uses, so a repeated send would still pack zeros - **the send is not the writer**;
+- no other recorded layer route ever fired for the target (no refresh, no gpu_writes/shader_writes, no live-staging copy, no snapshot destination, no card_steps write) and no root-UAV/descriptor-table binding of it to a shader fired (round 98);
+- the ray-tracing builder's stores are weakened as a candidate: its host pipelines need `VICTORY_BVH_BUILDER=1` (off), the memory module reports 0 build dispatches per frame (17 read-only dispatches), and the by-address raw-slot route is ruled out (target not numbered; `changes_only=false`).
+
+So the changing write arrives through a path in none of the layer's records - the remaining families are a layer-owned GPU pass writing through a stale GPU VA, or a title command through an uncovered translation path (UNKNOWN). Recorded in design section 98.
+
+Next, in order (memory-only): (1) GPU-address-range instrumentation: at every point where the layer sets a root UAV (our own passes and the title's) compare the VA range against the target's buffer range and log route/range on overlap - this catches stale/aliased descriptors regardless of who built them; (2) a frame-granularity patrol (one 64-byte readback per frame) to date the write and correlate with the per-frame subsystem lines; (3) fix the root cause with a deterministic test + same-stage A/B (acceptance: patrol change rate 0), then the class gate switch (`VICTORY_UPCOPY_NO_MIRROR=1`), phase 4 S3/S4, adaptive-default review, slot eviction, final A/B and obsolete-path cleanup. GDKX resumes only after memory workstreams 1-2 are done.
+
