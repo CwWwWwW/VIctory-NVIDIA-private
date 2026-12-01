@@ -1783,3 +1783,25 @@ section 120's negative (no in-flight reset) both cheap hypotheses are now refute
   (goal revision 4). Repository: HEAD `ce4c689` before this round's commit; keep the run discipline note
   of round 122 (a control run must not follow a TDR closely) and always check the forced-send counter when
   `VICTORY_SEND_TITLE` is used.
+
+## Round 124 (2026-12-01): the up-copy check under sparse ran with the class off; the gated configuration crashes the title
+
+Worklist round 95, design section 122. Tried the up-copy check (`VICTORY_UPCOPY_CHECK=1`; in the plain
+build, `upcheck` is not feature-gated) as the oracle on the failing sparse configuration:
+`s5-sparse-upcheck-r113` was clean but its memory lines say `pre-state holders: 0` - and the source says why
+(SOURCE-CONFIRMED): `no_mirror()` is false while the check is on unless the class gate
+`VICTORY_UPCOPY_NO_MIRROR=1` is set (shadow.rs 608-618), so r113 never ran the sparse path at all. The
+dense control under the same check (`s5-dense-upcheck-r114`) has the same up-copy divergence class with
+more words (909,044 vs 644,665): the divergences are the known picked/undeclared-write class of design
+sections 83-108 in the class-off configuration, **not** sparse-specific - no new lead from that pair.
+The gated configuration (`s5-sparse-gate-r115`: sparse + check + class gate; args verified) **did not reach
+the world**: the title crashed on the start screen with unhandled `0xc0000005 at ucrtbase.dll+0xeda30
+(read 0x0), a CPU-side crash in the opt-in class-gate + check combination (not the sparse TDR), and it
+blocks the check as the sparse oracle until diagnosed.
+- Next, in order (memory-only): (1) diagnose r115's crash source-first: the upcheck sparse adapter's
+  no-CPU-side paths (upcheck.rs 535-640) against `no_mirror()`/`pre_state_bytes` - a 0x0 read is consistent
+  with a null `data()` reaching a slice/memcpy - then fix and rerun the gated sparse configuration under
+  the check; (2) the dense-shadow verifier of design section 121 remains the mainline lead for the sparse
+  TDR; (3) fix, rerun the sparse-vs-dense A/B, retry S3; (4) S4; (5) adaptive-default review, slot
+  eviction, final A/B and obsolete-path cleanup. GDKX resumes only after memory workstreams 1-2 complete.
+  Repository: HEAD `298f1a4` before this round's commit; no code change this round.
