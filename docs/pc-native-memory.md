@@ -3424,3 +3424,45 @@ The next instrument is cheap: in the check's history aggregation, group the diff
 against **every live carded shadow's span** and print copies of the same span with their `buffer` raw
 pointers. Two different resources for one span is the answer; one resource means the write really is
 lost.
+
+## 89-93. The one divergent copy: identity, pattern, plan, submission, and a readback that says the send lands
+
+Sections 80-88 followed the one copy the up-copy check reports differing after the declared-write and
+reference questions were answered (`0xafa3d0000+0x800000`, 8 MB, `DeviceLocal`, never written by
+shaders). This round closed every reading one at a time, with the check's own instruments.
+
+**89. Identity: a differing copy's span has exactly one live carded copy.** The check now groups the
+differing copies' spans against every live carded copy and prints the ones with more than one. A 120 s
+run: **0**. The description line now also prints the copy's id and the card-side resource's raw pointer:
+the send plan and the at-rest check report `id=3725, buffer=0x21b48c58520` and
+`id=3701, buffer=0x15f08f2f120` in their runs - same object on both sides. Two Shadows for one span is
+ruled out.
+
+**90. A write to that resource is visible and persists.** With `VICTORY_UPCOPY_PATTERN=<hex title
+address>` the check writes 64 KiB of 0xAB over the differing copy's card side from its own command list,
+reads it straight back, and prints it: **`got=[ab, ab, ...]`**, and the at-rest reports keep showing
+`first: card 0xabababab` for the next fourteen passes (~2.5 minutes) - GPU writes to the resource land,
+and the reads do not lie.
+
+**91. The plan records the copy on the right resource, with the right bytes in memory, and the list is
+submitted.** The plan's record now prints, for the traced copy: `dest` (the copy's card buffer),
+`source` (the plan's memory), `runs=1`, `pairs=0`, and the first sixteen bytes the plan memory holds
+at the copy's offset - `Some([0, 0, ...])` - then `history: the sync list carrying the target copy was
+submitted (dirty=1229)`.
+
+**92. Right after that list, the card side holds the zeros.** A readback issued immediately after the
+sync list's `ExecuteCommandLists` (its own list, same queue, waited for) reads the target copy's first
+sixteen bytes: **`got=[00, 00, ...]`**. The send lands. (Corresponding to the plan memory bytes of
+section 91, the CPU side's zeros.)
+
+**93. The garbage appears later.** Section 92 reads zeros at 04:54:05; the same copy's at-rest report at
+04:56:35 reads `first: card 0xaf9d9d52` (the values look like heap contents, different each pass). So
+between the send and the at-rest pass, **something writes the copy's card-side range** - and the title
+does not discard it: the replay path's `DiscardResource` now marks a carded copy's card side undefined
+(`Shadow::undefined`, `mark_discarded`), and a 120 s run recorded **0 discards** reaching a copy
+(`undefined_skipped=0`), so discard is not the writer. The remaining mechanisms are GPU writes to that
+range from a path that does not declare them (a stale descriptor or cached view of a resource whose
+address was reused, a clear/copy on a host resource reached through a title object, or an internal pass
+binding the wrong copy); the next instrument is a patrol - every at-rest pass compares the copy's first
+bytes with the last read, and when they change, the passes' and submissions' just-completed state is
+printed - so the writer is caught between two recorded instants instead of inferred.

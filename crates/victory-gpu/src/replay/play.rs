@@ -3002,6 +3002,11 @@ impl Player {
                             FirstSubresource: s[0],
                             NumSubresources: s[1],
                         });
+                        // A copy's contents are the card's business once the title discards them
+                        // (design section 94): the check stops requiring equality for it.
+                        if crate::shadow::mark_discarded(r) {
+                            tracing::debug!("a discarded buffer is a carded copy's card side (design section 94)");
+                        }
                         l.DiscardResource(r, region.as_ref().map(|r| r as *const _));
                     }
                 }

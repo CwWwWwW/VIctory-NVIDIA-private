@@ -64,6 +64,9 @@ pub(crate) struct Shadow {
     /// Whether any of the copy's bytes ever went up to the card (a send took a non-empty range): the
     /// up-copy check's history instrument (design section 83). Set where `card_dirty` takes ranges.
     sent_once: std::sync::atomic::AtomicBool,
+    /// Whether the title told the card its contents are undefined (a `DiscardResource` on the copy's
+    /// buffer, design section 94): the at-rest equality no longer holds for it.
+    undefined: std::sync::atomic::AtomicBool,
     /// Lock-free fast-path mirror of `!pending.is_empty()`, updated under `pending`'s lock.
     has_pending: std::sync::atomic::AtomicBool,
     /// With [`relay`]: how many submissions not yet copied back declared
@@ -1404,9 +1407,11 @@ static TOUCHED: Mutex<Vec<std::sync::Weak<Shadow>>> = Mutex::new(Vec::new());
 pub(crate) fn upcheck_info(shadow: &Shadow) -> String {
     let card = shadow.card.as_ref().map_or(0, |c| c.size);
     format!(
-        "{:#x}+{:#x} card={card} class={:?} written={} changes_only={} title_sends={} no_mirror={}",
+        "{:#x}+{:#x} id={} buffer={:?} card={card} class={:?} written={} changes_only={} title_sends={} no_mirror={}",
         shadow.start,
         shadow.len,
+        shadow.id,
+        windows::core::Interface::as_raw(&shadow.buffer),
         crate::residency::class_of(&shadow.buffer),
         shadow.written(),
         shadow.changes_only.load(Ordering::Relaxed),
@@ -1424,6 +1429,26 @@ pub(crate) fn history_target(shadow: &Shadow) -> bool {
             .and_then(|v| u64::from_str_radix(v.trim().trim_start_matches("0x"), 16).ok())
     });
     target.is_some_and(|at| shadow.start == at)
+}
+/// Whether the title marked the copy's card side undefined (design section 94): a `DiscardResource`
+/// from the title reaches the copy's host buffer, and its contents are the card's business then.
+pub(crate) fn undefined(shadow: &Shadow) -> bool {
+    shadow.undefined.load(Ordering::Relaxed)
+}
+
+/// The title discarded `resource`: if it is a live carded copy's card-side buffer, that copy's
+/// contents are undefined from here on (design section 94). Whether one was found.
+pub(crate) fn mark_discarded(resource: &ID3D12Resource) -> bool {
+    let raw = windows::core::Interface::as_raw(resource);
+    let live = carded_copies();
+    let mut found = false;
+    for shadow in live {
+        if windows::core::Interface::as_raw(&shadow.buffer) == raw {
+            shadow.undefined.store(true, Ordering::Relaxed);
+            found = true;
+        }
+    }
+    found
 }
 /// Whether any of the copy's bytes ever went up to the card (the up-copy check's history instrument,
 /// design section 83).
@@ -6561,6 +6586,7 @@ impl Shadow {
             unsized_asks: AtomicU64::new(0),
             written: Default::default(),
             sent_once: Default::default(),
+            undefined: Default::default(),
             id: {
                 static NEXT: AtomicU64 = AtomicU64::new(1);
                 NEXT.fetch_add(1, Ordering::Relaxed)

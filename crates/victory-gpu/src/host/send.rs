@@ -583,6 +583,26 @@ impl Own {
         let dest = D3D12_RESOURCE_STATE_COPY_DEST;
         let (mut first, mut last) = (Vec::new(), Vec::new());
         for ((shadow, _), copy) in dirty.iter().zip(&self.copies) {
+            if crate::shadow::history_target(shadow) {
+                // What the plan memory holds at the offset the copy will read (design section 92):
+                // the bytes must be there by the time the list executes.
+                let plan_first = copy.runs.first().map(|&(_, from, n)| {
+                    let span = n.min(16);
+                    // SAFETY: the plan's own mapping, and `from + span` is inside what it holds.
+                    unsafe { std::slice::from_raw_parts((self.memory.data + from as usize) as *const u8, span) }.to_vec()
+                });
+                tracing::info!(
+                    copy = shadow.id(),
+                    dest = format_args!("{:?}", windows::core::Interface::as_raw(&shadow.buffer)),
+                    source = format_args!("{:?}", windows::core::Interface::as_raw(source)),
+                    runs = copy.runs.len(),
+                    pairs = copy.pairs.1,
+                    copies = self.copies.len(),
+                    dirty = dirty.len(),
+                    plan_first = format_args!("{:?}", plan_first),
+                    "history: the send plan records a copy (design section 91/92)"
+                );
+            }
             for &(a, from, n) in &copy.runs {
                 // SAFETY: the caller's; live buffers, ranges inside them.
                 unsafe { list.CopyBufferRegion(&shadow.buffer, a as u64, source, from, n as u64) };

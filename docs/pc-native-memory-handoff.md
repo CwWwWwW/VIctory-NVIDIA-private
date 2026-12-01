@@ -986,11 +986,29 @@ has its fallback (design section 22), and the decisions replay in unit tests wit
   copies' spans against every live carded shadow's span and print copies with their `buffer` raw
   pointers - two resources for one span is the answer; one resource means the write is really lost.
   Suite 964/0/59.
-- Next, in order: (1) the duplicate-span/identity check above (raw `buffer` pointers for one span), then
-  the fix it points at (one Shadow per span, or the stale one dropped); then split the class gate into
-  its own switch (`VICTORY_UPCOPY_NO_MIRROR=1`) so a sparse-capable check can watch the sparse path;
-  (2) watch the adaptive default under a quiet machine and a heavy world (it is the first default that
-  reads the card's own budget); (3) a slot-eviction design for the 17.7 thousand held copies (the
-  existing opt-in eviction evicted nothing on this title - its conditions never held - the census's
-  per-class count is the figure to move); (4) same-stage comparisons, failure counting and small
-  revertible commits; no default is left on this laptop's numbers alone.
+- Round 87 (2026-12-02): the one divergent copy closed down to a single question (design sections
+  89-93). 89: a differing copy's span has exactly **one** live carded copy (identity check: 0 duplicates;
+  the check's line now prints copy id and the card resource's raw pointer - plan record and at-rest
+  check agree on both). 90: a 64 KiB 0xAB pattern written by the check into that copy's card side reads
+  back and persists over fourteen at-rest passes - writes to the resource are visible and durable.
+  91: the send plan records the copy on the right resource (`dest` = the copy's card buffer), with the
+  right bytes in plan memory (16 zeros), and the sync list carrying it is submitted. 92: a readback
+  issued right after that list reads **zeros** - the send lands. 93: at-rest passes minutes later read
+  garbage (`first: card 0xaf9d9d52`, different each pass), so **something writes the card-side range
+  after the send**; the title's `DiscardResource` path now marks a carded copy's card side undefined
+  (`Shadow::undefined`, `mark_discarded`) and a 120 s run recorded **0 discards** reaching a copy, so
+  discard is not the writer. Next instrument: a patrol - each at-rest pass compares the copy's first
+  bytes with the last read and, when they change, prints the just-completed submissions' state - so the
+  writer is caught between two recorded instants. Suite 964/0/59.
+- Next, in order: (1) the patrol instrument above for the post-send writer of the one copy, then the fix
+  it points at (a stale descriptor/cached view of a reused address, a clear/copy on the host resource,
+  or an internal pass binding the wrong copy); then split the class gate into its own switch
+  (`VICTORY_UPCOPY_NO_MIRROR=1`) so a sparse-capable check can watch the sparse path; (2) the GDKX
+  reference work the goal now names (extract the E: package into a workspace outside it, then the P0
+  items of the GDK document: XG layout oracle tests, shader corpus factory, header calibration of
+  error codes/structures/enums/slots, GUID/constant regression fixtures); (3) watch the adaptive default
+  under a quiet machine and a heavy world (it is the first default that reads the card's own budget);
+  (4) a slot-eviction design for the 17.7 thousand held copies (the existing opt-in eviction evicted
+  nothing on this title - its conditions never held - the census's per-class count is the figure to
+  move); (5) same-stage comparisons, failure counting and small revertible commits; no default is left
+  on this laptop's numbers alone.

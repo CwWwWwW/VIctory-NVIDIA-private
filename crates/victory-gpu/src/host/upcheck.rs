@@ -497,7 +497,7 @@ fn look_for_stale() {
 }
 
 /// Sends `list` (recorded by `f`) and waits for it.
-fn run(host: &Host, f: impl FnOnce(&ID3D12GraphicsCommandList)) -> Option<()> {
+pub(super) fn run(host: &Host, f: impl FnOnce(&ID3D12GraphicsCommandList)) -> Option<()> {
     let (allocator, list) = host.make_prelude()?;
     // SAFETY: objects of our own, waited for before they go.
     unsafe {
@@ -531,7 +531,8 @@ fn look(host: &Host) -> Option<u64> {
     let pass = pass(host)?;
     // (copy, offset, bytes)
     let mut pieces: Vec<(std::sync::Arc<Shadow>, usize, usize)> = Vec::new();
-    let (mut dense, mut sparse, mut no_cpu, mut dirty_skipped, mut written_skipped) = (0u64, 0u64, 0u64, 0u64, 0u64);
+    let (mut dense, mut sparse, mut no_cpu, mut dirty_skipped, mut written_skipped, mut undefined_skipped) =
+        (0u64, 0u64, 0u64, 0u64, 0u64, 0u64);
     for shadow in &copies {
         // The at-rest equality "card side = CPU side" is only the invariant for a copy whose shaders
         // were never declared to write it: once they were, the card's bytes are the merge's business
@@ -539,6 +540,11 @@ fn look(host: &Host) -> Option<u64> {
         // 84). Comparing them made 95% of the old report.
         if shadow.written() {
             written_skipped += 1;
+            continue;
+        }
+        // The title marked its contents undefined (a discard): equality is not the invariant then.
+        if crate::shadow::undefined(shadow) {
+            undefined_skipped += 1;
             continue;
         }
         // What has not gone up yet differs rightly.
@@ -581,6 +587,7 @@ fn look(host: &Host) -> Option<u64> {
         sparse,
         no_cpu,
         written_skipped,
+        undefined_skipped,
         dirty_skipped,
         "up-copy check: the look's pieces before the empty return (design section 78)"
     );
@@ -708,6 +715,41 @@ fn look(host: &Host) -> Option<u64> {
         unwritten,
         "up-copy check at rest: the differing copies' history (design section 83)"
     );
+    // Identity (design section 89): more than one live carded copy of a differing copy's span is the
+    // question - if two exist with two card-side resources, the check may be looking at the one the
+    // draws and sends do not use.
+    {
+        let live = crate::shadow::carded_copies();
+        let mut by_span: BTreeMap<(u64, u64), Vec<(u64, u64, u64)>> = BTreeMap::new();
+        for shadow in &live {
+            // SAFETY: a live resource's GPU virtual address (a query).
+            let at = unsafe { shadow.buffer.GetGPUVirtualAddress() };
+            by_span
+                .entry(shadow.span())
+                .or_default()
+                .push((shadow.id(), at, crate::shadow::card_size(shadow).unwrap_or(0)));
+        }
+        let mut duplicated = 0u64;
+        for d in &differs {
+            if let Some(same) = by_span.get(&d.shadow.span())
+                && same.len() > 1
+                && same.iter().any(|&(id, ..)| id == d.shadow.id())
+            {
+                duplicated += 1;
+                if duplicated <= 8 {
+                    tracing::warn!(
+                        span = format_args!("{:#x}+{:#x}", d.shadow.span().0, d.shadow.span().1),
+                        copies = same.len(),
+                        at = format_args!("{:x?}", same.iter().map(|&(id, at, size)| (id, at, size)).collect::<Vec<_>>()),
+                        "up-copy check: a differing copy's span has more than one live carded copy (design section 89)"
+                    );
+                }
+            }
+        }
+        if duplicated > 0 {
+            tracing::warn!(duplicated, "up-copy check at rest: differing copies whose span has more than one live carded copy (design section 89)");
+        }
+    }
     // What the differing copies are, up to a few, for the next question (design section 84).
     let mut sample: Vec<String> = Vec::new();
     let mut sampled: BTreeMap<u64, ()> = BTreeMap::new();
@@ -727,6 +769,34 @@ fn look(host: &Host) -> Option<u64> {
     );
     if differs.is_empty() {
         return Some(0);
+    }
+    // Experiment (design section 90): can a write to the copy's card side be seen at all? With
+    // VICTORY_UPCOPY_PATTERN=<hex title address> the first differing copy at that address gets 64 KiB
+    // of 0xAB written over its card side, read straight back, and printed.
+    if let Ok(target) = std::env::var("VICTORY_UPCOPY_PATTERN")
+        && let Some(d) = differs
+            .iter()
+            .find(|d| d.shadow.span().0 == u64::from_str_radix(target.trim().trim_start_matches("0x"), 16).unwrap_or(u64::MAX))
+    {
+        let (upload, upd) = host.shared_buffer(PIECE as u64)?;
+        let (back, backd) = host.shared_buffer(PIECE as u64)?;
+        // SAFETY: both mappings hold PIECE bytes; the card buffer holds the copy's `len`.
+        unsafe {
+            std::ptr::write_bytes(upd, 0xab, PIECE);
+            std::ptr::write_bytes(backd, 0, PIECE);
+            run(host, |list| {
+                list.CopyBufferRegion(&d.shadow.buffer, 0, &upload, 0, PIECE as u64);
+            })?;
+            run(host, |list| {
+                list.CopyBufferRegion(&back, 0, &d.shadow.buffer, 0, PIECE as u64);
+            })?;
+            let first = std::slice::from_raw_parts(backd, 16);
+            tracing::warn!(
+                at = format_args!("{:#x}", d.shadow.span().0),
+                got = format_args!("{:02x?}", first),
+                "up-copy check: a 0xAB pattern written to the copy's card side and read back (design section 90)"
+            );
+        }
     }
     // Per copy, what stands where, of a few pieces.
     const SHOWN: usize = 64;
@@ -1505,5 +1575,29 @@ pub(crate) fn check_overlap(new: &std::sync::Arc<crate::shadow::Shadow>) {
         overlaps = overlap.len(),
         first = format_args!("{:#x}+{:#x} at {:#x}+{:#x}", overlap[0].2 .0, overlap[0].2 .1, overlap[0].0, overlap[0].1),
         "up-copy check: a carded copy's buffer overlaps another live copy's (design section 81/82)"
+    );
+}
+
+/// After a submission's sync list has run: the target copy's card side, read back at once (design
+/// section 93's experiment). The first sixteen bytes as the card holds them right after the send.
+pub(super) fn readback_after_send(host: &Host, shadow: &std::sync::Arc<crate::shadow::Shadow>) {
+    let Some((back, backd)) = host.shared_buffer(64) else { return };
+    // SAFETY: the mapping holds 64 bytes.
+    unsafe { std::ptr::write_bytes(backd, 0xcd, 64) };
+    let ran = run(host, |list| {
+        // SAFETY: live buffers, the range inside the copy's buffer.
+        unsafe { list.CopyBufferRegion(&back, 0, &shadow.buffer, 0, 64) };
+    });
+    if ran.is_none() {
+        tracing::warn!("history: the readback after the send could not be made");
+        return;
+    }
+    // SAFETY: the mapping; the copy has run.
+    let first = unsafe { std::slice::from_raw_parts(backd, 16) };
+    tracing::warn!(
+        copy = shadow.id(),
+        at = format_args!("{:#x}", shadow.span().0),
+        got = format_args!("{:02x?}", first),
+        "history: the target copy's card side right after the sync list (design section 93)"
     );
 }

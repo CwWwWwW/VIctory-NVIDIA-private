@@ -7289,8 +7289,18 @@ impl Host {
                     if let Some(own) = &own {
                         own.copied();
                     }
+                    let carries_target = dirty.iter().any(|(shadow, _)| crate::shadow::history_target(shadow));
                     before_send(&self.queue);
                     self.queue.ExecuteCommandLists(&[Some(list.cast()?)]);
+                    if carries_target {
+                        tracing::info!(
+                            dirty = dirty.len(),
+                            "history: the sync list carrying the target copy was submitted (design section 92)"
+                        );
+                        if let Some((shadow, _)) = dirty.iter().find(|(shadow, _)| crate::shadow::history_target(shadow)) {
+                            upcheck::readback_after_send(self, shadow);
+                        }
+                    }
                     Ok(())
                 })()
             };
