@@ -310,6 +310,9 @@ pub(crate) fn declare(runs: &[&HostList]) -> Ranges {
 /// The compare found a piece changed (it begins at offset `at` of `copy`)
 /// where it only looked: something wrote it through a view nobody declared.
 pub(crate) fn found(copy: &Arc<Shadow>, at: usize) {
+    // Cost instrument (design section 109): how much the compare actually finds changed, against the
+    // whole spans `declare` sends - the figure a changed-ranges-only declaration would work with.
+    CHANGED.fetch_add(1, Relaxed);
     let mut state = STATE.lock().unwrap_or_else(|e| e.into_inner());
     if state.get_or_insert_with(State::default).found.insert(copy.id()) {
         let (start, len) = copy.span();
@@ -323,17 +326,21 @@ pub(crate) fn found(copy: &Arc<Shadow>, at: usize) {
 /// Since the last frame-rate line: bytes declared, and bytes looked at.
 static COUNTS: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
 
+/// Changed pieces the compare reported since the last frame-rate line (design section 109).
+static CHANGED: AtomicU64 = AtomicU64::new(0);
+
 /// For the frame-rate line.
 pub(crate) fn log(frames: f64) {
     if !on() {
         return;
     }
     let [declared, looked] = [0, 1].map(|i| COUNTS[i].swap(0, Relaxed) as f64 / frames / (1 << 20) as f64);
+    let changed = CHANGED.swap(0, Relaxed) as f64 / frames;
     let state = STATE.lock().unwrap_or_else(|e| e.into_inner());
     let (shown, found) = state.as_ref().map_or((0, 0), |s| (s.shown.len(), s.found.len()));
     tracing::info!(
         "views picked from the heap, per frame (VICTORY_PICKED_WRITES=1): {declared:.1} MB declared for them, {looked:.1} MB \
-         looked at in turn; unordered views of {shown} buffers on the card, {found} of them found written"
+         looked at in turn, {changed:.1} pieces found changed; unordered views of {shown} buffers on the card, {found} of them found written"
     );
 }
 
