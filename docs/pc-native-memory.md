@@ -3394,3 +3394,33 @@ Independent of that answer, `uav_buffer_now`'s fresh buffer is uninitialized and
 **can be read before its first send** (that is exactly this state): the fix for the invariant is to zero
 it on the card when it is made (a clear or a small upload copy, since it is not CPU-mapped) or to send
 the copy's own bytes at creation - both are cheap to gate behind a switch and A/B on this check's line.
+
+## 88. The creation-time send does not fix it, and neither does the fallback path: the send and the check may be looking at two different copies of the same span
+
+Section 87 left two readings for the one divergent copy: the send's destination differs from where the
+check reads, or something writes the buffer after the send. This round tested the two transfer paths and
+the creation-time invariant.
+
+**A creation-time send.** `first_send` was added (behind nothing: it ran on every two-sided carded
+buffer): when a buffer's card side is made, the mirror is filled from title memory there (fault-safe,
+as a refresh reads it) and the whole copy is marked to go up with the next submission - the invariant
+"the card side is never read before what it holds went up". With the per-copy trace its effect is
+visible: the copy's send now happens **at creation** (two sends of the whole 8 MB, both reading zeros,
+at 04:15:16 and 04:15:22, right after the copy was made). **The at-rest check still reports the same
+copy** afterwards (365,803 words in 29 pieces at frame 1166, one 8 MB `DeviceLocal` unwritten copy,
+`sent=1`). The experiment is reverted.
+
+**The fallback path.** With `VICTORY_SEND_OWN=0` (no own-plan: the card side is brought up by a
+snapshot upload buffer and direct `CopyBufferRegion`, not by the plan's moves), the result is the same
+in kind: exactly one 8 MB `DeviceLocal`, unwritten, sent-once copy still differs (476,931 words in 34
+pieces, at a different title address this run - the address depends on the run's allocation order).
+
+**What that leaves.** The send demonstrably copies the copy's bytes (zeros) to `shadow.buffer` on the
+card - the code passes that resource to `CopyBufferRegion`/`snapshot_private_ranges` - and the check
+demonstrably reads the same field. That the bytes are not there afterwards points away from the transfer
+and at **identity**: two `Shadow` objects for the same title span - one that the draws and sends use,
+one that the check's `CARDED` list keeps alive - with the check looking at the one that never gets sent.
+The next instrument is cheap: in the check's history aggregation, group the differing copies' spans
+against **every live carded shadow's span** and print copies of the same span with their `buffer` raw
+pointers. Two different resources for one span is the answer; one resource means the write really is
+lost.

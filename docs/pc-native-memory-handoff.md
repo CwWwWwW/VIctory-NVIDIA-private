@@ -972,12 +972,25 @@ has its fallback (design section 22), and the decisions replay in unit tests wit
   send: zero it on the card at creation (a clear or a small upload copy, it is not CPU-mapped) or send
   the copy's bytes at creation, behind a switch, A/B on the check's line. Suite 964/0/59 (card_steps
   parallel-load flake once, green on rerun).
-- Next, in order: (1) the two-address comparison (cached `Shadow::gpu` vs
-  `buffer.GetGPUVirtualAddress()`) in the history and send traces, then the fix it points at; and the
-  zero-on-the-card or first-send-at-creation invariant for `uav_buffer_now` buffers (switch, A/B); then
-  split the class gate into its own switch (`VICTORY_UPCOPY_NO_MIRROR=1`) so a sparse-capable check can
-  watch the sparse path; (2) watch the adaptive default under a quiet machine and a heavy world (it is
-  the first default that reads the card's own budget); (3) a slot-eviction design for the 17.7 thousand
-  held copies (the existing opt-in eviction evicted nothing on this title - its conditions never held -
-  the census's per-class count is the figure to move); (4) same-stage comparisons, failure counting and
-  small revertible commits; no default is left on this laptop's numbers alone.
+- Round 86 (2026-12-02): the creation-time send does not fix it, and neither does the fallback path
+  (design section 88). `first_send` (on every two-sided carded buffer: fill the mirror from title
+  memory at creation and mark the whole copy to go up) makes the copy's send happen **at creation**
+  (trace: two sends of 8 MB zeros at 04:15:16/22, right after creation) - and the at-rest check still
+  reports the same copy (365,803 words in 29 pieces, one 8 MB `DeviceLocal` unwritten copy, `sent=1`);
+  reverted. With `VICTORY_SEND_OWN=0` (no own-plan: snapshot upload + direct `CopyBufferRegion`) the
+  result is the same in kind (exactly one 8 MB `DeviceLocal` unwritten sent-once copy still differs,
+  476,931 words in 34 pieces, at a different title address - run-dependent allocation order). Since the
+  code passes `shadow.buffer` to the copy and the check reads the same field, the bytes not being there
+  points away from the transfer and at **identity**: two `Shadow` objects for one title span - one the
+  draws/sends use, one the check's `CARDED` list keeps alive. Next instrument: group the differing
+  copies' spans against every live carded shadow's span and print copies with their `buffer` raw
+  pointers - two resources for one span is the answer; one resource means the write is really lost.
+  Suite 964/0/59.
+- Next, in order: (1) the duplicate-span/identity check above (raw `buffer` pointers for one span), then
+  the fix it points at (one Shadow per span, or the stale one dropped); then split the class gate into
+  its own switch (`VICTORY_UPCOPY_NO_MIRROR=1`) so a sparse-capable check can watch the sparse path;
+  (2) watch the adaptive default under a quiet machine and a heavy world (it is the first default that
+  reads the card's own budget); (3) a slot-eviction design for the 17.7 thousand held copies (the
+  existing opt-in eviction evicted nothing on this title - its conditions never held - the census's
+  per-class count is the figure to move); (4) same-stage comparisons, failure counting and small
+  revertible commits; no default is left on this laptop's numbers alone.
