@@ -497,7 +497,15 @@ pub(crate) fn mirror_line() -> String {
         pre_state_stats()[1] >> 20,
         pre_state_stats()[2],
         pre_state_stats()[3],
-    )
+    ) + &if sparse_decl_check() {
+        let d = sparse_decl_stats();
+        format!(
+            "; sparse declarations (VICTORY_SPARSE_DECL_CHECK): {} declaration passes, {} pieces already there, {} of them in an earlier flight's range, {} of those whose bytes were not title memory's ({} bytes), {} declarations under a flight's in-flight write",
+            d[0], d[1], d[2], d[3], d[4], d[5]
+        )
+    } else {
+        String::new()
+    }
 }
 
 /// Bytes the arena's file has allocated on disk (an NTFS non-sparse file keeps its clusters whether
@@ -715,6 +723,58 @@ fn note_pre_state_miss(shadow: &Shadow, at: usize, n: usize, which: &str) {
     }
 }
 
+/// Declarations over flights in the air (`VICTORY_SPARSE_DECL_CHECK=1`; design section 148): a
+/// sparse copy's declaration used to fill its pieces from title memory even for ranges an earlier
+/// flight had declared and not landed, replacing that flight's merge reference with the title's
+/// bytes. The counters say whether the path is walked: declaration passes seen, pieces a declaration
+/// covered that the holder already had, of those the pieces that lie in an **earlier** flight's
+/// range (this submission's own declared ranges are pending too and are subtracted), the pieces
+/// whose bytes differed from title memory (the reference the old refill replaced), the bytes that
+/// differed, and declarations whose range lies under a flight's in-flight write (its own or an
+/// earlier one's: where the pre-fix refill ran at all).
+static DECL_CHECK: [AtomicU64; 6] = [const { AtomicU64::new(0) }; 6];
+
+/// Whether the declaration-over-flight counts are taken, and their pieces compared with title
+/// memory (`VICTORY_SPARSE_DECL_CHECK=1`; off by default: the comparison is not free).
+fn sparse_decl_check() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    #[cfg(test)]
+    if DECL_CHECK_FOR_TEST.load(Ordering::Relaxed) {
+        return true;
+    }
+    *ON.get_or_init(|| std::env::var_os("VICTORY_SPARSE_DECL_CHECK").is_some_and(|v| v == "1"))
+}
+
+/// A test takes the counts without an environment (the switch is read once, and tests run in
+/// parallel: the counters are deltas, so another test's figures cannot pass a test that takes none).
+#[cfg(test)]
+static DECL_CHECK_FOR_TEST: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Whether a declaration refills the pieces the holder already had from title memory
+/// (`VICTORY_SPARSE_DECL_REFILL=1`): the behavior before design section 148, kept as the control arm
+/// for its A/B. Off by default: that fill replaces the merge reference of a flight in the air.
+fn sparse_decl_refill() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_SPARSE_DECL_REFILL").is_some_and(|v| v == "1"))
+}
+
+#[cfg(test)]
+pub(crate) fn sparse_decl_check_for_test(on: bool) {
+    DECL_CHECK_FOR_TEST.store(on, Ordering::Relaxed);
+}
+
+/// The declaration-over-flight counts, for the memory line and the tests.
+pub(crate) fn sparse_decl_stats() -> [u64; 6] {
+    [
+        DECL_CHECK[0].load(Ordering::Relaxed),
+        DECL_CHECK[1].load(Ordering::Relaxed),
+        DECL_CHECK[2].load(Ordering::Relaxed),
+        DECL_CHECK[3].load(Ordering::Relaxed),
+        DECL_CHECK[4].load(Ordering::Relaxed),
+        DECL_CHECK[5].load(Ordering::Relaxed),
+    ]
+}
+
 /// The class's figures for one line: promotions, bytes promoted, copies still with no CPU side,
 /// their bytes.
 pub(crate) fn promotion_stats() -> [u64; 4] {
@@ -836,6 +896,12 @@ impl Sparse {
     /// The piece that holds offset `at`.
     fn index(&self, at: usize) -> usize {
         pieces_of(self.start as usize, at, at + 1).start
+    }
+
+    /// Whether the piece holding `at` exists (the holder has bytes there).
+    fn has(&self, at: usize) -> bool {
+        let index = self.index(at);
+        self.pieces.lock().unwrap_or_else(|e| e.into_inner()).contains_key(&index)
     }
 
     /// Makes every piece holding `[at, at + n)` exist. False when the arena refused one.
@@ -1021,6 +1087,14 @@ impl PreState {
     /// Whether the copy has no CPU side yet (neither dense nor sparse).
     fn is_none(&self) -> bool {
         self.base().is_null() && self.sparse.get().is_none()
+    }
+
+    /// Whether the holder has bytes at offset `at` now: the dense side, or the sparse piece.
+    fn has_bytes(&self, at: usize) -> bool {
+        if !self.base().is_null() {
+            return true;
+        }
+        self.sparse.get().is_some_and(|sparse| sparse.has(at))
     }
 
     /// Whether the sparse holder is the one.
@@ -8403,25 +8477,123 @@ impl Shadow {
         self.ensure_declared(declared)
     }
 
-    /// The sparse holder's pieces that the declared title ranges cover, made and filled from title
-    /// memory: the refresh before a declaration has taken title memory as the copy's bytes, and the
-    /// sends that follow fill the same pieces with the bytes the card receives.
+    /// The sparse holder's pieces that the declared title ranges cover: a piece the holder does not
+    /// have is made and filled from title memory (the card has received nothing for it yet); a piece
+    /// it **already has is left as it is** (design section 148).
+    ///
+    /// The piece a range already had is the merge reference of the flight that declared that range
+    /// last, and a declaration for a new flight may arrive while that one is still in the air
+    /// (`Shadow::pending`). Filling it from title memory would replace the card's pre-state for the
+    /// flight in the air with the title's bytes; the dense holder has no such refill and its refresh
+    /// leaves the ranges of flights in the air alone (`Shadow::update_ranges`). The title's bytes
+    /// reach the card through the refresh's send, which reads title memory itself, and the refresh
+    /// fills the pieces of the free ranges it saw.
     fn ensure_declared(&self, declared: &[(usize, usize)]) -> bool {
         if !self.pre_state.is_sparse() {
             return true;
         }
         let (start, end) = (self.start as usize, (self.start + self.len) as usize);
+        let check = sparse_decl_check();
+        // The parts of ranges a **flight in the air** has declared and not landed that this
+        // declaration does not itself declare: the pieces there are that flight's merge reference,
+        // and the pre-fix refill replaced them from title memory (design section 148).
+        let pending: Vec<(usize, usize)> = if self.has_pending.load(Ordering::Acquire) {
+            self.pending.lock().unwrap_or_else(|e| e.into_inner()).clone()
+        } else {
+            Vec::new()
+        };
+        let mut earlier: Vec<(usize, usize)> = Vec::new();
+        if !pending.is_empty() {
+            let mut own: Vec<(usize, usize)> =
+                declared.iter().map(|&(a, b)| (a.max(start), b.min(end))).filter(|&(a, b)| a < b).collect();
+            own.sort_unstable();
+            let mut merged: Vec<(usize, usize)> = Vec::new();
+            for (a, b) in own {
+                match merged.last_mut() {
+                    Some(last) if a <= last.1 => last.1 = last.1.max(b),
+                    _ => merged.push((a, b)),
+                }
+            }
+            for &(pa, pb) in &pending {
+                let mut at = pa;
+                for &(oa, ob) in &merged {
+                    if ob <= at {
+                        continue;
+                    }
+                    if oa >= pb {
+                        break;
+                    }
+                    if oa > at {
+                        earlier.push((at, oa.min(pb)));
+                    }
+                    at = at.max(ob);
+                    if at >= pb {
+                        break;
+                    }
+                }
+                if at < pb {
+                    earlier.push((at, pb));
+                }
+            }
+        }
+        if check {
+            DECL_CHECK[0].fetch_add(1, Ordering::Relaxed);
+        }
+        thread_local! {
+            /// A piece's title-memory bytes, for the declaration check's comparison.
+            static TITLE_BYTES: std::cell::RefCell<Vec<u8>> = const { std::cell::RefCell::new(Vec::new()) };
+        }
         for &(a, b) in declared {
             let (from, to) = (a.max(start), b.min(end));
             if from >= to {
                 continue;
             }
             let (at, n) = (from - start, to - from);
-            if !self.pre_state.ensure(at, n) {
-                return false;
+            if check && pending.iter().any(|&(pa, pb)| pa < to && from < pb) {
+                DECL_CHECK[5].fetch_add(1, Ordering::Relaxed);
             }
             for index in pieces_of(start, at, at + n) {
                 let (lo, hi) = piece_at(start, self.len as usize, index);
+                let had = self.pre_state.has_bytes(lo);
+                if !self.pre_state.ensure(lo, hi - lo) {
+                    return false;
+                }
+                if had {
+                    let in_earlier = earlier.iter().any(|&(ea, eb)| ea < start + hi && start + lo < eb);
+                    if check {
+                        DECL_CHECK[1].fetch_add(1, Ordering::Relaxed);
+                        if in_earlier {
+                            DECL_CHECK[2].fetch_add(1, Ordering::Relaxed);
+                            let Some(ptr) = self.pre_state.ptr(lo) else {
+                                return false;
+                            };
+                            TITLE_BYTES.with_borrow_mut(|title| {
+                                title.resize(hi - lo, 0);
+                                // (A page of title memory that is not there is left out, as the
+                                // refresh reads such pages as zeros and the compare never sees them.)
+                                if !crate::host::read_into((start + lo) as *const u8, title) {
+                                    return;
+                                }
+                                // SAFETY: the piece's mapping is `hi - lo` bytes (the holder has
+                                // the piece), and the comparison writes neither side.
+                                let piece = unsafe { std::slice::from_raw_parts(ptr.cast_const(), hi - lo) };
+                                let differed = piece.iter().zip(title.iter()).filter(|(a, b)| a != b).count();
+                                if differed > 0 {
+                                    DECL_CHECK[3].fetch_add(1, Ordering::Relaxed);
+                                    DECL_CHECK[4].fetch_add(differed as u64, Ordering::Relaxed);
+                                }
+                            });
+                        }
+                    }
+                    // A piece in an earlier flight's range is that flight's merge reference: it is
+                    // left alone. Every other piece is filled from title memory as before - the send
+                    // that follows puts title memory's bytes on the card, and the reference must be
+                    // what the card receives. (VICTORY_SPARSE_DECL_REFILL=1 is the pre-fix control
+                    // arm and refills even those.)
+                    if in_earlier && !sparse_decl_refill() {
+                        continue;
+                    }
+                }
                 let Some(ptr) = self.pre_state.ptr(lo) else {
                     return false;
                 };
@@ -12099,6 +12271,70 @@ mod no_mirror_tests {
         assert_eq!(
             shadow.pre_state.bytes_mut(2 * piece + 10, 10).expect("the second piece exists"),
             &title[2 * piece + 10..2 * piece + 20]
+        );
+    }
+
+    /// A declaration that arrives while an earlier flight still holds the range must not overwrite
+    /// the piece that is that flight's merge reference (design section 148): only a piece the holder
+    /// did not have is made and filled from title memory.
+    #[test]
+    fn a_declaration_keeps_the_piece_a_flight_in_the_air_is_compared_against() {
+        super::sparse_pre_state_for_test();
+        let piece = super::PIECE;
+        let mut title = vec![0u8; 2 * piece];
+        for (i, byte) in title.iter_mut().enumerate() {
+            *byte = (i % 251) as u8;
+        }
+        let start = title.as_ptr() as u64;
+        let shadow = Shadow::unbacked_lazy(start, title.len() as u64);
+        let (a, b) = (start as usize + 100, start as usize + 400);
+        assert!(shadow.declare_pre_state(&[(a, b)]));
+        // A declaration with no flight in the air refills the piece from title memory as before:
+        // the send that follows puts those very bytes on the card, so they are the pre-state.
+        for byte in &mut title[100..400] {
+            *byte ^= 0x55;
+        }
+        assert!(shadow.declare_pre_state(&[(a, b)]));
+        let refreshed: Vec<u8> = shadow.pre_state.bytes(100, 16).expect("the declared piece").to_vec();
+        assert_eq!(refreshed, &title[100..116], "an ordinary declaration still takes title memory's bytes");
+        let kept_later: Vec<u8> = shadow.pre_state.bytes(410, 10).expect("the same piece").to_vec();
+        // The title writes the range while an earlier flight that declared it is still in the air:
+        // the piece is that flight's reference and must keep the bytes it was sent.
+        for byte in &mut title[100..500] {
+            *byte ^= 0xFF;
+        }
+        shadow.writing(a, b);
+        assert!(shadow.pending_covers(a, b - a), "the flight's range is in the air");
+        // (Overlapping the flight's range, as a next submission's declaration of the same copy can.)
+        let later = (a + 250, b + 100);
+        super::sparse_decl_check_for_test(true);
+        let seen = super::sparse_decl_stats();
+        assert!(shadow.declare_pre_state(&[later]), "the later declaration is made");
+        let now = super::sparse_decl_stats();
+        super::sparse_decl_check_for_test(false);
+        assert_eq!(
+            shadow.pre_state.bytes(100, 16).expect("the piece stays").to_vec(),
+            refreshed,
+            "the flight in the air keeps its reference: the declaration did not fill it from title memory"
+        );
+        assert_eq!(
+            shadow.pre_state.bytes(410, 10).expect("the later range's piece stays"),
+            &kept_later[..],
+            "the same piece is kept for a later declaration too"
+        );
+        assert!(now[0] > seen[0], "the declaration was looked at");
+        assert!(now[1] > seen[1], "the piece it covered was already there");
+        assert!(now[2] > seen[2], "the piece lies in an earlier flight's range");
+        assert!(now[3] > seen[3], "its bytes were not title memory's: the old refill would have replaced them");
+        assert!(now[4] > seen[4], "the bytes that would have been replaced are counted");
+        assert!(now[5] > seen[5], "the declaration overlapped the earlier flight");
+        // A piece the holder did not have is still made and filled from title memory.
+        let (c, d) = (start as usize + piece + 10, start as usize + piece + 20);
+        assert!(shadow.declare_pre_state(&[(c, d)]));
+        assert_eq!(
+            shadow.pre_state.bytes(piece + 10, 10).expect("the new piece"),
+            &title[piece + 10..piece + 20],
+            "a new piece takes title memory's bytes"
         );
     }
 }
