@@ -502,3 +502,16 @@ Verification (EXPERIMENTALLY-VERIFIED + SOURCE-CONFIRMED):
 Next: audit `crate::picked` against this copy's swept UAV ranges - does it fetch/merge them (the design's answer for dynamically indexed writes), or is the up-copy report a false positive needing a picked-class exemption? Then fix the picked path or the exemption with a deterministic test + same-stage A/B. Recorded in design section 105.
 
 Next, in order (memory-only): (1) the picked audit and its fix; (2) same-stage A/B confirming the target's at-rest report is consistent with its class; (3) class gate switch (`VICTORY_UPCOPY_NO_MIRROR=1`), phase 4 S3/S4, adaptive-default review, slot eviction, final A/B and obsolete-path cleanup. GDKX resumes only after memory workstreams 1-2 are done.
+
+## 2026-12-01, round 79: the divergent copy is a picked-written buffer - VICTORY_PICKED_WRITES=1 finds and declares it
+
+Recovered state: branch `feat/pc-native-memory` at `eb8c1a8` (clean). Priority: memory workstreams 1-2 before GDKX. Selected item: audit `crate::picked` against the target's swept UAV ranges (handoff Round 107 next step).
+
+Source audit (SOURCE-CONFIRMED): `picked.rs` documents exactly this class - buffers shaders write through heap views picked by a computed index; title memory never sees those bytes, and the mechanism (off by default, `VICTORY_PICKED_WRITES`) declares what the card's compare finds changed so refreshes stop clobbering it, and optionally lands it (`=2`).
+
+Experiment (EXPERIMENTALLY-VERIFIED): title run `run-patrol11-r79` (120 s; CHECK=1, HISTORY_START=0xafa3d0000, PATROL=1, FRAMES=0, **VICTORY_PICKED_WRITES=1**; logs `C:\work\run-r282.log`, `run-patrol11-r79.err.log`):
+- the picked module names the target: `a buffer is written through views picked from the heap: 0xafa3d0000+0x800000 (first seen at +0x30000)` - declared from then on;
+- per-frame scale: **345.8 MB declared for picked views per frame**, 22.9-25.6 MB looked at in turn, 582 buffers with unordered heap views, **45 found written** (target among them);
+- world_reached=True, failure_lines=0, no device removals, no leftover process; at-rest patrol 10 changes / 15 observations with title_changed=0 (title memory stays stale by design in stage 1).
+
+So the long-chased divergence is the picked class, not a defect of the copy/send/compare mainline: the checker simply does not know the class yet. Next: (1) clean same-stage A/B of the picked default (off vs 1 vs 2) with no diagnostics - world reached, failure lines, fps, memory; (2) if correct and affordable, flip the default ON per the universality rule and teach the up-copy check the picked class; (3) class gate switch + phase 4 S3/S4. Recorded in design section 106.

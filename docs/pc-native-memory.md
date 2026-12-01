@@ -3844,3 +3844,34 @@ CPU could read it - a real defect; if it covers it, the at-rest report is a fals
 checker must learn the picked class. The next round audits `crate::picked` (`draw.rs:1812`,
 `picked.rs`) against this copy's ranges and then fixes the picked path or the exemption, with a
 deterministic test and a same-stage A/B.
+
+## 106. The divergent copy is a picked-written buffer: `VICTORY_PICKED_WRITES=1` finds it and declares it
+
+Round 79 tested the picked-writes mechanism against section 105's finding. With
+`VICTORY_PICKED_WRITES=1` (stage 1: declare and compare, not landed) the picked module's own log names
+the target:
+
+    a buffer is written through views picked from the heap: 0xafa3d0000+0x800000
+    (first seen at +0x30000; VICTORY_PICKED_WRITES=1): declared with every submission that may write it
+
+after which the per-frame line reports the scale: **345.8 MB declared for picked views per frame**, 22.9-
+25.6 MB looked at in turn, **unordered views of 582 buffers on the card, 45 of them found written** (the
+target among them). So the one card-side copy that diverged from title memory all along is a buffer
+written through unordered-access heap views the title picks by an index - exactly the class the picked
+mechanism exists for (`picked.rs` module doc: "What was written through one stayed on the card: title
+memory ... never saw it"). The divergence is therefore not a defect in the mainline copy/send/compare
+machinery: it is the known, deliberate gap of the picked class, reported by a checker that does not yet
+know the class.
+
+**Run (`run-patrol11-r79`, 120 s; CHECK=1, HISTORY_START=0xafa3d0000, PATROL=1, FRAMES=0,
+VICTORY_PICKED_WRITES=1; logs `C:\work\run-r282.log`, `run-patrol11-r79.err.log`).**
+world_reached=True, failure_lines=0, no device removals, no leftover process; 45 buffers found written
+through picked views, the target named once; at-rest patrol 10 changes in 15 observations with
+`title_changed=0` (title memory stays stale by design in stage 1 - the declaration protects the card
+copy from refreshes; landing is stage 2).
+
+Next: (1) a clean same-stage A/B of the picked default - off vs `=1` vs `=2` - measuring world reached,
+failure lines, fps and memory with no diagnostics on, on the same world stage; (2) if stage 1 (or 2) is
+correct and its cost acceptable, flip the default ON per the owner's universality rule and update the
+up-copy check to treat picked-written copies as a known class (so the divergence is accounted for, not
+merely unresolved); (3) then the class gate switch and phase 4 S3/S4.

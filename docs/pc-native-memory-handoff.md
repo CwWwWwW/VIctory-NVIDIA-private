@@ -1436,6 +1436,24 @@ stays false. Run `run-patrol10-r78` (60 s; logs `C:\work\run-r279.log`, `run-pat
 world_reached=True, failure_lines=0, no device removals, no leftover process; release build exit 0;
 backtrace captured once; view hits 1; gap/table-view hits 0; at-rest patrol 8 changes / 10 observations,
 title_changed=0. Lib suite 962/2/59; both failures pass alone (known flakes, diagnostics off in tests).
+
+## Round 108 (2026-12-01): the divergent copy is a picked-written buffer
+
+Worklist round 79, design section 106. With `VICTORY_PICKED_WRITES=1` the picked module names the target
+(`a buffer is written through views picked from the heap: 0xafa3d0000+0x800000`, first seen at
++0x30000) and declares it from then on; per-frame scale 345.8 MB declared, 22.9-25.6 MB looked at, 582
+buffers with unordered heap views, 45 found written. Run `run-patrol11-r79` (120 s; logs
+`C:\work\run-r282.log`, `run-patrol11-r79.err.log`): world_reached=True, failure_lines=0, no device
+removals, no leftover process; at-rest patrol 10 changes / 15 observations with title_changed=0 (title
+memory stays stale by design in stage 1). So the long-chased divergence is the picked class - a known,
+deliberate gap reported by a checker that does not know the class - not a defect of the copy/send/compare
+mainline.
+- Next, in order (memory-only): (1) clean same-stage A/B of the picked default (off vs `=1` vs `=2`) with
+  no diagnostics on, same world stage: world reached, failure lines, fps, memory; (2) if correct and
+  affordable, flip the default ON per the owner's universality rule and teach the up-copy check the
+  picked class (declared/landed copies accounted for, not merely flagged); (3) class gate switch
+  (`VICTORY_UPCOPY_NO_MIRROR=1`), phase 4 S3/S4, adaptive-default review, slot eviction, final A/B and
+  obsolete-path cleanup. GDKX resumes only after memory workstreams 1-2 are complete (goal revision 4).
 - Next, in order (memory-only): (1) audit `crate::picked` against this copy's swept UAV ranges - does it
   fetch/merge them (the design's answer), or is the at-rest report a false positive needing a picked-class
   exemption? Then fix the picked path or the exemption with a deterministic test + same-stage A/B;
