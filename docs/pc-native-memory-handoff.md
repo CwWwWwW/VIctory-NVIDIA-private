@@ -1083,3 +1083,29 @@ has its fallback (design section 22), and the decisions replay in unit tests wit
   adaptive default under a quiet machine and a heavy world; (4) a slot-eviction design for the 17.7
   thousand held copies; (5) same-stage comparisons, failure counting and small revertible commits; no
   default is left on this laptop's numbers alone.
+- Round 94 (2026-12-01): the GDKX shader corpus factory's first executable slice (worklist round 65).
+  Eight synthetic HLSL shaders compiled by the official Scarlett `dxc.exe` from the read-only GDXK
+  2026.10 toolchain (workspace copy `C:\work\gdkx-tools\scarlett`, nothing on `E:\` written) were
+  translated end to end by the release `victory.exe translate --list` (exit 0, 1/1 program each):
+  vertex (with and without -Zi; the debug one carries `ILDB`/`ILDN` parts and translates
+  identically), pixel (texture + sampler, 6 descriptors), two wave-intrinsic compute shaders (27 IR)
+  and a `[WaveSize(64)]` one (24 IR), and a mesh shader (90 IR, 60 vector instructions, 5 guarded;
+  the first mesh container in the corpus). A scripted parser checked each container against the
+  `native.rs` documented layout: DXIL part header (kind/size/DXIL/dxil_version 0x106/bitcode 112,
+  LLVM magic), `XDAT` at +0x18 with the 5 known kinds, `XBCH` v3 zlib sizes, `FSSM` 0x101 payload
+  size, graphics slot count 6, one stage record with code/tables in bounds. Results:
+  `C:\work\gdkx-tools\out2\corpus-summary.txt`, scripts in `C:\work\gdkx-tools\corpus2`.
+  Open questions recorded in worklist round 65: RT lib targets are refused by this toolchain
+  (`TraceRay` undeclared for lib_6_3..6_6, UNKNOWN whether supported at all); `[WaveSize(32)]`
+  compute keeps `FLAG_WAVE32` (record+0x14 bit 5) clear while the DXIL PSV says WaveSize=32, so the
+  FSSM flag's compute meaning needs a real title container before any change; raw record flags
+  recorded (CS 0x50000, MS 0x90000, PS 0xa0000, VS 0x40a0004); `translate` emits DXIL but validates
+  none.
+- Next, in order: (1) settle the FSSM wave-size flag with a real title shader container (or the
+  title's wave diagnostics) before touching `native.rs`'s wave64 read; (2) extend the corpus with
+  feature flags and the remaining header calibrations (d3d12_xs.h/d3d12shader_xs.h vs victory-gpu
+  tables, XG computer oracle); (3) the patrol instrument for the post-send writer of the one memory
+  copy, then split the class gate into its own switch (VICTORY_UPCOPY_NO_MIRROR=1); (4) watch the
+  adaptive default under a quiet machine and a heavy world; (5) a slot-eviction design for the 17.7
+  thousand held copies; (6) same-stage comparisons, failure counting and small revertible commits; no
+  default is left on this laptop's numbers alone.
