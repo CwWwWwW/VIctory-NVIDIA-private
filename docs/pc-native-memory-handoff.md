@@ -1620,3 +1620,21 @@ sparse opt-in.
   by-address one-buffer rewrite) with the attempt/control discipline; (3) adaptive-default review, slot
   eviction, final A/B and obsolete-path cleanup. GDKX resumes only after memory workstreams 1-2 are
   complete (goal revision 4). Repository: HEAD `7f41c93` before this round's commit; clean after it.
+
+## Round 117 (2026-12-01): DRED op 46 decoded (BEGIN_COMMAND_LIST) - the sparse event is a hang
+
+Worklist round 88, design section 115. Decoded the numeric op in round 87's DRED report: the report's
+`(op N)` is a `D3D12_AUTO_BREADCRUMB_OP`, and **46 = BEGIN_COMMAND_LIST** in the Windows SDK enum
+(windows 0.62.2), so the entries `a list stopped at command 0 of N (op 46) of ...` mean the device
+stopped at the start of those command lists (nothing completed), right after DispatchMesh draws, with
+removal 0x887A0006 = DEVICE_HUNG. The sparse defect is therefore a **TDR/hang with our lists in flight**,
+not an invalid command at a named opcode - which reframes the search: a stall/wait/barrier/list-completion
+interaction (promotion at refresh vs in-flight lists, sends filling sparse pieces, compare lists reading
+them), rather than a malformed command. No code change this round.
+- Next, in order (memory-only): (1) dense-control diagnostics+DRED run for the baseline report shape;
+  (2) identify the in-flight lists (`victory host list 707` notes/markers, `cardmeter` per-kind times);
+  (3) inspect sparse promotion/`declare_pre_state`/piece-fill against in-flight lists; re-read the full
+  DRED report for a fault address; (4) fix, rerun the sparse-vs-dense A/B, retry S3; then S4,
+  adaptive-default review, slot eviction, final A/B and obsolete-path cleanup. GDKX resumes only after
+  memory workstreams 1-2 are complete (goal revision 4). Repository: HEAD `c7f94ae` before this round's
+  commit; clean after it.

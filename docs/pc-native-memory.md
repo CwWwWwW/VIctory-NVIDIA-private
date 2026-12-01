@@ -4107,3 +4107,32 @@ Next: decode op 46; audit that list's recording and the sparse holder's lifetime
 flight lists; write a focused deterministic test if the interaction can be isolated (e.g. a unit test
 that promotes a sparse copy while a flight holding its range is in the air); fix; rerun the same A/B
 (sparse vs dense control) before retrying the S3 default flip.
+
+## 115. DRED's op 46 decoded: BEGIN_COMMAND_LIST - the sparse run's report names a hang at list start,
+## not an invalid command
+
+Round 88 decoded the only numeric code in section 114's report. The report's `(op N)` is a
+`D3D12_AUTO_BREADCRUMB_OP` straight from DRED (`host.rs` formats `p.pCommandHistory`), and in the Windows
+SDK's enum **46 is `D3D12_AUTO_BREADCRUMB_OP_BEGIN_COMMAND_LIST`** (windows 0.62.2,
+`Windows/Win32/Graphics/Direct3D12/mod.rs`: `BEGIN_COMMAND_LIST = 46`; `DISPATCHMESH = 42`,
+`DISPATCH = 6`, `EXECUTEINDIRECT = 5`, `BARRIER = 45`, `EXECUTEEXTENSIONCOMMAND = 41`).
+
+So the sparse run's report - `a list stopped at command 0 of 3 (op 46) of "victory host list 707"`,
+`command 0 of 2 (op 46) of ""`, `command 0 of 338 (op 46) of "victory ..."` - says the device stopped
+at the **start of those command lists**: the breadcrumb of each is BEGIN_COMMAND_LIST, nothing in them
+completed. Combined with the last completed commands being `DispatchMesh` draws and the removal code
+being 0x887A0006 (DEVICE_HUNG, the GPU no longer responds), the event is a **TDR/hang while our lists were
+in flight**, not an invalid-command error at a named command. That reframes the sparse defect: look for
+something the sparse path can make a *shader or the scheduler wait on* (a command/barrier interaction, a
+resource left in a state that stalls, a list that never completes) rather than for a malformed opcode.
+
+Next: (1) run the same diagnostics+DRED configuration on the **dense control** (`VICTORY_PRE_STATE=full`)
+for the report's baseline shape (clean runs produce none; a comparison run under load gives the
+difference); (2) find what the lists in flight were - `victory host list 707` can be read back from the
+run's own list notes (its markers are empty in the report, and the report's list names are the only
+handles), and `cardmeter` per-list-kind times tell whether the hang follows a compare/prelude list; (3)
+inspect the sparse promotion with the GPU work that follows it - `declare_pre_state`/`promote` run at
+refresh, the sends fill pieces and the compare lists read the copies: a piece filled or mapped while a
+list is in flight, or a sync list ordered against a promotion, is the shape that would stall; (4) if the
+report's fault address is present in the full DRED dump (the log has the multi-line report - re-read it
+around `device removed` in `run-s3-sparse-dred-r103.err.log`), use it to name the resource.
