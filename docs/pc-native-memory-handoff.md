@@ -1422,6 +1422,26 @@ removals, no leftover process; release build exit 0. Writer routes for the targe
 table-view hits 0**, so the descriptor is never bound through `readable`'s paths; at-rest patrol 11
 changes / 16 observations, title_changed=0. Lib suite ran 962/2/59; both failures pass alone - known
 flakes, diagnostics off in tests.
+
+## Round 107 (2026-12-01): the writer's route found - the heap buffer sweep materialises the target's UAV descriptor
+
+Worklist round 78, design section 105. Captured once the host call path at the first materialisation of
+the target's UAV descriptor. Backtrace: `buffer_uav <- make_twinned <- mirror_inner <- mirror_batched <-
+mirror <- mirror_for_pass <- draw.rs::heap_buffer_pass` - the descriptor comes from the **heap buffer
+sweep**, which mirrors every buffer-view slot of the title's heaps for dynamically indexed access, not
+from `table_entry`/fresh tables; that is why `readable` (refresh + `shader_writes`) never ran for it. In
+the sweep a UAV-kind view only feeds `crate::picked::shown(unordered, all)` (draw.rs:1784,1812) - the
+picked mechanism is the design's route for dynamically indexed UAV writes, which is also why `written`
+stays false. Run `run-patrol10-r78` (60 s; logs `C:\work\run-r279.log`, `run-patrol10-r78.err.log`):
+world_reached=True, failure_lines=0, no device removals, no leftover process; release build exit 0;
+backtrace captured once; view hits 1; gap/table-view hits 0; at-rest patrol 8 changes / 10 observations,
+title_changed=0. Lib suite 962/2/59; both failures pass alone (known flakes, diagnostics off in tests).
+- Next, in order (memory-only): (1) audit `crate::picked` against this copy's swept UAV ranges - does it
+  fetch/merge them (the design's answer), or is the at-rest report a false positive needing a picked-class
+  exemption? Then fix the picked path or the exemption with a deterministic test + same-stage A/B;
+  (2) confirm the target's at-rest report is consistent with its class; (3) class gate switch
+  (`VICTORY_UPCOPY_NO_MIRROR=1`), phase 4 S3/S4, adaptive-default review, slot eviction, final A/B and
+  obsolete-path cleanup. GDKX resumes only after memory workstreams 1-2 are complete (goal revision 4).
 - Next, in order (memory-only): (1) audit the batched-draw path (`draw.rs` `batches`), dynamically made
   tables whose entries bypass `readable`, and root-parameter paths that reuse the materialised
   descriptor; then declare the writes (or mark the class) with a deterministic test + same-stage A/B;

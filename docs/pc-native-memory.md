@@ -3812,3 +3812,35 @@ per draw), a dynamically made table whose entries bypass `readable`, or a root-p
 reuses the materialised descriptor without a `table_entry` visit. The next round audits those three
 paths for a binding of the descriptor materialised in section 103 and then declares the writes (or marks
 the class appropriately) with a deterministic test and a same-stage A/B.
+
+## 105. The writer's route found: the heap buffer sweep materialises the target's UAV descriptor
+
+Round 78 captured, once, the host call path at the first materialisation of the target's UAV descriptor
+(`std::backtrace::Backtrace::force_capture()` under `VICTORY_UPCOPY_PATROL`):
+
+    buffer_uav <- make_twinned <- mirror_inner <- mirror_batched <- mirror <- mirror_for_pass
+    <- draw.rs heap_buffer_pass (closures at draw.rs:1740/1793)
+
+So the descriptor is not created by the per-draw table-entry walk (`table_entry` / fresh tables), which is
+why `readable` - the one place that refreshes a table view and declares `shader_writes` - never ran for
+it (sections 103/104): it is created by the **heap buffer sweep** (`draw.rs::heap_buffer_pass`), which
+mirrors every buffer-view slot of the title's heaps so that dynamically indexed access works, in this or
+a later submission. In the sweep, `buffer_copy(&view)` yields the copy and `view_kind(&view) ==
+`ResourceType::Uav` marks the slot unordered, feeding `crate::picked::shown(unordered, all)` - writes
+through such slots are meant to be handled by the **picked** mechanism, not by a per-draw write
+declaration. That is also why the copy never becomes `written`.
+
+**Run (`run-patrol10-r78`, 60 s gameplay; CHECK=1, HISTORY_START=0xafa3d0000, PATROL=1, FRAMES=0; logs
+`C:\work\run-r279.log`, `run-patrol10-r78.err.log`).** world_reached=True, failure_lines=0, no device
+removals, no leftover process; release build exit 0; the materialisation backtrace was captured once;
+view-creation hits 1; gap and table-view hits 0; at-rest patrol 8 changes in 10 observations with
+`title_changed=0`. `victory-gpu --lib` ran 962/2/59; both failures pass alone (known flakes, diagnostics
+off in tests).
+
+The remaining question is narrow: does the picked path fetch/merge the bytes of this copy's swept UAV
+ranges (the design's answer for dynamically indexed UAV writes), or does the up-copy check merely lack
+an exemption for picked ranges? If the picked path misses this copy, title memory is stale wherever the
+CPU could read it - a real defect; if it covers it, the at-rest report is a false positive and the
+checker must learn the picked class. The next round audits `crate::picked` (`draw.rs:1812`,
+`picked.rs`) against this copy's ranges and then fixes the picked path or the exemption, with a
+deterministic test and a same-stage A/B.

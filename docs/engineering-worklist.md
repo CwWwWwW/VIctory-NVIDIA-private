@@ -486,3 +486,19 @@ Verification:
 So the writer's binding path is outside the per-draw table-entry walk. Next: audit the batched-draw path (`draw.rs` `batches`), dynamically made tables whose entries bypass `readable`, and root-parameter paths that reuse the materialised descriptor; then declare the writes (or mark the class) with a deterministic test + same-stage A/B. Recorded in design section 104.
 
 Next, in order (memory-only): (1) the three binding-path audits above and the fix; (2) same-stage A/B confirming the target's at-rest report is consistent with its class; (3) class gate switch (`VICTORY_UPCOPY_NO_MIRROR=1`), phase 4 S3/S4, adaptive-default review, slot eviction, final A/B and obsolete-path cleanup. GDKX resumes only after memory workstreams 1-2 are done.
+
+## 2026-12-01, round 78: the writer's route - the heap buffer sweep materialises the target's UAV descriptor
+
+Recovered state: branch `feat/pc-native-memory` at `02b74fb` (clean). Priority: memory workstreams 1-2 before GDKX. Selected item: name the binding route that the per-draw table-entry walk does not cover (handoff Round 106 next step).
+
+Change (`crates/victory-gpu/src/descriptor/host.rs`; diagnostics only, diagnostics behind `VICTORY_UPCOPY_PATROL`): at the first materialisation of the target's UAV descriptor, capture `std::backtrace::Backtrace::force_capture()` and log it once with the copy id.
+
+Verification (EXPERIMENTALLY-VERIFIED + SOURCE-CONFIRMED):
+- **Backtrace**: `buffer_uav <- make_twinned <- mirror_inner <- mirror_batched <- mirror <- mirror_for_pass <- draw.rs::heap_buffer_pass` - the descriptor is materialised by the heap buffer sweep, not by `table_entry`/fresh tables, which is why `readable` (and its `shader_writes` declaration) never ran for it.
+- Source: in `heap_buffer_pass` a UAV-kind view only feeds `crate::picked::shown(unordered, all)` (draw.rs:1784,1812); the picked mechanism, not a per-draw declaration, is the design's route for dynamically indexed UAV writes - and the reason `written` stays false.
+- Title run `run-patrol10-r78` (60 s; CHECK=1, HISTORY_START=0xafa3d0000, PATROL=1, FRAMES=0; logs `C:\work\run-r279.log`, `run-patrol10-r78.err.log`): world_reached=True, failure_lines=0, no device removals, no leftover process; release build exit 0; backtrace captured once; view hits 1; gap/table-view hits 0; at-rest patrol 8 changes / 10 observations, title_changed=0.
+- `victory-gpu --lib` ran 962/2/59; both failures (`card_steps::places_written_after_sending_are_learned`, `watch::tests::a_late_fault_leaves_the_guard_taken_since`) pass alone (1/0 each) - known flakes, diagnostics off in tests.
+
+Next: audit `crate::picked` against this copy's swept UAV ranges - does it fetch/merge them (the design's answer for dynamically indexed writes), or is the up-copy report a false positive needing a picked-class exemption? Then fix the picked path or the exemption with a deterministic test + same-stage A/B. Recorded in design section 105.
+
+Next, in order (memory-only): (1) the picked audit and its fix; (2) same-stage A/B confirming the target's at-rest report is consistent with its class; (3) class gate switch (`VICTORY_UPCOPY_NO_MIRROR=1`), phase 4 S3/S4, adaptive-default review, slot eviction, final A/B and obsolete-path cleanup. GDKX resumes only after memory workstreams 1-2 are done.
