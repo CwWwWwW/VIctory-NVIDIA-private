@@ -1793,3 +1793,50 @@ fn patrol(host: &Host) {
     }
     *last = obs;
 }
+/// `VICTORY_UPCOPY_PATROL=1`: the frame-granularity half of the patrol (design section 99). At every
+/// settled moment (once a present at most) the target copy's first sixteen bytes are read back and
+/// dated: an `info` line every 120 looks keeps it alive, a `warn` is printed whenever they change, with
+/// the frame numbers and the submission counters on both sides - so the write is dated to a frame, not
+/// to a ten-second interval.
+pub(crate) fn patrol_frame(host: &Host) {
+    if !patrol_on() {
+        return;
+    }
+    static LAST: std::sync::Mutex<Option<(u64, [u8; 16], u64, u64)>> = std::sync::Mutex::new(None);
+    static LOOKS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let copies = crate::shadow::carded_copies();
+    let Some(shadow) = copies.iter().find(|s| crate::shadow::history_target(s)) else {
+        return;
+    };
+    let shadow = std::sync::Arc::clone(shadow);
+    let (begun, finished) = crate::host::submissions();
+    let Some(first) = read_first_bytes(host, &shadow) else {
+        return;
+    };
+    let frame = crate::frame::current();
+    let look = LOOKS.fetch_add(1, Ordering::Relaxed) + 1;
+    let mut last = LAST.lock().unwrap_or_else(|e| e.into_inner());
+    match last.as_ref() {
+        Some((was_frame, was_first, was_begun, was_finished)) if *was_first != first => {
+            tracing::warn!(
+                copy = shadow.id(),
+                frame,
+                was_frame,
+                from = format_args!("{was_first:02x?}"),
+                to = format_args!("{first:02x?}"),
+                submissions = format_args!("{was_begun}:{was_finished} -> {begun}:{finished}"),
+                delta = format_args!("{} begun, {} finished", begun.wrapping_sub(*was_begun), finished.wrapping_sub(*was_finished)),
+                "patrol: the target copy's card side changed between two frames (design section 99)"
+            );
+        }
+        Some(_) => {
+            if look % 120 == 0 {
+                tracing::info!(copy = shadow.id(), frame, looks = look, first = format_args!("{first:02x?}"), "patrol frame: the target copy's card side is unchanged (design section 99)");
+            }
+        }
+        None => {
+            tracing::info!(copy = shadow.id(), frame, first = format_args!("{first:02x?}"), "patrol frame: the target copy's first read (design section 99)");
+        }
+    }
+    *last = Some((frame, first, begun, finished));
+}

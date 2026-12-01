@@ -9004,6 +9004,7 @@ impl Host {
         if !behind {
             if upcheck::on() {
                 upcheck::at_rest(self);
+                upcheck::patrol_frame(self);
             }
             sweep();
             SWEPT.store(now_ms(), Ordering::Relaxed);
@@ -9021,6 +9022,7 @@ impl Host {
             settled_for_sweep = true;
             if upcheck::on() {
                 upcheck::at_rest(self);
+                upcheck::patrol_frame(self);
             }
             sweep();
             SWEPT.store(now_ms(), Ordering::Relaxed);
