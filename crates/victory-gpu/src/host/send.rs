@@ -393,6 +393,31 @@ pub(super) fn take(host: &Host, dirty: &[(std::sync::Arc<Shadow>, crate::shadow:
                 );
             }
         }
+        if crate::shadow::history_target(shadow) {
+            let mut first = [0u8; 16];
+            let mut shown = 0usize;
+            if let Some(&(a, _, len)) = runs.first() {
+                shown = len.min(16);
+                if title {
+                    let _ = crate::host::read_into((shadow.span().0 as usize + a) as *const u8, &mut first[..shown]);
+                } else {
+                    let data = shadow.card_data();
+                    if !data.is_null() {
+                        // SAFETY: the copy's CPU side holds its length; the range lies in it.
+                        unsafe { std::ptr::copy_nonoverlapping(data.add(a), first.as_mut_ptr(), shown) };
+                    }
+                }
+            }
+            tracing::info!(
+                copy = shadow.id(),
+                title,
+                runs = runs.len(),
+                words,
+                bytes = runs.iter().map(|&(_, _, len)| len as u64).sum::<u64>(),
+                first = format_args!("{:02x?}", &first[..shown]),
+                "history: a send carries (design section 86)"
+            );
+        }
         total_moves += runs.len();
         total_pair_words += words as u64;
         copies.push(Copy { runs, pairs: (at, words as u32), title });

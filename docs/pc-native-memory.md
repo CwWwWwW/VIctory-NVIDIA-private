@@ -3317,3 +3317,38 @@ check: for a copy in the class (or a fixed id), every `card_dirty` take, every s
 whether the bytes came from title memory or the CPU side), and every refresh that writes its CPU side,
 with the first and last bytes of what went up - then the one history that ends in this state names its
 own mechanism.
+
+## 86. The per-copy trace: the one send of the divergent copy carried zeros - so something writes its card-side memory afterwards
+
+Section 85 left one copy (`0xafa3d0000+0x800000`, 8 MB) whose card bytes were sent once and whose
+reference reads zeros. This round added the per-copy event log behind the check:
+`VICTORY_HISTORY_START=<title address in hex>` traces, for the one copy at that address, every
+`card_dirty` take and every send's plan (ranges, bytes, whether the bytes come from title memory or the
+CPU side, and the first sixteen bytes read from that source), behind the up-copy check.
+
+**The trace of copy 3724:**
+
+```
+history: dirty taken for a send (design section 86) copy=3724 ranges=1 bytes=8388608 title=false
+history: a send carries (design section 86) copy=3724 title=false runs=1 words=0 bytes=8388608 first=[00 .. 00]
+```
+
+One send, of the **whole** copy, from the CPU side (`title=false`), and the first sixteen bytes it read
+were **zeros** - as its reference reads now. So the send put zeros on the card; the non-zero, **changing**
+bytes the check later finds in that memory (0xc93da410, 0xc8fda408, 0xc20f4763, ... - a new value every
+pass, ~390-500k words) were written **after** that send, although no shader write was ever declared for
+the copy and the layer has no copy-back pending for it.
+
+That is not a reference problem: **something writes the copy's card-side memory range** while the copy
+lives. The candidates are aliasing or a stale pointer (another subsystem's write reaching that range:
+a pool piece handed out twice, a ring's mapping overlapping it, a write through a freed piece's address,
+or an eviction path restoring elsewhere) - not the send path, not initialization, not the reference.
+
+**The card-side-copies test**: with `VICTORY_CARD_BUFFERS=0` (the title-page copies into spare VRAM,
+one candidate for the writes) the process died in the allocator right after the world ("memory
+allocation of 2097152 bytes failed", 8,575 log lines, no device removal): the +9.9 GB of console private
+memory that option costs does not fit this 16 GB machine, so that candidate cannot be tested that way
+here (recorded; the option's trade-off is section 71's). The next test that can be run: the overlap
+check of section 82 extended from "carded copies only" to **every range the layer gives the card** (the
+send rings' upload memory, the card-side copies, the ahead buffers), compared against each live carded
+copy's range at creation and at ring rotation - an overlap names the writer.

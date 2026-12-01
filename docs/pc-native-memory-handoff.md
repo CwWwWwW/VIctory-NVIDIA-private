@@ -942,9 +942,24 @@ has its fallback (design section 22), and the decisions replay in unit tests wit
   `card_dirty` take, every send (ranges, bytes, whether they came from title memory or the CPU side)
   and every refresh that writes its CPU side, with the first/last bytes sent - so the one history that
   ends in this state names its mechanism. Suite 964/0/59.
-- Next, in order: (1) the per-copy event log above for the one remaining copy (and the class gate split
-  into its own switch, `VICTORY_UPCOPY_NO_MIRROR=1`, so a sparse-capable check can watch the sparse
-  path); (2) watch the adaptive default under a quiet machine and a heavy world (it is the first
+- Round 84 (2026-12-02): the per-copy trace - the divergent copy's one send carried zeros, so something
+  writes its card-side memory afterwards (design section 86). `VICTORY_HISTORY_START=<title address
+  hex>` traces, for the one copy at that address, every `card_dirty` take and every send's plan behind
+  the up-copy check. Copy 3724 (title buffer `0xafa3d0000`): **one send of the whole 8 MB, from the CPU
+  side (`title=false`), first sixteen bytes read all zeros** - the send put zeros on the card, and the
+  non-zero **changing** bytes the check later finds there (~390-500k words, a new value every pass)
+  were written **after** that send although no shader write was declared and no copy-back is pending.
+  Not a reference problem: something writes the copy's card-side memory range while the copy lives
+  (aliasing or a stale pointer - a pool piece handed out twice, a ring's mapping overlapping it, a
+  write through a freed piece, an eviction path restoring elsewhere). The card-side-copies test
+  (`VICTORY_CARD_BUFFERS=0`) is infeasible here: the allocator dies right after the world from the
+  option's +9.9 GB console private (8,575 lines, no device removal; recorded). Suite 964/0/59.
+- Next, in order: (1) extend the section-82 overlap check from carded copies to **every range the layer
+  gives the card** (send rings' upload memory, card-side copies, ahead buffers) and compare it against
+  each live carded copy's range at creation and at ring rotation - an overlap names the writer of the
+  one divergent copy; also check the pool's `ahead` buffers for double hand-out. Then split the class
+  gate into its own switch (`VICTORY_UPCOPY_NO_MIRROR=1`) so a sparse-capable check can watch the
+  sparse path; (2) watch the adaptive default under a quiet machine and a heavy world (it is the first
   default that reads the card's own budget); (3) a slot-eviction design for the 17.7 thousand held
   copies (the existing opt-in eviction evicted nothing on this title - its conditions never held - the
   census's per-class count is the figure to move); (4) same-stage comparisons, failure counting and

@@ -1413,6 +1413,17 @@ pub(crate) fn upcheck_info(shadow: &Shadow) -> String {
         shadow.class_no_mirror,
     )
 }
+/// Whether `shadow` is the one copy the per-copy event log traces (design section 86):
+/// `VICTORY_HISTORY_START=<hex>` names its title address. Off when unset.
+pub(crate) fn history_target(shadow: &Shadow) -> bool {
+    static TARGET: std::sync::OnceLock<Option<u64>> = std::sync::OnceLock::new();
+    let target = *TARGET.get_or_init(|| {
+        std::env::var("VICTORY_HISTORY_START")
+            .ok()
+            .and_then(|v| u64::from_str_radix(v.trim().trim_start_matches("0x"), 16).ok())
+    });
+    target.is_some_and(|at| shadow.start == at)
+}
 /// Whether any of the copy's bytes ever went up to the card (the up-copy check's history instrument,
 /// design section 83).
 pub(crate) fn sent_once(shadow: &Shadow) -> bool {
@@ -2276,6 +2287,15 @@ pub(crate) fn card_dirty(sent_as: u64) -> Vec<(Arc<Shadow>, DirtyRanges)> {
         {
             // The history instrument (design section 83): these ranges go up with this submission.
             shadow.sent_once.store(true, Ordering::Relaxed);
+            if history_target(&shadow) {
+                tracing::info!(
+                    copy = shadow.id(),
+                    ranges = ranges.len(),
+                    bytes = ranges.iter().map(|r| r.1 - r.0).sum::<usize>(),
+                    title = shadow.title_sends(),
+                    "history: dirty taken for a send (design section 86)"
+                );
+            }
             out.push((shadow, ranges));
         }
     }
