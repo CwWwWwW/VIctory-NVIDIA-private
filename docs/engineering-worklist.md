@@ -800,3 +800,11 @@ Recovered state: branch at `e9329e6` (clean). Priority: memory workstreams 1-2. 
 Also started the alternating A/B repeats (3 runs per arm).
 
 Next: (1) A/B counts; (2) failure-time memory/placement dump in `host.rs`'s removal path so a failing run names the dominant class; (3) choose between an adaptive mirror/placement policy and the S4 one-buffer rewrite; (4) DRED indirect decode; (5) dense-shadow verifier; then S3/S4, adaptive defaults, slot eviction, final A/B and cleanup.
+
+## Round 106 (2026-12-01): alternating mirror A/B gives no separation; pressure magnitude ruled out; merge page-vs-piece refuted
+
+Recovered state: branch at `9ba557c` (clean). Priority: memory workstreams 1-2. Selected item: the alternating A/B repeats of design 131 next step 1, plus two source/log checks.
+
+Alternating A/B (3 runs per arm, default sparse, interleaved): file-backed arm **1 failure in 3** (s5-sparse-file-b1; b2, b3 clean); `VICTORY_MIRROR_FILE_MB=0` arm **0 in 3**. With round 22/23's earlier counts (file 6/8, no-file 3/3) the direction survives only in the aggregate; this sample shows no separation, and the loss's base rate varies by session. Memory magnitude is not the discriminator: clean runs' last `memory now:` lines were the highest (15,851 / 15,735 MB committed vs failing 14,024 / 14,170 MB). `merge_under_writes`' page-vs-piece assumption is sound (`PIECE` = `PAGE` = 64 KiB, both absolute) - refuted.
+
+Next: (1) unconditional failure-time placement/memory dump in `log_removal_context`; (2) instrument `merge_under_writes` (sparse holder pages left Unread) and run stage-2 sparse; (3) `VICTORY_REFRESH_CHECK=1` at stage 2; (4) repeat DRED for the stopped list and decode 0xd103e94; (5) dense-shadow verifier; then S3/S4, adaptive defaults, slot eviction, final A/B and cleanup.
