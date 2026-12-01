@@ -1609,8 +1609,10 @@ pub(super) fn readback_after_send(host: &Host, shadow: &std::sync::Arc<crate::sh
     );
 }
 
-/// One patrol observation (design section 93's next instrument): the target copy's first bytes, the
-/// submission counters taken before the read (which itself adds one submission), and the instant.
+/// One patrol observation (design sections 93/95): the target copy's first card bytes, the title
+/// memory and CPU side there, the submission counters taken before the read (which itself adds one
+/// submission), and the instant. The three bytes tell the writer's domain apart: card only changed,
+/// the CPU side did too, or title memory did.
 #[derive(Clone, Copy)]
 struct PatrolObs {
     pass: u64,
@@ -1619,6 +1621,9 @@ struct PatrolObs {
     finished: u64,
     id: u64,
     first: [u8; 16],
+    title: [u8; 16],
+    cpu: [u8; 16],
+    title_mapped: bool,
 }
 
 /// `VICTORY_UPCOPY_PATROL=1` with `VICTORY_UPCOPY_CHECK=1` and `VICTORY_HISTORY_START=<hex>`: every
@@ -1650,6 +1655,15 @@ fn patrol(host: &Host) {
         tracing::warn!("patrol: the target copy's first bytes could not be read");
         return;
     };
+    // The same sixteen bytes in title memory and on the CPU's side: whichever of the three changed
+    // tells the writer's domain (design section 95). Title memory is read through the fault-safe read
+    // the at-rest report uses; an unmapped span reads zeros and is flagged.
+    let (start, _) = shadow.span();
+    let mut title = [0u8; 16];
+    let title_mapped = read_into(start as *const u8, &mut title);
+    let mut cpu = [0u8; 16];
+    let held = shadow.card_held(0, 16);
+    cpu[..held.len().min(16)].copy_from_slice(&held[..held.len().min(16)]);
     let mut state = PATROL.lock().unwrap_or_else(|e| e.into_inner());
     let (last, ring) = state.get_or_insert_with(|| {
         (
@@ -1660,6 +1674,9 @@ fn patrol(host: &Host) {
                 finished,
                 id: shadow.id(),
                 first,
+                title,
+                cpu,
+                title_mapped,
             },
             std::collections::VecDeque::new(),
         )
@@ -1673,28 +1690,40 @@ fn patrol(host: &Host) {
         finished,
         id: shadow.id(),
         first,
+        title,
+        cpu,
+        title_mapped,
     };
-    let changed = last.first != obs.first || last.id != obs.id;
+    let card_changed = last.first != obs.first;
+    let title_changed = last.title != obs.title;
+    let cpu_changed = last.cpu != obs.cpu;
+    let changed = card_changed || last.id != obs.id;
     if changed {
         let recent: Vec<String> = ring
             .iter()
             .chain(std::iter::once(&obs))
             .map(|o| {
                 format!(
-                    "#{} t={}ms subs={}:{} id={} first={:02x?}",
-                    o.pass, o.ms, o.begun, o.finished, o.id, o.first
+                    "#{} t={}ms subs={}:{} card={:02x?} title={:02x?} cpu={:02x?}",
+                    o.pass, o.ms, o.begun, o.finished, o.first, o.title, o.cpu
                 )
             })
             .collect();
         tracing::warn!(
             copy = shadow.id(),
             at = format_args!("{:#x}", shadow.span().0),
-            from = format_args!("{:02x?}", last.first),
-            to = format_args!("{:02x?}", obs.first),
+            card_from = format_args!("{:02x?}", last.first),
+            card_to = format_args!("{:02x?}", obs.first),
+            title_from = format_args!("{:02x?}", last.title),
+            title_to = format_args!("{:02x?}", obs.title),
+            cpu_from = format_args!("{:02x?}", last.cpu),
+            cpu_to = format_args!("{:02x?}", obs.cpu),
+            title_mapped = obs.title_mapped,
+            card_changed,
+            title_changed,
+            cpu_changed,
             from_pass = last.pass,
             from_ms = last.ms,
-            to_pass = obs.pass,
-            to_ms = obs.ms,
             submissions_from = format_args!("{}:{}", last.begun, last.finished),
             submissions_to = format_args!("{}:{}", obs.begun, obs.finished),
             delta = format_args!(
@@ -1703,15 +1732,20 @@ fn patrol(host: &Host) {
                 obs.finished.wrapping_sub(last.finished)
             ),
             recent = %recent.join(" | "),
-            "patrol: the target copy's card side changed between two at-rest looks (design section 93)"
+            "patrol: the target copy's card side changed between two at-rest looks (design sections 93/95)"
         );
     } else {
         tracing::info!(
             copy = shadow.id(),
             pass,
             subs = format_args!("{}:{}", obs.begun, obs.finished),
-            first = format_args!("{:02x?}", obs.first),
-            "patrol: the target copy's card side is unchanged"
+            card = format_args!("{:02x?}", obs.first),
+            title = format_args!("{:02x?}", obs.title),
+            cpu = format_args!("{:02x?}", obs.cpu),
+            card_changed,
+            title_changed,
+            cpu_changed,
+            "patrol: the target copy's card side is unchanged (design sections 93/95)"
         );
     }
     ring.push_back(obs);
