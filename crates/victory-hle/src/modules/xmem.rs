@@ -3821,6 +3821,38 @@ pub(crate) fn module() -> HleModule {
 #[cfg(test)]
 mod tests {
     use super::*;
+    /// The layouts in `xmem.h` (the GDK 2026.10 header) as read from the header (round 59 of the
+    /// engineering worklist): `XMEM_BASIC_INFORMATION` is 0x40 bytes - the host's 0x30-byte
+    /// `MEMORY_BASIC_INFORMATION` with the same leading fields, then `XMemFlags`, the tag code and
+    /// the four-char tag - and `XMEM_WORKING_SET_STATISTICS` is 0x78 bytes: the twelve fields this
+    /// crate's `WorkingSet` has, then `WorkingSetTail`'s six.
+    #[test]
+    fn header_layouts_are_matched() {
+        use std::mem::{offset_of, size_of};
+        assert_eq!(size_of::<BasicInformation>(), 0x40);
+        assert_eq!(offset_of!(BasicInformation, flags), 0x30);
+        assert_eq!(offset_of!(BasicInformation, tag_code), 0x38);
+        assert_eq!(offset_of!(BasicInformation, tag), 0x3c);
+        assert_eq!(size_of::<WorkingSet>(), 0x50);
+        assert_eq!(size_of::<WorkingSetTail>(), 0x28);
+        assert_eq!(size_of::<WorkingSet>() + size_of::<WorkingSetTail>(), 0x78);
+        // The flags and address-bit fields of `XMemVirtualAlloc`/`XMemAlloc` (xmem.h):
+        // XMEM_CPU 1, XMEM_GRAPHICS 3, XMEM_GRAPHICS_32BIT_ADDRESS 7, XMEM_TOOL 0x10,
+        // XMEM_MAPPABLE 0x20, XMEM_2MB_ALIGN 0x40, the bandwidth bits 0x80/0x180/0x280/0x380,
+        // the address-field values 0x1000..0x7000 (46..40 bits) and the working-set selectors
+        // 0x20000001..0x20000010.
+        assert_eq!(GRAPHICS, 3);
+        assert_eq!(ADDRESS_32BIT, 4);
+        assert_eq!(ALIGN_2M, 0x40);
+        // The address field names a limit (40..46 bits); the low end is 4 GiB and the top is kept
+        // below the by-address directory's 37 bits (TITLE_TOP_BITS) so shaders can reach it.
+        assert_eq!(address_range(0x7000), (1 << 32, (1 << 37) - 1));
+        assert_eq!(address_range(0x1000), (1 << 32, (1 << 37) - 1));
+        // XMEM_GRAPHICS (3): 40 bits by default, then the same 37-bit ceiling;
+        // XMEM_GRAPHICS_32BIT_ADDRESS (7, bit 2) is the low 4 GiB.
+        assert_eq!(address_range(3), (1 << 32, (1 << 37) - 1));
+        assert_eq!(address_range(7), (0, u32::MAX as usize));
+    }
 
     #[test]
     fn a_section_window_maps_at_most_the_cap() {
