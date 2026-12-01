@@ -780,3 +780,13 @@ Bisect (all `VICTORY_PRE_STATE=sparse`, release): `VICTORY_RELAY=0` (relay and l
 Signature defect noted: r130/r139 report `0x887A0004` (DXGI_ERROR_UNSUPPORTED) as the removed reason where others report `0x887A0006` - a reporting defect to fix.
 
 Next: (1) audit the sparse refresh (`Sparse::fill_from_title` via `Shadow::take`/`copy`) against the declared/not-landed ranges of flights - the wait the stages remove is exactly protection for those ranges; (2) mirror-budget A/B (`VICTORY_MIRROR_FILE_MB=0`) for the memory input; (3) DRED report last-op/stopped-list; (4) fix the removed-reason reporting; (5) dense-shadow verifier (design 121); then S3/S4, adaptive defaults, slot eviction, final A/B and cleanup.
+
+## Round 104 (2026-12-01): the DRED report does name the stopped list - an indirect draw at list 1038 command 110/154
+
+Recovered state: branch at `fd29963` (clean; normal release rebuilt after the diagnostics build). Priority: memory workstreams 1-2. Selected item: design 129 next step 3 (the DRED report's stopped-list fields).
+
+Found: the report code already prints `a list stopped at command ...` lines (`host.rs::removal_data`: `pCommandHistory`, `indirects_around`, `in_flight`); the previous round had only read the head of the report. From `s5-sparse-dred-r134` (diagnostics + `VICTORY_D3D12_DRED=1`, device lost fence 6226): **list "victory host list 1038" stopped at command 110 of 154 (op 5 = EXECUTEINDIRECT)**, with the indirect at command 106: kind 1, MaxCommandCount 1, argument buffer **0xd103e94**, pipelines vertex `b3ba0ef9ee352720` + pixel `7115e46a79c78f98`, targets three 1280x720 float targets (f27, f28, f34), depth 0x2d81a0b2fb0 (1280x720 f19), depth/stencil state; several lists never started (0 of 2/3/16, op 46) with mesh+pixel pipelines. So the hang is at/after an indirect draw, not a copy or barrier.
+
+Also started the memory-pressure A/B (default sparse + `VICTORY_MIRROR_FILE_MB=0`, r143-r145); its counts are finished next round.
+
+Next: (1) repeat the DRED run for repeatability of the stopped list/command; (2) decode 0xd103e94 (copy it lies in, holder kind, sent/merged state, last decoded indirect arguments) and the two pipelines' inputs; (3) test the two candidate defects: the argument bytes were not what produced them (send/merge gap in the sparse path) or the hang is in the shaders' inputs behind the same gap; (4) mirror-budget counts; (5) dense-shadow verifier (design 121); then S3/S4, adaptive defaults, slot eviction, final A/B and cleanup.
