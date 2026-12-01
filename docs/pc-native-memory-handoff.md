@@ -1276,4 +1276,25 @@ title. Tests: `victory-gpu --lib` 964 passed / 0 failed / 59 ignored (clean), re
   eviction, final A/B and obsolete-path cleanup. The GDKX workstream resumes only after memory
   workstreams 1-2 are complete (goal revision 4).
 
+## Round 99 (2026-12-01): the writer route is the layer's own send list, with a whole-buffer range
+
+Worklist round 70, design section 97. Hooked the remaining write routes for the target copy (diagnostics
+only): `Shadow::refresh`, `gpu_writes`, `shader_writes`, the sync list's per-copy send (ranges/bytes),
+the live-staging->card copies, both snapshot destinations and `card_steps` recorded writes. Run
+`run-patrol4-r70` (120 s, same switches; logs `C:\work\run-r259.log`, `run-patrol4-r70.err.log`):
+world_reached=True, failure_lines=0, no device removals, no leftover process; tests 964/0/59 clean;
+release build exit 0; patrol 14 observations (8 changed), title_changed=0/cpu_changed=0 throughout; and
+**exactly one writer route fires**: `route="send list" detail=1 ranges, 8388608 bytes` (06:42:21,
+before the world) - a whole-8 MB send. No refresh, no gpu_writes/shader_writes, no live-staging copy, no
+snapshot destination, no card_steps write. So the writer is the layer's own send path through the packed
+private-snapshot path (`own.record`/`upq` upload slots), not a title shader; the whole-range send of a
+never-written copy is the next thing to explain.
+- Next, in order (memory-only): (1) instrument `own.record`/`upq` for the target - count every send-list
+  fire, log the upload slot/source range/first 16 bytes and whether dirty ranges are cleared after the
+  send; (2) explain and fix the whole-range dirty/send (repeated send with stale upload bytes vs one
+  correct send plus an uninstrumented writer), with a deterministic test and a same-stage A/B
+  (acceptance: patrol change rate 0); (3) class gate switch (`VICTORY_UPCOPY_NO_MIRROR=1`), phase 4
+  S3/S4, adaptive-default review, slot eviction, final A/B and obsolete-path cleanup. GDKX resumes only
+  after memory workstreams 1-2 are complete (goal revision 4).
+
 

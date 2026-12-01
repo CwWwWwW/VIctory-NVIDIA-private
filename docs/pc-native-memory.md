@@ -3577,3 +3577,35 @@ destination, every `card_steps` copy step and every host-recorded `CopyBufferReg
 is the target, with the bytes' source (title memory / mirror / staging / GPU); whichever fires between
 two patrol looks names the writer.
 
+## 97. The writer route named: the layer's own send list, with a whole-buffer range
+
+Section 96 ruled out the shader-binding routes. Round 70 hooked the remaining writers - a once-per-route
+log for the target copy at `Shadow::refresh`, `Shadow::gpu_writes`, `Shadow::shader_writes`, the sync
+list's per-copy send (with ranges/bytes), the live-staging->card copies, both snapshot destinations
+(private mirror / title memory) and `card_steps`' recorded writes (`host/card_steps.rs`), all under
+`VICTORY_UPCOPY_PATROL=1`.
+
+**Run (`run-patrol4-r70`; 120 s; logs `C:\work\run-r259.log`, `run-patrol4-r70.err.log`).**
+world_reached=True, failure_lines=0, no device removals, no leftover process; `victory-gpu --lib`
+964/0/59 clean; release build exit 0. Result: exactly **one** writer route fires for the target, and it
+is the layer's own send list:
+
+    patrol: a layer command writes the target copy's card buffer... route="send list" detail=1 ranges, 8388608 bytes
+
+at 06:42:21, before the world, as a whole-8 MB range. None of the other routes fired: no refresh, no
+`gpu_writes`/`shader_writes`, no live-staging copy, no snapshot private/title destination, no
+`card_steps` write. In the same run the patrol still sees card-only changes (14 observations, 8 changed,
+`title_changed=0` and `cpu_changed=0`).
+
+So the writer is the layer's send path, not a title shader and not the host-recorded copy steps. The
+whole-8 MB range is itself anomalous for a copy whose title memory and CPU side never change; and since
+the live-staging branch did not fire, that send went through the packed private-snapshot path
+(`host.rs` `own.record` / `upq` upload slots), which these instruments do not cover yet. Two readings
+remain (INFERRED): (a) the send is repeated (the once-per-route log hides repetitions) and its upload
+slot carries stale bytes (a recycled upq/staging slot), so each send writes other data into this card
+side; (b) the one send wrote the correct zeros and a separate, still-uninstrumented writer changes the
+card side later. The next instrument tells them apart: count the send-list fires for the target (not
+just the first), and log the upload's origin/hash at `own.record`/upq bounce (the slot, the source
+range, the first sixteen bytes the upload holds) plus whether the copy's dirty ranges are cleared after
+the send.
+

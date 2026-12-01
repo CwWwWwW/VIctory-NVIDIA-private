@@ -372,3 +372,19 @@ Verification (EXPERIMENTALLY-VERIFIED):
 
 Next, in order (memory-only while workstreams 1-2 are open): (1) hook the remaining writers: log once for the target at every `Shadow::refresh`, every send destination, every `card_steps` copy step and every host-recorded `CopyBufferRegion` whose destination is the target, with the source of the bytes (title memory / mirror / staging / GPU), and run the same title test - whichever fires between two patrol looks names the writer; (2) fix the demonstrated defect with a deterministic test and a same-stage A/B (acceptance: patrol change rate 0); (3) the class gate switch (`VICTORY_UPCOPY_NO_MIRROR=1`), phase 4 S3/S4, adaptive-default review, slot eviction, final A/B and obsolete-path cleanup. The GDKX line resumes only after workstreams 1-2 are done.
 
+## 2026-12-01, round 70: the writer route is the layer's own send list - with a whole-buffer range
+
+Recovered state: branch `feat/pc-native-memory` at `48e3dab` (clean). Priority: memory workstreams 1-2 before GDKX. Selected item: hook the remaining writers for the target copy (handoff Round 98 next step).
+
+Change (diagnostics only, off by default, `VICTORY_UPCOPY_PATROL=1`): `upcheck::note_writer` / `note_writer_shadow` log once per route when the target copy is written; hooked at `Shadow::refresh`, `Shadow::gpu_writes`, `Shadow::shader_writes`, the sync list's per-copy send (ranges/bytes), the live-staging->card copies, `snapshot_private_ranges`/`snapshot_title_ranges` destinations, and `card_steps::record`'s writes.
+
+Verification (EXPERIMENTALLY-VERIFIED):
+- `cargo test -p victory-gpu --lib` = **964 passed / 0 failed / 59 ignored** (23.76 s, clean); release build exit 0.
+- Title run `run-patrol4-r70` (120 s, same switches; logs `C:\work\run-r259.log`, `run-patrol4-r70.err.log`): world_reached=True, failure_lines=0, no device removals, no leftover process.
+- Patrol: 14 observations (8 changed / 6 unchanged), **title_changed=0 and cpu_changed=0** throughout.
+- Writer routes: **exactly one fires** - `route="send list" detail=1 ranges, 8388608 bytes` (at 06:42:21, before the world; a whole-8 MB range). No refresh, no `gpu_writes`/`shader_writes`, no live-staging copy, no snapshot private/title destination, no `card_steps` write.
+
+So the writer is the layer's own send path, not a title shader and not the host-recorded copy steps; the send used the packed private-snapshot path (`host.rs` `own.record` / `upq` upload slots), which these instruments do not cover, so the whole-8 MB send for a copy whose title memory/CPU side never change is now the thing to explain. Recorded in design section 97.
+
+Next, in order (memory-only): (1) instrument `own.record`/`upq` for the target: count every send-list fire (not just the first), log the upload slot, source range and the first 16 bytes the upload holds, and whether the copy's dirty ranges are cleared after the send; (2) then explain the whole-range dirty state (why a never-written copy is dirty for 8 MB) - the two readings are a repeated send with stale upload bytes, or one correct send followed by an uninstrumented writer; fix the root cause with a deterministic test and a same-stage A/B (acceptance: patrol change rate 0); (3) class gate switch (`VICTORY_UPCOPY_NO_MIRROR=1`), phase 4 S3/S4, adaptive-default review, slot eviction, final A/B and obsolete-path cleanup. GDKX line resumes only after workstreams 1-2 are done.
+
