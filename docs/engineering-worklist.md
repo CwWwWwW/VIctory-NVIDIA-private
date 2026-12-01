@@ -515,3 +515,19 @@ Experiment (EXPERIMENTALLY-VERIFIED): title run `run-patrol11-r79` (120 s; CHECK
 - world_reached=True, failure_lines=0, no device removals, no leftover process; at-rest patrol 10 changes / 15 observations with title_changed=0 (title memory stays stale by design in stage 1).
 
 So the long-chased divergence is the picked class, not a defect of the copy/send/compare mainline: the checker simply does not know the class yet. Next: (1) clean same-stage A/B of the picked default (off vs 1 vs 2) with no diagnostics - world reached, failure lines, fps, memory; (2) if correct and affordable, flip the default ON per the universality rule and teach the up-copy check the picked class; (3) class gate switch + phase 4 S3/S4. Recorded in design section 106.
+
+## 2026-12-01, round 80: the picked class is taught to the up-copy check; the last divergence is accounted for
+
+Recovered state: branch `feat/pc-native-memory` at `45ae9d8` (clean). Priority: memory workstreams 1-2 before GDKX. Selected item: account for the picked-written class in the checker and start the picked-default A/B (handoff Round 108 next step).
+
+Change (defaults untouched; `crates/victory-gpu/src/picked.rs`, `src/host/upcheck.rs`): `picked::written_through_picks(copy)` (whether the picked mechanism found this copy written; false while off) and `upcheck::look()` skips such copies as `written_skipped` - their writes are declared with every submission that may write them and title memory stays as it is for the class.
+
+Verification (EXPERIMENTALLY-VERIFIED):
+- `run-patrol12-r83` (90 s; CHECK=1, HISTORY_START=0xafa3d0000, PATROL=1, FRAMES=0, VICTORY_PICKED_WRITES=1; logs `C:\work\run-r284.log`, `run-patrol12-r83.err.log`): world_reached=True, failure_lines=0, no device removals, no leftover process; release build exit 0.
+- The picked module found the target once (`0xafa3d0000+0x800000`, first seen +0x110000, 07:50:45); the at-rest differing-copies report named the target **3 times before** that and **0 times after** (remaining 90 s) - the last unresolved divergence is now a classified, declared case; the patrol's explicit observation still sees the intended class behaviour (9 changes / 11 observations, title_changed=0).
+- `victory-gpu --lib` 963/1/59 with the known card-steps flake, which passes alone (1/0).
+- First picked-default A/B (three 60 s runs, no diagnostics: off / =1 / =2; logs `C:\work\ab-picked-*`): all world_reached=True, failure_lines=0, zero error lines; memory trade-off from the last placement line: CPU-mapped VRAM 5295 -> 7236 -> 10898 MB, no-CPU-side copies 386 -> 0 -> 0, DXGI local 6112 -> 6428 -> 6349 MB, staging 816 -> 793 -> 806 MB, device-local 1092 -> 1105 -> 1110 MB. fps figures unusable (concurrent cargo during run 1; short runs).
+
+Default not flipped: the class is accounted for, but the picked default (off -> =1 -> =2) still needs a clean same-stage A/B - no concurrent load, longer steady-state window, fps median + memory - before applying the universality rule. Recorded in design section 107.
+
+Next, in order (memory-only): (1) clean picked-default A/B (off vs =1 vs =2, sequential, no concurrent builds, 120 s gameplay each, same stage), decide and, if justified, flip the default with the evidence recorded; (2) class gate switch (`VICTORY_UPCOPY_NO_MIRROR=1`), phase 4 S3/S4, adaptive-default review, slot eviction, final A/B and obsolete-path cleanup. GDKX resumes only after memory workstreams 1-2 are done.

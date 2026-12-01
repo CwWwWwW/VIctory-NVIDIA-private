@@ -1468,3 +1468,23 @@ mainline.
   obsolete-path cleanup. GDKX resumes only after memory workstreams 1-2 are complete (goal revision 4).
 
 
+
+## Round 109 (2026-12-01): the picked class is accounted for; the last divergence is classified
+
+Worklist round 80, design section 107. Two default-neutral changes: `picked::written_through_picks` (has
+the picked mechanism found this copy written? false while off) and `upcheck::look()` skipping such copies
+as `written_skipped` (declared writes; title memory stays as it is for the class). Verification run
+`run-patrol12-r83` (90 s; CHECK=1, HISTORY_START=0xafa3d0000, PATROL=1, FRAMES=0,
+VICTORY_PICKED_WRITES=1; logs `C:\work\run-r284.log`, `run-patrol12-r83.err.log`): world_reached=True,
+failure_lines=0, no device removals, no leftover process; release build exit 0; picked found the target
+once (07:50:45) and the at-rest differing-copies report named it 3 times before that and **0 times
+after**; patrol saw 9 changes / 11 observations with title_changed=0; lib suite 963/1/59 with the known
+card-steps flake passing alone. First picked-default A/B (three 60 s runs: off / =1 / =2): all clean
+(world reached, failure_lines=0, zero errors); memory trade-off CPU-mapped VRAM 5295 -> 7236 -> 10898 MB,
+no-CPU-side copies 386 -> 0 -> 0, DXGI local 6112 -> 6428 -> 6349 MB; fps unusable (concurrent cargo
+check during run 1, short runs), so the default was not flipped.
+- Next, in order (memory-only): (1) clean picked-default A/B (off vs =1 vs =2; sequential, no concurrent
+  builds, 120 s gameplay each, same stage) and decide the default with the evidence recorded; (2) class
+  gate switch (`VICTORY_UPCOPY_NO_MIRROR=1`), phase 4 S3/S4, adaptive-default review, slot eviction, final
+  A/B and obsolete-path cleanup. GDKX resumes only after memory workstreams 1-2 are complete (goal
+  revision 4).

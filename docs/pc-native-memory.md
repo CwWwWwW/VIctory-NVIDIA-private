@@ -3875,3 +3875,35 @@ failure lines, fps and memory with no diagnostics on, on the same world stage; (
 correct and its cost acceptable, flip the default ON per the owner's universality rule and update the
 up-copy check to treat picked-written copies as a known class (so the divergence is accounted for, not
 merely unresolved); (3) then the class gate switch and phase 4 S3/S4.
+
+## 107. The picked class is taught to the up-copy check; the last divergence is accounted for
+
+Round 80 closed the loop on section 106. Two small changes (defaults untouched):
+
+* `picked::written_through_picks(copy)` - whether the picked mechanism has found this copy written
+  (false while the mechanism is off);
+* `upcheck::look()` skips a copy found written through picked heap views exactly as it skips a
+  `written()` copy (`written_skipped`), because its writes are declared with every submission that may
+  write it and title memory is meant to stay as it is for the class.
+
+**Verification run (`run-patrol12-r83`, 90 s; CHECK=1, HISTORY_START=0xafa3d0000, PATROL=1,
+FRAMES=0, VICTORY_PICKED_WRITES=1; logs `C:\work\run-r284.log`, `run-patrol12-r83.err.log`).**
+world_reached=True, failure_lines=0, no device removals, no leftover process; release build exit 0;
+`victory-gpu --lib` 963/1/59 with the known card-steps flake (passes alone). The picked module found the
+target once (`0xafa3d0000+0x800000`, first seen at +0x110000, 07:50:45); the at-rest differing-copies
+report named the target **three times before that** (07:50:11, 07:50:23, 07:50:36) and **never after**
+(0 lines in the remaining 90 s): the picked class now accounts for the copy, so the last unresolved
+divergence of the memory line is a classified, declared case rather than an unknown writer. The patrol's
+explicit observation still sees the card side change (9 changes in 11 observations, `title_changed=0`),
+which is the class's intended behaviour.
+
+**First picked-default A/B (three 60 s runs, no diagnostics: off, `=1`, `=2`; logs `C:\work\ab-picked-*`).**
+All three: world_reached=True, failure_lines=0, zero error lines. Memory trade-off from the last memory
+placement line of each run: CPU-mapped VRAM 5295 MB (off) -> 7236 MB (`=1`) -> 10898 MB (`=2`), copies
+with no CPU side 386 -> 0 -> 0 (a declared write needs a CPU side), DXGI local 6112 -> 6428 -> 6349 MB,
+staging 816 -> 793 -> 806 MB, device-local 1092 -> 1105 -> 1110 MB. The fps figures of this A/B are not
+usable: a concurrent `cargo check` ran during the first run and the runs are too short (tail averages
+2.61 / 6.48 / 4.22 over 12 samples, one-second lines). So the default was **not** flipped this round:
+the picked class is now correctly accounted for, and its default (off -> `=1` -> `=2`) still needs a
+clean same-stage A/B - no concurrent load, longer steady-state window, fps median plus the memory
+figures above - before the universality rule can be applied to it.
