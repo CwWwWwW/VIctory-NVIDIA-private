@@ -572,3 +572,14 @@ Verification (EXPERIMENTALLY-VERIFIED):
 - Check runs without the gate (dense mirrors, same switches) were clean at 120 s in earlier rounds, so the loss is an interaction of the class with the check - a defect to diagnose, not a reason to keep the class out of the check forever. Gate stays off by default until fixed.
 
 Next, in order (memory-only): (1) name the hung command on this exact configuration with the diagnostics feature and `VICTORY_D3D12_DEBUG=1`, run the gate-off counterpart at the same length (expected clean), narrow the interaction (sparse adapter path / promotion under the check), fix with a deterministic test + same-stage A/B; (2) then the sparse pre-state default flip (phase 4 S3), dense-mirror deletion and by-address one-buffer rewrite (S4), adaptive-default review, slot eviction, final A/B and obsolete-path cleanup; GDKX resumes only after memory workstreams 1-2 are done.
+
+## 2026-12-01, round 84: the debug layer is not installed; DRED is the oracle, and the class-gate loss is rare
+
+Recovered state: branch `feat/pc-native-memory` at `9058b04` (clean). Priority: memory workstreams 1-2 before GDKX. Selected item: diagnose the class-gate device loss of round 83 (handoff Round 112 next step). No code change this round - diagnosis only.
+
+Findings:
+- **Debug layer unavailable**: a diagnostics-feature build (`cargo build --release -p victory --features diagnostics`) with `VICTORY_D3D12_DEBUG=1` logs `no D3D12 debug layer ... (0x887A002D)` (DXGI_ERROR_SDK_COMPONENT_MISSING). Installing the Graphics Tools optional feature would be an OS change, forbidden by the standing boundaries - debug-layer naming is UNKNOWN/BLOCKED on this machine.
+- **DRED is the available oracle**: `VICTORY_D3D12_DRED=1` on the diagnostics build logs `crash tracing on (device-removed data) breadcrumbs=true markers=true`; a removal report names lists/commands through breadcrumbs.
+- **The loss is rare, not deterministic**: the gate configuration has been run seven times - `gate-nomirror-r88` (90 s, plain release) lost the device (0x887A0006, fence 4615); `gate-nomirror-r294` (60 s), `gate-debug2-r90` (60 s) and `gate-dred-r91/r92/r93/r94` (90 s each with DRED on) were all clean (world_reached=True, failure_lines=0, no leftover processes).
+
+Next: catch the event with DRED on and read the breadcrumbs (a repeat harness of six 90 s gate runs with `VICTORY_D3D12_DRED=1`), characterise it (first-run-after-build / host-load coupling, and a gate+check run without PATROL/FRAMES as the isolation A/B), then fix with a deterministic test + same-stage A/B. The gate stays off by default until explained. Then the sparse pre-state flip (S3), dense-mirror deletion/by-address rewrite (S4), adaptive defaults, slot eviction, final A/B and cleanup. GDKX resumes only after memory workstreams 1-2.

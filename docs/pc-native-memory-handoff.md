@@ -1546,3 +1546,22 @@ default; the loss is an interaction of the class with the check (gate-off check 
   deterministic test + same-stage A/B; (2) sparse pre-state default flip (phase 4 S3), dense-mirror
   deletion and by-address one-buffer rewrite (S4), adaptive-default review, slot eviction, final A/B and
   obsolete-path cleanup. GDKX resumes only after memory workstreams 1-2 are complete (goal revision 4).
+
+## Round 113 (2026-12-01): the debug layer is not installed; DRED is the oracle; the class-gate loss is rare
+
+Worklist round 84, design section 111. The class-gate device loss of round 83 could not be named through
+the debug layer: a diagnostics-feature build (`cargo build --release -p victory --features diagnostics`,
+the correct command - victory's `diagnostics` forwards through victory-hle to victory-gpu) with
+`VICTORY_D3D12_DEBUG=1` logs `no D3D12 debug layer ... (0x887A002D)` - the SDK component is not installed
+and installing Graphics Tools would be an OS change (forbidden). DRED is the available oracle:
+`VICTORY_D3D12_DRED=1` logs `crash tracing on (device-removed data) breadcrumbs=true markers=true` and a
+removal report names lists/commands. The gate configuration has now run seven times: r88 (90 s, plain
+release) lost the device (0x887A0006, fence 4615); r294 (60 s), r90 (60 s) and r91/r92/r93/r94 (90 s each
+with DRED on) were all clean - so the loss is rare and non-deterministic, not a deterministic invalid
+command.
+- Next, in order (memory-only): (1) catch the event with DRED on (repeat harness, six 90 s gate runs) and
+  read its breadcrumbs; characterise it (first-run-after-build / host-load coupling; a gate+check run
+  without PATROL/FRAMES as isolation A/B); fix with a deterministic test + same-stage A/B; (2) then the
+  sparse pre-state default flip (phase 4 S3), dense-mirror deletion and by-address one-buffer rewrite
+  (S4), adaptive-default review, slot eviction, final A/B and obsolete-path cleanup. GDKX resumes only
+  after memory workstreams 1-2 are complete (goal revision 4).

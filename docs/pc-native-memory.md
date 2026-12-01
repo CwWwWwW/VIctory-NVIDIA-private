@@ -3994,3 +3994,35 @@ of the check forever. The gate stays off by default until that is fixed. Next: n
 with the diagnostics feature and `VICTORY_D3D12_DEBUG=1` on this exact configuration, A/B the gate off
 at the same length (expected clean), and narrow the interaction - most likely the sparse-adapter path
 or a promotion under the check - then fix it with a deterministic test and a same-stage A/B.
+
+## 111. The debug layer is not installed on this machine; DRED is the available oracle - and the class-gate
+## loss is a rare, non-reproduced event
+
+Round 84 followed section 110's next step. Two facts:
+
+* **the D3D12 debug layer is unavailable**: the diagnostics build with `VICTORY_D3D12_DEBUG=1` logs
+  `no D3D12 debug layer error=... (0x887A002D)` (DXGI_ERROR_SDK_COMPONENT_MISSING). Installing the
+  Graphics Tools optional feature would be an operating-system change, which the standing boundaries
+  forbid - so naming the hung command through the debug layer is **UNKNOWN/BLOCKED on this machine**
+  (not tried again this round).
+* **DRED is the available oracle** and is on this build's diagnostics path:
+  `VICTORY_D3D12_DRED=1` logs `crash tracing on (device-removed data) breadcrumbs=true markers=true`,
+  and the layer's device-removal report is designed to name the list and commands through those
+  breadcrumbs (`host.rs` `dred_on`, the diagnostic note in every removal message already points at the
+  debug layer first and DRED is the fallback that needs no extra OS component).
+
+**Flakiness of the section-110 event (EXPERIMENTALLY-VERIFIED):** the gate configuration (CHECK=1,
+HISTORY_START=0xafa3d0000, PATROL=1, FRAMES=0, VICTORY_UPCOPY_NO_MIRROR=1) has now been run seven times:
+`gate-nomirror-r88` (90 s, plain release build) **lost the device** (0x887A0006, fence 4615); the repeats
+`gate-nomirror-r294` (60 s), `gate-debug2-r90` (60 s, diagnostics build + the unavailable debug switch),
+and `gate-dred-r91/r92/r93/r94` (90 s each, diagnostics build + `VICTORY_D3D12_DRED=1`) were **all clean**
+(world_reached=True, failure_lines=0; every run left no leftover process). So the loss is a rare,
+non-deterministic event under this configuration - not a deterministic invalid command - which is why
+the debug/breadcrumb oracle has not been able to name it yet; it needs either many more repetitions or
+a way to reproduce under load.
+
+Next: catch the event with DRED on and read its breadcrumbs (a repeat harness of the gate configuration,
+e.g. six 90 s runs with `VICTORY_D3D12_DRED=1`; each removal report names the list and last commands),
+and in parallel characterise it - whether it only happens in the first run after a (re)build or under
+host load, and whether the patrol instruments are a factor (a gate+check run without PATROL/FRAMES is
+the isolation A/B). The gate stays off by default until the event is explained.
