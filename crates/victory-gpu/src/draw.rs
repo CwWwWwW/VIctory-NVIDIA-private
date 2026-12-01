@@ -6526,6 +6526,37 @@ impl State {
         Some((scratch, at, SLOT, true))
     }
 
+    /// A watched indirect dispatch (\`VICTORY_INDIRECT_WATCH=1\`; diagnostics, design section 137): the
+    /// record as the layer is about to read it - from title memory and from the copy's CPU side - and
+    /// whether a flight has that range declared and not yet landed. The failing sparse runs stop at
+    /// an indirect compute dispatch whose arguments come from a GPU-written work list; this says
+    /// whether the layer was reading the title's bytes or a flight's not-yet-merged ones.
+    fn watch_indirect(shadow: &crate::shadow::Shadow, arguments: u64, offset: u64, kind: u32, stride: u32, max: u32) {
+        static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        if !*ON.get_or_init(|| std::env::var_os("VICTORY_INDIRECT_WATCH").is_some_and(|v| v == "1")) {
+            return;
+        }
+        static SAID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        if SAID.fetch_add(1, std::sync::atomic::Ordering::Relaxed) >= 4000 || kind != 2 || max != 1 {
+            return;
+        }
+        let mut title = [0u8; 16];
+        let read = crate::host::read_into(arguments as *const u8, &mut title);
+        let copy = shadow.pre_state_bytes(offset as usize, 16);
+        let pending = shadow.pending_covers(offset as usize, 16);
+        tracing::info!(
+            frame = crate::frame::current(),
+            address = format_args!("{arguments:#x}"),
+            offset = format_args!("{offset:#x}"),
+            stride,
+            read,
+            title = format_args!("{:02x?}", title),
+            copy = format_args!("{:02x?}", copy),
+            pending,
+            "watched indirect dispatch: the record as the layer is about to read it"
+        );
+    }
+
     /// Indirect execution of a one-argument signature of `kind` (PC
     /// numbering: 0 draw, 1 indexed draw, 2 dispatch, 10 mesh dispatch) with
     /// records `stride` bytes apart at title address `arguments`, and the
@@ -6639,6 +6670,7 @@ impl State {
         if batch.is_some() {
             self.window = None;
         }
+        Self::watch_indirect(&args, arguments, args.offset(arguments), kind, stride, max);
         // A window of records clamped in one pass (`windows`): for single
         // records without a count buffer, drawn by shaders that store to no
         // buffer. Anything else ends the window: it uses the scratch buffer
@@ -6689,6 +6721,7 @@ impl State {
                     _ => (stride, max),
                 };
                 args.refresh(list, arguments, len.max(u64::from(step) * u64::from(records)));
+                Self::watch_indirect(&args, arguments, offset, kind, stride, max);
                 if let Some((s, at)) = &counter {
                     s.refresh(list, *at, 4);
                 }

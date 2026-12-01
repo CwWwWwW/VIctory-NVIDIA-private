@@ -8463,6 +8463,18 @@ impl Shadow {
         unsafe { std::slice::from_raw_parts(self.data().add(at).cast_const(), to - at) }.to_vec()
     }
 
+    /// Diagnostics (\`VICTORY_INDIRECT_WATCH\`): whether a flight has \`[at, at + len)\` of this copy
+    /// declared written and not yet landed - the range a refresh must not read as if it were the
+    /// title's (design section 137).
+    pub(crate) fn pending_covers(&self, at: usize, len: usize) -> bool {
+        self.pending
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .iter()
+            .copied()
+            .any(|(a, b)| a < at + len && b > at)
+    }
+
     /// Diagnostics: the offsets whose bytes have not gone to the card's side
     /// yet.
     pub(crate) fn card_dirty_now(&self) -> Vec<(usize, usize)> {

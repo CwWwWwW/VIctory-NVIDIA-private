@@ -848,3 +848,13 @@ Diagnostics build + `VICTORY_D3D12_DRED=1`, four default-sparse runs: `dred3-a` 
 Failure-time memory (section-133 dump): committed 15,372 / 16,365 MB; card 6,104 / 6,351 MB of 6,867 / 7,041 MB (89/90 %); shared 1,805 / 2,395 MB.
 
 Next: (1) capture the 128-byte indirect argument block for the watched pipeline (env-gated, last few values with frame/list/pipeline) to see whether the dispatch's counts are the title's or garbage; (2) map the argument address to its copy/holder at the removal and check whether it is sparse/title-sent; (3) read the shader's translated code for unbounded loops as the alternative; (4) dense-shadow verifier, then S3/S4, adaptive defaults, slot eviction, final A/B and cleanup.
+
+## Round 111 (2026-12-01): indirect-dispatch watch instrument; the failing frame's argument records are zeros on the title side and not pending
+
+Recovered state: branch at `e696713` (clean, normal release). Priority: memory workstreams 1-2. Selected item: design 136 next step 1 (capture the indirect argument block).
+
+Code: `Shadow::pending_covers` + `State::watch_indirect` (`VICTORY_INDIRECT_WATCH=1`): for every kind-2 max-1 indirect dispatch, logs frame, address/offset, stride, title-memory 16 bytes, copy-side bytes and pending, capped at 4,000 lines. Build ok; tests 969/0/59.
+
+Run `iw-a` (default sparse + watch): device lost; pipeline `4fb416369fc50b6e` first bind at frame 945, removal 23 s later; the last watched records are all frame 945 and all show title 16 zeros, copy None, pending false at several argument addresses. So the executed arguments are not in title memory or in the pre-state - they are the card side's bytes written by earlier dispatches of the same frame and read by the clamp pass on the GPU; the CPU-side watch cannot see them and the stale-title-bytes variant is ruled out for these records.
+
+Next: (a) settlement experiment `VICTORY_INDIRECT_SETTLE=1` (land flights before preparing a single-record indirect dispatch) - if clean, implement the precise ordering fix and re-run the paired block; (b) GPU-side readback ring before the indirect execution; then the dense-shadow verifier, S3/S4, adaptive defaults, slot eviction, final A/B and cleanup.
