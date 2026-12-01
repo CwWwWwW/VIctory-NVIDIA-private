@@ -443,3 +443,16 @@ Verification (EXPERIMENTALLY-VERIFIED):
 
 Next, in order (memory-only): (1) extend the VA-range check to the remaining sites (pairs pass UAV over a copy's buffer, indirect dispatch writes, by-address raw UAV slots, draw-side root UAV, ambient/gpudetile) and add the submission-granularity ring (16-byte target copies appended after each recorded submission) to bisect the frame-level changes to one submission; (2) name and fix the writer with a deterministic test + same-stage A/B (acceptance: 0 differing at-rest reports for the target); (3) class gate switch (`VICTORY_UPCOPY_NO_MIRROR=1`), phase 4 S3/S4, adaptive-default review, slot eviction, final A/B and obsolete-path cleanup. GDKX resumes only after memory workstreams 1-2 are done.
 
+## 2026-12-01, round 75: the VA-range check extended to the compare result buffer - still no overlap
+
+Recovered state: branch `feat/pc-native-memory` at `990990e` (clean). Priority: memory workstreams 1-2 before GDKX. Selected item: extend the VA-range check to the remaining layer-written UAV destinations (handoff Round 103 next step).
+
+Change (`crates/victory-gpu/src/host.rs`; diagnostics only, off by default): `upcheck::note_uav_va` calls at the five `differs_gpu` sites of the batch/plan/range compare passes, so the shared compare result buffer is range-checked against the target copy too.
+
+Verification (EXPERIMENTALLY-VERIFIED):
+- build exit 0; title run `run-patrol7-r75` (120 s; CHECK=1, HISTORY_START=0xafa3d0000, PATROL=1, FRAMES=0; logs `C:\work\run-r270.log`, `run-patrol7-r75.err.log`): world_reached=True, failure_lines=0, no device removals, no leftover process.
+- **VA-range check: 0 hits** at the `differs_gpu` sites; at-rest patrol still 14 changes / 15 observations, `title_changed=0`. Together with round 74 this exonerates every UAV destination of the compare machinery (per-copy `before_gpu` and shared `differs_gpu`).
+- `victory-gpu --lib` 963/1/59 with the known flake `host::card_steps::tests::places_written_after_sending_are_learned`; rerun alone passes (1/0, 1022 filtered), consistent with the documented flake (patrol is off in unit tests).
+
+Next, in order (memory-only): (1) implement the submission-granularity ring (design section 100 second layer): a 16-byte copy of the target appended after each recorded submission into a small shared ring, read at the next settled moment, so the frame-level changes bisect to one submission and can be matched with the layer's per-submission names; (2) name and fix the writer with a deterministic test + same-stage A/B (acceptance: 0 differing at-rest reports for the target); (3) class gate switch (`VICTORY_UPCOPY_NO_MIRROR=1`), phase 4 S3/S4, adaptive-default review, slot eviction, final A/B and obsolete-path cleanup. GDKX resumes only after memory workstreams 1-2 are done.
+

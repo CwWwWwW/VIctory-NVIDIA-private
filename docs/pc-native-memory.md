@@ -3717,3 +3717,32 @@ by-address raw UAV slots in `draw.rs`/`memory.rs`, the draw-side root UAV value 
 copy of the target appended after each recorded submission, read at the next settled moment) remains the
 instrument that can bisect the frame-level changes to one submission if the VA sources stay clean.
 
+## 102. The VA-range check extended to the compare passes' result buffer: still no overlap
+
+Round 75 covered the other half of the layer's own compare machinery: the shared `differs_gpu` result
+buffer of the batch, plan-key and range-compare passes (`host.rs`; the five `SetComputeRootUnorderedAccessView
+(4|3|2, differs_gpu)` sites). `upcheck::note_uav_va` now checks each of those ranges against the target
+copy's card buffer as well, so a stale or aliased shared result buffer would be named even though it is
+not a per-copy hash buffer.
+
+**Run (`run-patrol7-r75`, 120 s; CHECK=1, HISTORY_START=0xafa3d0000, PATROL=1, FRAMES=0; logs
+`C:\work\run-r270.log`, `run-patrol7-r75.err.log`).** world_reached=True, failure_lines=0, no device
+removals, no leftover process; release build exit 0. **VA-range check: 0 hits** at the `differs_gpu`
+sites too, and the at-rest patrol still caught 14 changes in 15 observations with `title_changed=0`.
+With section 101 this exonerates every UAV destination of the compare machinery (both the per-copy
+`before_gpu` hash buffers and the shared `differs_gpu` result buffer).
+
+`victory-gpu --lib` ran 963/1/59 with the known flake
+`host::card_steps::tests::places_written_after_sending_are_learned` failing once; rerun alone: 1 passed
+/ 0 failed (1022 filtered out), consistent with the flake recorded in the handoff, not with the
+instrument (the patrol is off unless `VICTORY_UPCOPY_PATROL=1` and the unit tests do not set it).
+
+Next: the submission-granularity ring (section 100's second layer) is now the decisive instrument - a
+16-byte copy of the target appended after each recorded submission into a small shared ring, read at the
+next settled moment, so the frame-level changes bisect to one submission and can be matched with the
+layer's per-submission names. The inventory of the remaining own-pass UAV sites (ambient, gpudetile,
+mirror, tiles, awake, pair-miss, defrag counter, sampled, faults, indirect argument writes) are all
+resource-typed own buffers and write only their own memory; the by-address raw-slot path is also
+resource-typed. If the ring shows the writer is a submission containing one of those passes, that pass's
+own buffer VA tracking becomes the suspect.
+

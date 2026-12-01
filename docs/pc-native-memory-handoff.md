@@ -1374,4 +1374,22 @@ title_changed=0. The cached before-hash VA hypothesis is refuted at those sites.
   review, slot eviction, final A/B and obsolete-path cleanup. GDKX resumes only after memory
   workstreams 1-2 are complete (goal revision 4).
 
+## Round 104 (2026-12-01): the VA-range check extended to the compare result buffer - still no overlap
+
+Worklist round 75, design section 102. `note_uav_va` now also checks the five `differs_gpu` UAV sites of
+the batch/plan/range compare passes. Run `run-patrol7-r75` (120 s; CHECK=1,
+HISTORY_START=0xafa3d0000, PATROL=1, FRAMES=0; logs `C:\work\run-r270.log`,
+`run-patrol7-r75.err.log`): world_reached=True, failure_lines=0, no device removals, no leftover
+process; **0 VA-range hits**; at-rest patrol 14 changes / 15 observations with title_changed=0.
+Together with Round 103 every UAV destination of the compare machinery is exonerated. Note: lib suite
+ran 963/1/59 with the known flake `host::card_steps::tests::places_written_after_sending_are_learned`,
+which passes alone (1/0) - documented flake, patrol off in tests.
+- Next, in order (memory-only): (1) the submission-granularity ring (design section 100 second layer): a
+  16-byte copy of the target appended after each recorded submission into a small shared ring, read at
+  the next settled moment, bisecting the frame-level changes to one submission for matching with the
+  layer's per-submission names; (2) name and fix the writer with a deterministic test and a same-stage
+  A/B (acceptance: 0 differing at-rest reports for the target); (3) class gate switch
+  (`VICTORY_UPCOPY_NO_MIRROR=1`), phase 4 S3/S4, adaptive-default review, slot eviction, final A/B and
+  obsolete-path cleanup. GDKX resumes only after memory workstreams 1-2 are complete (goal revision 4).
+
 
