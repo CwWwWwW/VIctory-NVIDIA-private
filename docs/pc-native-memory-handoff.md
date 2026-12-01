@@ -1109,3 +1109,35 @@ has its fallback (design section 22), and the decisions replay in unit tests wit
   adaptive default under a quiet machine and a heavy world; (5) a slot-eviction design for the 17.7
   thousand held copies; (6) same-stage comparisons, failure counting and small revertible commits; no
   default is left on this laptop's numbers alone.
+- Round 95 (2026-12-01): the FSSM wave-size flag settled on real title containers (worklist round 66,
+  docs/research/title-shader-census.md). One run with the runtime's shader saver
+  (`VICTORY_SHADER_SAVE`, the existing `C:\work\victory-test\run-arm.ps1` harness, 90 s of gameplay, log `C:\work\run-r244.log`)
+  saved the title's own containers: **2010 shaders, all 2010 translated, 0 "shader does not
+  translate"**, world_reached=True, failure_lines=0, no device removals. Census: CS 653 / MS 380 /
+  PS 785 / VS 192; every container exactly 1 native blob, FSSM 0x101, 1 stage record; XDAT kinds
+  exactly {0x07, 0x0d, 0x12} (the title's build strips xbop and the 0x10 blob that fresh official-dxc
+  output carries). **FLAG_WAVE32 (record bit 5): CS 234/653 (35.8%), PS 244/785 (31.1%), VS 0/192,
+  MS 0/380**, and the official `dxc -dumpbin` on the same real containers prints
+  `enable_wave32: 1`/`WaveSize=32` exactly when bit 5 is set and 0/64 when clear - so
+  `native.rs`'s documented flag is confirmed on real data, needs no change, and the wave32/wave64
+  sides of the IR lane model and fold path are exercised by title data. Round 65's synthetic
+  `[WaveSize(32)]` anomaly is a toolchain/corpus quirk (DXIL PSV 32, native 64, flag clear; UNKNOWN
+  which build flag would make the precompile honour it); the corpus factory takes wave32 coverage from
+  real containers. No code change this round; the other 14-16 flag-word bits per stage remain
+  undecoded (next calibration target).
+- Memory objective status (the owner's 2026-12-01 question, recorded here for continuity): mechanisms
+  are in and measured (sections 11-20, 42, 44, 46-60, 72, and the up-copy check of 79-93), but the
+  migration is not complete: the sparse pre-state holder (section 45) is behind `VICTORY_PRE_STATE`
+  and the dense mirror is still the default (phase 4 S3/S4 open); one divergent card-side copy still
+  has an unexplained writer after the send (sections 79-93, Round 87 - next instrument is the patrol);
+  the adaptive default review, the 17.7k held-copies slot-eviction design, and the final A/B plus old
+  mechanism/test cleanup remain. Rough distance: ~85-90% of the mechanism work, ~60-70% of the
+  complete migration and verification; the risk is concentrated in the patrol/phase-4 items.
+- Next, in order: (1) the memory patrol instrument for the post-send writer of the divergent card-side
+  copy, then the class gate as its own switch (VICTORY_UPCOPY_NO_MIRROR=1); (2) phase 4 S3/S4 (sparse
+  holder default flip, dense-mirror deletion, by-address one-buffer rewrite) only once the patrol has
+  an answer; (3) decode the other FSSM flag-word bits by dumpbin correlation and extend the corpus
+  with feature flags and the remaining header calibrations (d3d12_xs.h/d3d12shader_xs.h vs victory-gpu
+  tables, XG computer oracle); (4) the adaptive default under a quiet machine and a heavy world;
+  (5) slot-eviction design for the 17.7 thousand held copies; (6) same-stage comparisons, failure
+  counting and small revertible commits; no default is left on this laptop's numbers alone.
