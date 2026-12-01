@@ -16398,6 +16398,13 @@ impl Host {
     pub(crate) fn mapped_card_memory(&self) -> bool {
         static THERE: OnceLock<bool> = OnceLock::new();
         *THERE.get_or_init(|| {
+            // `VICTORY_MAPPED_CARD=0`: the class off (a review switch). The copies that would take
+            // card memory the CPU maps fall back to their stock paths (staging, mirrors, system
+            // memory), so a run can be compared with and without the class - design section 134.
+            if !crate::toggled!("VICTORY_MAPPED_CARD") {
+                tracing::info!(supported = false, "card memory the CPU maps");
+                return false;
+            }
             let mut options = D3D12_FEATURE_DATA_D3D12_OPTIONS16::default();
             // SAFETY: writes `options` of the given size.
             let ok = unsafe {
