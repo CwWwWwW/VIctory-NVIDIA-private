@@ -25,6 +25,7 @@ use std::thread::ThreadId;
 
 use victory_formats::texture::{
     self, Dimension, Error, Layout, Swizzle, Texture, TextureDesc, layout_swizzle,
+    suggest_swizzle,
 };
 
 use super::xasync::{E_INVALIDARG, E_NOTIMPL};
@@ -73,14 +74,18 @@ fn dimension(kind: u32) -> Option<Dimension> {
 /// 0 and puts the result in the description's layout field.
 ///
 /// A layout field holding a swizzle mode (`0x100 | mode`) is
-/// ignored, and `64KB_UNDEFINED_SWIZZLE` marks a reserved (tiled) resource,
-/// which gets the mode the device and computers give such textures
-/// ([`layout_swizzle`]); otherwise the library's pick for the dimension and
-/// flags. The answer is in layout encoding.
+/// ignored; `64KB_UNDEFINED_SWIZZLE` marks a reserved (tiled) resource, which
+/// takes the driver's suggestion for it (`SW_64KB_D`); otherwise
+/// [`suggest_swizzle`]'s pick for the dimension, the use (depth, render
+/// target, unordered access) and the flags. The answer is in layout encoding.
 ///
-/// shortcut: the flags (optimize for performance, the default, or for
-/// memory footprint) are not looked at: what the driver picks for a small
-/// footprint is not documented.
+/// The flags are implemented since round 59 of the engineering worklist: 2
+/// (optimize for memory footprint) gives render targets and UAV textures
+/// `SW_4KB_S`, where 0/1 (performance, the default) give them `SW_64KB_R_X`;
+/// depth always takes `SW_64KB_Z_X` and 1D `LINEAR`. The rules are the ones
+/// the GDK's own `xg_xs.dll` returned (the analysis document's section 5.2
+/// table), not a guess. A depth texture with the reserved layout still
+/// has no documented suggestion and is refused.
 pub extern "system" fn XGSuggestSwizzleMode(
     desc: *const ResourceDesc,
     flags: u32,
@@ -98,10 +103,13 @@ pub extern "system" fn XGSuggestSwizzleMode(
         l @ (texture::LAYOUT_64KB_UNDEFINED | texture::LAYOUT_64KB_STANDARD) => l,
         _ => 0,
     };
-    if flags != 0 {
-        tracing::debug!(flags, "swizzle mode suggestion flags not looked at");
+    // `XG_SUGGEST_SWIZZLE_MODE_FLAG_OPTIMIZE_FOR_MEMORY_FOOTPRINT` (2): the other values (0,
+    // 1 = performance) are the driver's default.
+    let memory_footprint = flags == 2;
+    if flags > 2 {
+        tracing::debug!(flags, "swizzle mode suggestion flags beyond 2");
     }
-    match layout_swizzle(dim, layout, desc.flags) {
+    match suggest_swizzle(dim, layout, desc.flags, memory_footprint) {
         Some(mode) => {
             *out = SWIZZLED | mode.0;
             tracing::debug!(
@@ -1566,13 +1574,36 @@ mod tests {
         assert_eq!(out, 0x118);
         // A 1D texture has no tiled layout, whatever its use.
         d.dimension = TEXTURE_1D;
+        d.flags = 0;
         XGSuggestSwizzleMode(&d, 0, &mut out);
         assert_eq!(out, 0x100);
+
+        // Unordered access is a render-target-like use: the XOR mode when optimizing for
+        // performance, the standard 4 KiB mode for a small footprint (the official table).
+        d.dimension = TEXTURE_2D;
+        d.flags = texture::ALLOW_UNORDERED_ACCESS;
+        XGSuggestSwizzleMode(&d, 0, &mut out);
+        assert_eq!(out, 0x11b);
+        XGSuggestSwizzleMode(&d, 2, &mut out);
+        assert_eq!(out, 0x105, "memory footprint: UAV");
+
+        // Memory footprint: a render target falls back to the standard 4 KiB mode; a depth
+        // texture keeps its XOR mode; a plain texture is unchanged.
+        d.flags = texture::ALLOW_RENDER_TARGET;
+        XGSuggestSwizzleMode(&d, 2, &mut out);
+        assert_eq!(out, 0x105, "memory footprint: render target");
+        d.flags = texture::ALLOW_DEPTH_STENCIL;
+        XGSuggestSwizzleMode(&d, 2, &mut out);
+        assert_eq!(out, 0x118, "memory footprint: depth");
+        d.flags = 0;
+        XGSuggestSwizzleMode(&d, 2, &mut out);
+        assert_eq!(out, 0x105, "memory footprint: plain");
     }
 
     /// 64 KiB layouts (`XG_TEXTURE_LAYOUT` 2 and 3) are laid out in
     /// the standard 64 KiB mode, exactly as `0x100 | SW_64KB_S`; 2 marks a
-    /// tiled resource, which the suggestion keeps 64 KiB.
+    /// tiled resource, which the suggestion gives the display swizzle
+    /// (`0x10a`) while its layout stays the 64 KiB tiles.
     #[test]
     fn sixty_four_kib_layouts() {
         let size = |c: This| slot::<extern "system" fn(This) -> u64>(c, 3)(c);
@@ -1604,10 +1635,12 @@ mod tests {
         let mut out = 0;
         let mut d = desc(512, 512, 1, 28, 2);
         assert_eq!(XGSuggestSwizzleMode(&d, 0, &mut out), S_OK);
-        assert_eq!(out, 0x109);
+        // A reserved/tiled resource is suggested the display swizzle (official oracle table;
+        // its layout and size are still the 64 KiB tiles the computers give it).
+        assert_eq!(out, 0x10a);
         d.flags = texture::ALLOW_RENDER_TARGET;
         assert_eq!(XGSuggestSwizzleMode(&d, 0, &mut out), S_OK);
-        assert_eq!(out, 0x109, "tiled render targets too");
+        assert_eq!(out, 0x10a, "tiled render targets too");
         // No 64 KiB mode without XOR for depth: refused, not guessed.
         d.flags = texture::ALLOW_DEPTH_STENCIL;
         assert_eq!(XGSuggestSwizzleMode(&d, 0, &mut out), E_NOTIMPL);

@@ -166,3 +166,39 @@ DXIL part payload (all SOURCE-CONFIRMED against native.rs's documented layout):
 - `cargo test -p victory-shader --lib` (HEAD 097378b): 462 passed / 0 failed / 9 ignored, 397.93 s.
 - `dxc -T cs_6_6 ...`: exit 0, 4136-byte container; `dxc -dumpbin`: exit 0, 331 lines.
 - `victory translate u1_cs.bin --list`: exit 0, 1/1 programs translated, 1/1 compute DXIL emitted.
+
+## 2026-12-01, round 59: XGSuggestSwizzleMode corrected to the official rules (code generation/repair, area 3; grounded in instruction/format understanding, area 1)
+
+Selected item: the GDK analysis document's P0 "XGSuggestSwizzleMode correction" (its section 6, D2; evidence table in its section 5.2 from calling the GDK's own `xg_xs.dll`). Source-confirmed defect in `crates/victory-hle/src/modules/xg.rs`: the flags were not looked at (its own comment: "the flags ... are not looked at"), a reserved/tiled resource kept `SW_64KB_S`, and an unordered-access texture was treated as "other" (4 KiB standard).
+
+Old behaviour (SOURCE-CONFIRMED at `502e333`):
+- flags ignored entirely ("swizzle mode suggestion flags not looked at");
+- layout `64KB_UNDEFINED_SWIZZLE` (2, reserved) and `64KB_STANDARD_SWIZZLE` (3) both `SW_64KB_S` (0x109);
+- render target `SW_64KB_R_X` (0x11b), depth `SW_64KB_Z_X` (0x118), 1D `LINEAR` (0x100), else `SW_4KB_S` (0x105); a UAV texture fell into "else" (0x105).
+
+Official rules (DOCUMENT-SUPPORTED: GDK analysis section 5.2 table, obtained by calling the official `xg_xs.dll`; header semantics SOURCE-CONFIRMED in `E:\...\GXDK\gameKit\Include\Scarlett\xg_xs.h` lines 655-680: layout=2 marks a reserved/tiled resource, flags 1/2 = performance/memory-footprint):
+- 1D -> LINEAR (0x100) for every flag;
+- reserved (layout 2) -> `SW_64KB_D` (0x10a);
+- standard 64 KiB (layout 3) -> `SW_64KB_S` (0x109);
+- depth/stencil -> `SW_64KB_Z_X` (0x118) for every flag;
+- render target or unordered access -> `SW_64KB_R_X` (0x11b) for flags 0/1 (performance) and `SW_4KB_S` (0x105) for flags 2 (memory footprint);
+- everything else -> `SW_4KB_S` (0x105).
+A depth texture with the reserved layout has no documented suggestion and stays refused (`E_NOTIMPL`, UNKNOWN).
+
+What changed (new invariant):
+- `victory-formats::texture` gained `pub fn suggest_swizzle(dimension, layout, flags, memory_footprint)` implementing exactly the table above, plus the `ALLOW_UNORDERED_ACCESS` (4) constant; `layout_swizzle` is unchanged on purpose - it computes layout and size of the device and the computers, where a reserved resource still lays out in the standard 64 KiB tiles (the computers' size for layout 2 equals the 0x109 layout's, as the existing test asserts); whether the console's computer uses the display mode for layout 2 is UNKNOWN.
+- `victory-hle::modules::xg::XGSuggestSwizzleMode` now calls `suggest_swizzle` with `memory_footprint = (flags == 2)`; flags above 2 are logged; the old shortcut comment was replaced with the implemented rules and the trace of what it used to do.
+- Tests updated/added: `suggest_swizzle`'s official table as a unit test in `victory-formats` (reserved 0x10a, RT 0x11b/0x105, depth 0x118 both, UAV 0x11b/0x105, 1D 0x100, 3D 0x105, standard 0x109, depth+reserved None); `victory-hle`'s `suggestions_follow_the_use` extended with UAV and the three memory-footprint cases, and `sixty_four_kib_layouts` now expects the reserved suggestion 0x10a while its layout/size assertions are unchanged.
+
+Verification (EXPERIMENTALLY-VERIFIED):
+- `cargo test -p victory-formats --lib texture` -> 36 passed / 0 failed / 0 ignored.
+- `cargo test -p victory-hle --lib xg::` -> 15 passed / 0 failed / 0 ignored.
+- `cargo test -p victory-formats --lib` -> 81 passed / 3 failed / 7 ignored; the three failures are `bcpack::tests::oracle_parity_*`, and an A/B with the change stashed proves they fail identically at HEAD `502e333` - pre-existing, not caused by this round (they compare BCPack against an oracle that this workspace does not have; recorded, not fixed here).
+- `cargo test -p victory-hle --lib` -> 423 passed / 1 failed / 5 ignored; the failure is `modules::xmem::tests::a_read_by_range_waits_only_for_a_remapping_that_meets_it`, the known load-sensitive flake - it passes alone (`1 passed`).
+- Same-stage title run with the change (`C:\work\victory-test\run-arm.ps1 -Name suggest-r59 -GameplaySeconds 120`): `world_reached=True`, `failure_lines=0`, no device removals. Baseline comparison is the same harness at the same stage; this is one run, not an A/B pair.
+- `cargo build --release -p victory` -> exit 0 (the exe the run used).
+
+Observations and remaining work:
+- The oracle table's rows not covered by tests: UAV+depth combined flags, reserved+UAV, multi-sample variants, and whether the computers' layout for a reserved resource should use the display mode (UNKNOWN; no crash or failure on the title run).
+- The bcpack oracle-parity failures are a separate open item (needs the oracle's presence and provenance, and any mismatch triaged as defect vs captured-vector drift); recorded here for the next round.
+- Next for this area: use the extracted GXDK `xg_xs.dll` as the oracle for the computers' size/alignment against `layout_swizzle` (the GDK analysis section 5.2 also records official size/alignment numbers), then the header-calibration items (d3d12_xs.h/d3d12shader_xs.h against victory-gpu, XGameErr.h against HLE literals).

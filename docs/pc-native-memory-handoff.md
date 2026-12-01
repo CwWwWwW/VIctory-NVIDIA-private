@@ -1015,13 +1015,27 @@ has its fallback (design section 22), and the decisions replay in unit tests wit
   tracked 2 descriptors and emitted 1 of 1 compute DXIL** - the official toolchain's output goes
   through the current translator end to end (HEAD 097378b). Baseline `victory-shader` suite: 462
   passed / 0 failed / 9 ignored in 397.93 s. The E: package itself was not modified.
+- Round 89 (2026-12-02): XGSuggestSwizzleMode corrected to the official rules (docs/engineering-
+  worklist.md, round 59). Old behaviour at 502e333: flags ignored, reserved layout (2) kept 64KB_S,
+  UAV treated as 'other' (4KB_S). New: `victory-formats::texture::suggest_swizzle` implements the
+  oracle table recorded in the GDK analysis section 5.2 (1D LINEAR; reserved 64KB_D; standard 64KB_S;
+  depth 64KB_Z_X always; RT/UAV 64KB_R_X for performance and 4KB_S for memory-footprint; else 4KB_S),
+  `xg::XGSuggestSwizzleMode` uses it with `memory_footprint = (flags == 2)`, and `layout_swizzle` is
+  deliberately unchanged (device/computer layout still standard 64 KiB tiles for reserved resources).
+  Tests: formats texture 36/0, hle xg 15/0; full formats 81 passed + 3 pre-existing bcpack
+  oracle_parity failures (A/B with the change stashed proves identical at HEAD), full hle 423 passed +
+  the known xmem load flake (passes alone); same-stage title run `suggest-r59` 120 s: world reached,
+  failure_lines=0, no device removals. Next: use the extracted `xg_xs.dll` as the oracle for the
+  computers' size/alignment against layout_swizzle; then header calibration (d3d12_xs.h/
+  d3d12shader_xs.h vs victory-gpu, XGameErr.h vs HLE literals); the bcpack oracle-parity failures are
+  a separate open item (oracle presence/provenance).
 - Next, in order: (1) the GDKX corpus factory (C1/C2 of the GDK document): expand the reference corpus
   (PS/VS/MS/lib, wave64, -Zi PDB variants, both console targets), scripted field diff against
   native.rs, and use the official `-dumpbin` as the reference for a GFX10 decode differential; then the
-  header calibration items (d3d12_xs.h/d3d12shader_xs.h against victory-gpu's tables, xg_xs.h against
-  victory-formats::xg, XGameErr.h against HLE literals); (2) the patrol instrument for the
-  post-send writer of the one memory copy, then split the class gate into its own switch
-  (`VICTORY_UPCOPY_NO_MIRROR=1`) so a sparse-capable check can watch the sparse path; (3) watch the
-  adaptive default under a quiet machine and a heavy world; (4) a slot-eviction design for the 17.7
-  thousand held copies; (5) same-stage comparisons, failure counting and small revertible commits; no
-  default is left on this laptop's numbers alone.
+  header calibration items (d3d12_xs.h/d3d12shader_xs.h against victory-gpu's tables, XGameErr.h
+  against HLE literals) and the XG computer oracle; (2) the patrol instrument for the post-send writer
+  of the one memory copy, then split the class gate into its own switch (`VICTORY_UPCOPY_NO_MIRROR=1`)
+  so a sparse-capable check can watch the sparse path; (3) watch the adaptive default under a quiet
+  machine and a heavy world; (4) a slot-eviction design for the 17.7 thousand held copies; (5)
+  same-stage comparisons, failure counting and small revertible commits; no default is left on this
+  laptop's numbers alone.

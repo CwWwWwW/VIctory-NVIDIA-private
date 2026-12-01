@@ -1394,6 +1394,8 @@ pub fn format(dxgi: u32) -> Option<Format> {
 pub const ALLOW_RENDER_TARGET: u32 = 1;
 /// `D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL` (`XG12_RESOURCE_MISC_ALLOW_DEPTH_STENCIL`).
 pub const ALLOW_DEPTH_STENCIL: u32 = 2;
+/// `D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS` (`XG12_RESOURCE_MISC_ALLOW_UNORDERED_ACCESS`).
+pub const ALLOW_UNORDERED_ACCESS: u32 = 4;
 
 /// `XG_TEXTURE_LAYOUT_64KB_UNDEFINED_SWIZZLE`: 64 KiB tiles in a swizzle of
 /// the driver's choosing, how a reserved (tiled) resource is described
@@ -1435,6 +1437,45 @@ pub fn layout_swizzle(dimension: Dimension, layout: u32, flags: u32) -> Option<S
         }
         l if l & !0xff == 0x100 => Swizzle(l & 0xff),
         _ => return None,
+    })
+}
+
+/// `XGSuggestSwizzleMode(dimension, layout, resource flags, flags)`'s pick: the library's
+/// suggestion for a texture the title is about to create (docs/engineering-worklist.md, round 59).
+///
+/// The rules are the ones the GDK's own `xg_xs.dll` returned for the cases recorded in the
+/// GDK analysis document (section 5.2 - official oracle table):
+///
+/// - 1D: `LINEAR`, whatever the flags;
+/// - `64KB_UNDEFINED_SWIZZLE` (2, a reserved/tiled resource): `SW_64KB_D` - the suggestion the
+///   driver gives such a texture; the layout's own size/placement are still the 64 KiB tiles
+///   ([`layout_swizzle`] keeps `SW_64KB_S` there, as before, because that is what the layout
+///   computers and the device were measured to use);
+/// - `64KB_STANDARD_SWIZZLE` (3): `SW_64KB_S` - the swizzle the name states;
+/// - otherwise (0/1): a depth/stencil texture takes `SW_64KB_Z_X` always; a render target or an
+///   unordered-access texture takes `SW_64KB_R_X` when optimizing for performance (flags 0/1) and
+///   `SW_4KB_S` when optimizing for memory footprint (flags 2); anything else takes `SW_4KB_S`.
+///   (Layout 1, row major, is a CPU layout and is not suggested; the caller normalizes it away.)
+///
+/// A depth/stencil texture with the reserved/tiled layout has no documented suggestion: `None`
+/// (the caller refuses it, as before), rather than a guess.
+pub fn suggest_swizzle(
+    dimension: Dimension,
+    layout: u32,
+    flags: u32,
+    memory_footprint: bool,
+) -> Option<Swizzle> {
+    let depth = flags & ALLOW_DEPTH_STENCIL != 0;
+    Some(match layout {
+        LAYOUT_64KB_UNDEFINED if dimension != Dimension::Tex1d && !depth => Swizzle::SW_64KB_D,
+        LAYOUT_64KB_STANDARD if dimension != Dimension::Tex1d && !depth => Swizzle::SW_64KB_S,
+        LAYOUT_64KB_UNDEFINED | LAYOUT_64KB_STANDARD => return None,
+        _ if dimension == Dimension::Tex1d => Swizzle::LINEAR,
+        _ if depth => Swizzle::SW_64KB_Z_X,
+        _ if flags & (ALLOW_RENDER_TARGET | ALLOW_UNORDERED_ACCESS) != 0 && !memory_footprint => {
+            Swizzle::SW_64KB_R_X
+        }
+        _ => Swizzle::SW_4KB_S,
     })
 }
 
@@ -1668,7 +1709,28 @@ mod tests {
     }
 
     #[test]
-    fn layout_fields_name_their_modes() {
+    /// `XGSuggestSwizzleMode`'s rules, as the GDK's own `xg_xs.dll` returned them for the cases
+/// recorded in the analysis document's section 5.2 table (values in layout encoding).
+#[test]
+fn suggested_swizzles_match_the_official_table() {
+    use Dimension::*;
+    let s = |d, l, f, m| suggest_swizzle(d, l, f, m).map(|x| 0x100 | x.0);
+    assert_eq!(s(Tex2d, 0, 0, false), Some(0x105), "plain 2D");
+    assert_eq!(s(Tex2d, 0, ALLOW_RENDER_TARGET, false), Some(0x11b), "render target");
+    assert_eq!(s(Tex2d, 0, ALLOW_RENDER_TARGET, true), Some(0x105), "render target, footprint");
+    assert_eq!(s(Tex2d, 0, ALLOW_DEPTH_STENCIL, false), Some(0x118), "depth");
+    assert_eq!(s(Tex2d, 0, ALLOW_DEPTH_STENCIL, true), Some(0x118), "depth, footprint");
+    assert_eq!(s(Tex2d, 0, ALLOW_UNORDERED_ACCESS, false), Some(0x11b), "UAV");
+    assert_eq!(s(Tex2d, 0, ALLOW_UNORDERED_ACCESS, true), Some(0x105), "UAV, footprint");
+    assert_eq!(s(Tex1d, 0, 0, false), Some(0x100), "1D");
+    assert_eq!(s(Tex3d, 0, 0, false), Some(0x105), "3D");
+    assert_eq!(s(Tex2d, LAYOUT_64KB_UNDEFINED, 0, false), Some(0x10a), "reserved");
+    assert_eq!(s(Tex2d, LAYOUT_64KB_UNDEFINED, ALLOW_RENDER_TARGET, true), Some(0x10a), "reserved RT");
+    assert_eq!(s(Tex2d, LAYOUT_64KB_STANDARD, 0, false), Some(0x109), "standard 64 KiB");
+    // A depth texture with the reserved layout has no documented suggestion.
+    assert_eq!(s(Tex2d, LAYOUT_64KB_UNDEFINED, ALLOW_DEPTH_STENCIL, false), None);
+}
+fn layout_fields_name_their_modes() {
         let s = |d, l, f| layout_swizzle(d, l, f);
         assert_eq!(s(Dimension::Tex2d, 0, 0), Some(Swizzle::SW_4KB_S));
         assert_eq!(s(Dimension::Tex2d, 0, ALLOW_RENDER_TARGET), Some(Swizzle::SW_64KB_R_X));
