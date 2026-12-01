@@ -635,9 +635,13 @@ pub(crate) fn no_mirror_stats() -> [u64; 4] {
     ]
 }
 
-/// Whether a promoted no-mirror copy keeps its pre-state as sparse 64 KiB pieces
-/// (`VICTORY_PRE_STATE=sparse`) instead of a dense mirror. Read when the first shader write is
-/// declared, so it takes a fresh start; `VICTORY_PRE_STATE=full` (and unset) keep the dense holder.
+/// Whether a promoted no-mirror copy keeps its pre-state as sparse 64 KiB pieces instead of a dense
+/// mirror. Read when the first shader write is declared, so it takes a fresh start. **Off by
+/// default**: the phase-4 S3 sparse flip was attempted and reverted (design section 113) - with it
+/// default on, the title lost the device in both same-stage runs (`s3-sparse-r100` before the world,
+/// `s3-sparse-r102` after it), while the dense control (`VICTORY_PRE_STATE=full`, `s3-dense-r101`) was
+/// clean; the sparse path's own defect must be fixed first. `VICTORY_PRE_STATE=sparse` asks for the
+/// sparse holder; unset, `full` and `dense` keep the dense one.
 static PRE_STATE_SPARSE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
 
 fn pre_state_sparse() -> bool {
