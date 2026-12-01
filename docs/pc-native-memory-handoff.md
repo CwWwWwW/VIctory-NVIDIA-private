@@ -879,9 +879,19 @@ has its fallback (design section 22), and the decisions replay in unit tests wit
   The triage to decide needs one more field per copy: what kind it is (title buffer one-sided /
   two-sided / window / placed) and whether it was ever sent; the check can ask Shadow for that. Suite
   964/0/59.
-- Next, in order: (1) the never-sent copies' triage: add the kind/was-sent field to the check's per-copy
-  line and answer whether such a copy can be read by a submitted draw before any send (a real defect
-  to fix in the send/first-use path) or only the check's invariant needs narrowing; then split the
+- Round 79 (2026-12-02): the never-sent copies - two hypotheses and the instrument (design section 81).
+  Reading the creation path: `buffer_sides` gives a two-sided title buffer a card-side piece cut from
+  a pool block and a zeroed CPU mirror, `Shadow::new` publishes the mirror as the reference, and **no
+  initial send is scheduled** (`card.dirty` starts empty; nothing between creation and `carded()`
+  marks the copy). So the non-zero leftovers are either (A) a piece not zeroed on block reuse/cut
+  (a defect if a draw reads the copy before the title first writes) or (B) an overlap with another
+  live copy's piece/block (an allocator defect - the address-like values would be that copy's bytes).
+  The instrument: record `buffer.GetGPUVirtualAddress()`+size of every created carded copy and check
+  the new range against the live ones (an overlap is (B) at once); if none, read the CPU-mapped piece
+  right after creation and count non-zero bytes ((A) if not zeros). Fix is small either way: zero-fill
+  the cut piece, or schedule the whole copy's first send in `shadow_for_use`. Suite 964/0/59.
+- Next, in order: (1) the never-sent copies' instrument above (overlap check + piece read at creation),
+  then the small fix it points at, with the up-copy check's at-rest line as the measure; then split the
   class gate (its own switch, `VICTORY_UPCOPY_NO_MIRROR=1`) so a sparse-capable check can watch the
   sparse path; (2) watch the adaptive default under a quiet machine and a heavy world (it is the first
   default that reads the card's own budget); (3) a slot-eviction design for the 17.7 thousand held

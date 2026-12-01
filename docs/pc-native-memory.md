@@ -3149,3 +3149,31 @@ these copies are always preceded by a send, it is only the check having to learn
 a copy only after it was sent or declared). The triage needs one more field per copy: what kind it is
 (title buffer one-sided / two-sided / window / placed) and whether it was ever sent - the check can ask
 `Shadow` for that, and the per-copy line can print it.
+
+## 81. The never-sent copies: two hypotheses, and the instrument that tells them apart
+
+Section 80 triaged the up-copy check's differences to never-sent title buffers whose card side holds
+non-zero, address-like bytes while the copy's reference and title memory read zeros, with no declared
+shader write. Reading the creation path narrows what can produce that.
+
+- `shadow_for_use` creates a title buffer's host copy through `buffer_sides`: a two-sided copy gets
+  its card-side buffer from `host.shared_buffer` (a piece cut from a pool block) and its CPU mirror
+  from `CardCpu::allocate` (zeroed), and `Shadow::new` publishes the mirror as the reference. **No
+  initial send is scheduled**: `card.dirty` starts empty, and nothing between the creation and
+  `carded()` marks the copy. The first submission that reads it has nothing to send.
+- So either (A) the pool's piece is not zeroed when a block is reused or when cut, and the card side
+  genuinely holds leftovers until the title first writes (a defect if a draw can read it first), or
+  (B) the piece overlaps another live copy's piece or block, so the bytes are that other copy's
+  (an allocator defect, and the address-like values would be the other buffer's contents).
+
+**The instrument that tells them apart** is cheap and belongs in the creation path: record for every
+created carded copy its `buffer.GetGPUVirtualAddress()` and size, and on every creation check the new
+range against the live ones - an overlap is (B) at once. If there is none, read the piece (a
+`shared_buffer` is CPU-mapped) right after creation and count non-zero bytes: (A) if it is not zeros,
+and then the fix is to zero it (or fill it from title memory) at creation, with the first send of the
+copy's bytes as the invariant ("a card side is never read before what it holds went up").
+
+That fix, once the hypothesis is known, is small: either `shared_buffer` zero-fills each piece it cuts
+(if it does not already), or `shadow_for_use` schedules the whole copy's first send. Both are default
+path behavior, so both need the same-stage runs of the sections before (a title buffer's bytes must be
+right in the frame that first reads it - the up-copy check's own at-rest line is the measure).
