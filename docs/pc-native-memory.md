@@ -3214,3 +3214,38 @@ those is a plain field on `Shadow`/`Card`, and the check's per-copy line can pri
 
 **Code kept this round**: the overlap instrument and `Shadow::card_size`, diagnostics only (called only
 when the up-copy check is on); no default-path change. Suite 964/0/59.
+
+## 83. The copy-history instrument: every differing copy was sent, none has pending dirty bytes, title memory is mapped
+
+Section 82 left the at-rest differences as a state divergence inside a copy's history and named the
+next instrument. This round built it: `Shadow::sent_once` (set where `card_dirty` takes a non-empty
+range - the point a send's plan is made from) and `Shadow::title_mapped`, and the up-copy check now
+aggregates, per at-rest pass, over the copies whose pieces differ: how many were ever sent, how many
+have dirty ranges right now, how many have their title memory (first MiB) unmapped.
+
+A 120 s sparse-with-check run (world, 0 failures, 845 copies / 762 MB compared per pass):
+
+```
+up-copy check at rest: 845 copies, 762 MB; 19801164 words in 1526 pieces of them differ from the CPU's side frame=1291
+up-copy check at rest: the differing copies' history (design section 83) sent=45 never=0 dirty_now=0 unmapped=0
+```
+
+**all 45 differing copies have been sent at least once; none has a dirty range pending; none has
+unmapped title memory.** So the card's bytes were put there by a send, and no refresh has told the layer
+since that they differ - yet they no longer match the copy's reference, and the title memory the
+reference should have been refreshed from is mapped and holds the reference's value (0).
+
+Three readings remain, in order of likelihood:
+
+1. **a send's plan did not carry all the ranges it took** (the batched title-move merge in
+   `host::send` is the place where ranges are joined; a range lost there leaves the card side old
+   while `dirty` is empty and `sent_once` is set) - this fits every figure;
+2. **the reference was updated after its bytes were sent without a new send** (a refresh that marks
+   nothing because it believes the card already has them);
+3. something writes these copies' card side outside the send path.
+
+The next instrument is the cheapest of the three: count, in `host::send::take`, the bytes and ranges
+taken from `card_dirty` against the bytes and ranges the plan actually schedules (the same arithmetic
+the frame line already does), and print a non-zero difference - a lost range would then name the copy
+and range. If the plan is complete, the same counter runs on the refresh side (bytes a refresh wrote
+into the mirror against bytes it marked dirty).

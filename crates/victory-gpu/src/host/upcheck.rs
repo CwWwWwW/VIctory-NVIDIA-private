@@ -662,6 +662,35 @@ fn look(host: &Host) -> Option<u64> {
         .collect();
     let bytes: u64 = pieces.iter().map(|p| p.2 as u64).sum();
     let words: u64 = differs.iter().map(|d| u64::from(d.words)).sum();
+    // The history instrument (design section 83): of the differing pieces' copies, how many ever sent
+    // bytes up, how many have dirty ranges now, how many have title memory mapped.
+    let (mut sent, mut never, mut dirty_now, mut unmapped) = (0u64, 0u64, 0u64, 0u64);
+    let mut seen: BTreeMap<u64, ()> = BTreeMap::new();
+    for d in &differs {
+        if seen.insert(d.shadow.id(), ()).is_some() {
+            continue;
+        }
+        if crate::shadow::sent_once(&d.shadow) {
+            sent += 1;
+        } else {
+            never += 1;
+        }
+        if !d.shadow.card_dirty_now().is_empty() {
+            dirty_now += 1;
+        }
+        let (_, len) = d.shadow.span();
+        let probe = (len as usize).min(1 << 20);
+        if probe > 0 && !crate::shadow::title_mapped(&d.shadow, 0, probe) {
+            unmapped += 1;
+        }
+    }
+    tracing::info!(
+        sent,
+        never,
+        dirty_now,
+        unmapped,
+        "up-copy check at rest: the differing copies' history (design section 83)"
+    );
     tracing::info!(
         frame = crate::frame::current(),
         "up-copy check at rest: {} copies, {} MB; {words} words in {} pieces of them differ from the CPU's side",

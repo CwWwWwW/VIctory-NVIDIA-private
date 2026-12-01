@@ -61,6 +61,9 @@ pub(crate) struct Shadow {
     /// Ranges shaders of a submission not yet copied back may be writing:
     /// title memory there is older than the copy.
     pending: Mutex<Vec<(usize, usize)>>,
+    /// Whether any of the copy's bytes ever went up to the card (a send took a non-empty range): the
+    /// up-copy check's history instrument (design section 83). Set where `card_dirty` takes ranges.
+    sent_once: std::sync::atomic::AtomicBool,
     /// Lock-free fast-path mirror of `!pending.is_empty()`, updated under `pending`'s lock.
     has_pending: std::sync::atomic::AtomicBool,
     /// With [`relay`]: how many submissions not yet copied back declared
@@ -1395,6 +1398,18 @@ static TOUCHED: Mutex<Vec<std::sync::Weak<Shadow>>> = Mutex::new(Vec::new());
 /// `shadow`, just made with a card side, is noted among the copies in the
 /// card's memory; the copies let go are dropped from the list once it has
 /// doubled since that was last done.
+/// Whether any of the copy's bytes ever went up to the card (the up-copy check's history instrument,
+/// design section 83).
+pub(crate) fn sent_once(shadow: &Shadow) -> bool {
+    shadow.sent_once.load(Ordering::Relaxed)
+}
+
+/// Whether the copy's title memory is mapped at `at`..`at + n` right now: read through the same
+/// fault-safe reader the refresh uses (design section 83).
+pub(crate) fn title_mapped(shadow: &Shadow, at: usize, n: usize) -> bool {
+    let mut probe = vec![0u8; n];
+    crate::host::read_into((shadow.start as usize + at) as *const u8, &mut probe)
+}
     /// The card side's size in bytes, for the up-copy check's overlap instrument (design section 81).
     pub(crate) fn card_size(shadow: &Shadow) -> Option<u64> {
         shadow.card.as_ref().map(|card| card.size)
@@ -2244,6 +2259,8 @@ pub(crate) fn card_dirty(sent_as: u64) -> Vec<(Arc<Shadow>, DirtyRanges)> {
         if let Some(ranges) = ranges
             && !ranges.is_empty()
         {
+            // The history instrument (design section 83): these ranges go up with this submission.
+            shadow.sent_once.store(true, Ordering::Relaxed);
             out.push((shadow, ranges));
         }
     }
@@ -6507,6 +6524,7 @@ impl Shadow {
             asked: [AtomicU64::new(u64::MAX), AtomicU64::new(0)],
             unsized_asks: AtomicU64::new(0),
             written: Default::default(),
+            sent_once: Default::default(),
             id: {
                 static NEXT: AtomicU64 = AtomicU64::new(1);
                 NEXT.fetch_add(1, Ordering::Relaxed)

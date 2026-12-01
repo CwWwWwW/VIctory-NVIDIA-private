@@ -903,10 +903,25 @@ has its fallback (design section 22), and the decisions replay in unit tests wit
   replaced by `demote_to_dense`/growth), each a plain field the check's per-copy line can print. Code
   kept: the overlap instrument and `Shadow::card_size`, diagnostics only. Suite 964/0/59 (the
   host::menu parallel-load flake failed once, green on rerun).
-- Next, in order: (1) the copy-history instrument above and its verdict on the at-rest differences; then
-  split the class gate (its own switch, `VICTORY_UPCOPY_NO_MIRROR=1`) so a sparse-capable check can
-  watch the sparse path; (2) watch the adaptive default under a quiet machine and a heavy world (it is
-  the first default that reads the card's own budget); (3) a slot-eviction design for the 17.7 thousand
-  held copies (the existing opt-in eviction evicted nothing on this title - its conditions never held -
-  the census's per-class count is the figure to move); (4) same-stage comparisons, failure counting and
+- Round 81 (2026-12-02): the copy-history instrument, and its verdict (design section 83). `Shadow::sent_once`
+  (set where `card_dirty` takes a non-empty range) and `Shadow::title_mapped`, and the up-copy check now
+  aggregates per pass over the differing pieces' copies: sent / never-sent / dirty-now / unmapped.
+  120 s sparse-with-check run (world, 0 failures, 845 copies / 762 MB compared per pass): 19.8M words
+  in 1,526 pieces differ, and the differing copies' history is **sent=45 never=0 dirty_now=0
+  unmapped=0**. So the card's bytes were put there by a send, no refresh has told the layer since that
+  they differ, yet they no longer match the reference whose refresh source (title memory) is mapped and
+  holds the reference's 0. Three readings left, in order: (1) a send's **plan did not carry all the
+  ranges it took** (the batched title-move merge in `host::send` is where ranges are joined); (2) the
+  reference was updated after its bytes were sent without a new send; (3) something writes these
+  copies' card side outside the send path. Next instrument: count in `host::send::take` the ranges/bytes
+  taken from `card_dirty` against what the plan schedules and print the difference (same arithmetic the
+  frame line does), naming the copy and range lost; then the same on the refresh side. Code kept:
+  `sent_once`, `title_mapped`, the overlap instrument. Suite 964 on rerun (host::card_steps parallel-load
+  flake failed twice, passes alone; recorded).
+- Next, in order: (1) the send-plan completeness counter above (a lost range names itself); then split
+  the class gate (its own switch, `VICTORY_UPCOPY_NO_MIRROR=1`) so a sparse-capable check can watch the
+  sparse path; (2) watch the adaptive default under a quiet machine and a heavy world (it is the first
+  default that reads the card's own budget); (3) a slot-eviction design for the 17.7 thousand held
+  copies (the existing opt-in eviction evicted nothing on this title - its conditions never held - the
+  census's per-class count is the figure to move); (4) same-stage comparisons, failure counting and
   small revertible commits; no default is left on this laptop's numbers alone.
