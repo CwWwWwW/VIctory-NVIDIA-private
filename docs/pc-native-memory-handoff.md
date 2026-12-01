@@ -1526,3 +1526,23 @@ changes.
   only then decide the default; (4) class gate switch (`VICTORY_UPCOPY_NO_MIRROR=1`), phase 4 S3/S4,
   adaptive-default review, slot eviction, final A/B and obsolete-path cleanup. GDKX resumes only after
   memory workstreams 1-2 are complete (goal revision 4).
+
+## Round 112 (2026-12-01): the class gate as its own switch - implemented and taken, but the check run lost the device
+
+Worklist round 83, design section 110. Implemented workstream 2's class gate as its own switch:
+`upcheck::no_mirror_gate()` (`VICTORY_UPCOPY_NO_MIRROR=1`, off by default, pure helper unit-tested) and
+`shadow::no_mirror()` now allows the class under the check when the gate is set, so the check compares
+no-CPU-side copies through its sparse adapter instead of forcing mirrors. Tests 965/0/59 clean; release
+build exit 0. Title run `gate-nomirror-r88` (90 s; CHECK=1, HISTORY_START=0xafa3d0000, PATROL=1,
+FRAMES=0, VICTORY_UPCOPY_NO_MIRROR=1; logs `C:\work\run-r291.log`,
+`run-gate-nomirror-r88.err.log`): the class stood (`VICTORY_NO_MIRROR): 446 copies 460 MB`), at-rest
+report 7 lines without the target, patrol 7 observations / 5 card-side changes, title_changed=0,
+world_reached=True - **but failure_lines=2: device lost (0x887A0006, fence 4615)**. Gate stays off by
+default; the loss is an interaction of the class with the check (gate-off check runs were clean at
+120 s earlier) and is the next defect to diagnose.
+- Next, in order (memory-only): (1) name the hung command with the diagnostics feature and
+  `VICTORY_D3D12_DEBUG=1` on this exact configuration, A/B the gate off at the same length (expected
+  clean), narrow the interaction (sparse adapter path / promotion under the check), fix it with a
+  deterministic test + same-stage A/B; (2) sparse pre-state default flip (phase 4 S3), dense-mirror
+  deletion and by-address one-buffer rewrite (S4), adaptive-default review, slot eviction, final A/B and
+  obsolete-path cleanup. GDKX resumes only after memory workstreams 1-2 are complete (goal revision 4).

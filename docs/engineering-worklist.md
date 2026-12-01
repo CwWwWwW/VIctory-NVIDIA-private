@@ -559,3 +559,16 @@ Verification:
 Conclusion: the current picked implementation re-declares the whole span of every found copy every submission (~322 MB/frame) although each was found by a rare small change - the cost model is the defect. Recorded in design section 109.
 
 Next, in order (memory-only): (1) rewrite the picked path: persistent per-copy picked-written state (`Shadow::writing` protection) + compare-and-land the found copies through the bounded per-frame slice (VICTORY_PICKED_MB, 32 MB default), landing only the ranges the compare finds changed, instead of declaring whole spans; (2) measured-headroom adaptive gate for the class (section 108); (3) repeat the clean A/B and only then decide the default; (4) class gate switch (`VICTORY_UPCOPY_NO_MIRROR=1`), phase 4 S3/S4, adaptive-default review, slot eviction, final A/B and obsolete-path cleanup. GDKX resumes only after memory workstreams 1-2 are done.
+
+## 2026-12-01, round 83: the class gate as its own switch - implemented, the class stands, the run lost the device
+
+Recovered state: branch `feat/pc-native-memory` at `5bf7a23` (clean). Priority: memory workstreams 1-2 before GDKX. Selected item: workstream 2's "class gate as its own switch" (`VICTORY_UPCOPY_NO_MIRROR=1`; handoff Round 111 next-step list after the picked cost work).
+
+Change (`crates/victory-gpu/src/host/upcheck.rs`, `src/shadow.rs`): `upcheck::no_mirror_gate()` (`VICTORY_UPCOPY_NO_MIRROR=1`, off by default) with unit-tested pure helper `no_mirror_gate_of`; `shadow::no_mirror()` now allows the class under the check when the gate is set (`!upcheck::on() || no_mirror_gate()`), so the check compares no-CPU-side copies through its sparse adapter (design section 78) instead of forcing mirrors.
+
+Verification (EXPERIMENTALLY-VERIFIED):
+- `cargo test -p victory-gpu --lib` = **965 passed / 0 failed / 59 ignored** (clean; new gate test included); release build exit 0.
+- Title run `gate-nomirror-r88` (90 s; CHECK=1, HISTORY_START=0xafa3d0000, PATROL=1, FRAMES=0, VICTORY_UPCOPY_NO_MIRROR=1; logs `C:\work\run-r291.log`, `run-gate-nomirror-r88.err.log`): the class stood (`VICTORY_NO_MIRROR): 446 copies 460 MB`), the at-rest report ran 7 times without the target, the target's patrol took 7 observations (5 card-side changes, title_changed=0), world_reached=True - **but failure_lines=2: the device was lost (0x887A0006, fence 4615)**, no leftover process.
+- Check runs without the gate (dense mirrors, same switches) were clean at 120 s in earlier rounds, so the loss is an interaction of the class with the check - a defect to diagnose, not a reason to keep the class out of the check forever. Gate stays off by default until fixed.
+
+Next, in order (memory-only): (1) name the hung command on this exact configuration with the diagnostics feature and `VICTORY_D3D12_DEBUG=1`, run the gate-off counterpart at the same length (expected clean), narrow the interaction (sparse adapter path / promotion under the check), fix with a deterministic test + same-stage A/B; (2) then the sparse pre-state default flip (phase 4 S3), dense-mirror deletion and by-address one-buffer rewrite (S4), adaptive-default review, slot eviction, final A/B and obsolete-path cleanup; GDKX resumes only after memory workstreams 1-2 are done.

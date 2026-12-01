@@ -3965,3 +3965,32 @@ the compare finds changed, instead of declaring whole spans every submission. Wi
 above that turns ~322 MB/frame of declaration into at most one 32 MB slice a frame plus the bytes that
 actually changed; the measured-headroom gate of section 108 then decides whether the class runs at all
 on a given host.
+
+## 110. The class gate as its own switch: implemented, the class stands under the check - but the run
+## lost the device
+
+Workstream 2's "class gate as its own switch". Before this round the at-rest check forced the dense
+mirror on: `shadow::no_mirror()` required `!upcheck::on()`, so a check run could not observe the
+no-mirror class at all. Now the exclusion is its own switch:
+
+* `upcheck::no_mirror_gate()` - `VICTORY_UPCOPY_NO_MIRROR=1`, off by default, with the pure value
+  helper `no_mirror_gate_of` unit-tested;
+* `shadow::no_mirror()` requires `!upcheck::on() || no_mirror_gate()`, so a check run can let the class
+  stand and compare it through the check's sparse adapter for copies without a CPU side (design
+  section 78).
+
+**Verification (EXPERIMENTALLY-VERIFIED):** `victory-gpu --lib` **965 passed / 0 failed / 59 ignored**
+(the new gate test included); release build exit 0. Title run `gate-nomirror-r88` (90 s; CHECK=1,
+HISTORY_START=0xafa3d0000, PATROL=1, FRAMES=0, `VICTORY_UPCOPY_NO_MIRROR=1`; logs
+`C:\work\run-r291.log`, `run-gate-nomirror-r88.err.log`): the class did stand - the residency line
+reports `VICTORY_NO_MIRROR): 446 copies 460 MB`, the at-rest differing-copies report ran 7 times with
+the target not among them, the target's patrol took 7 observations (5 card-side changes,
+`title_changed=0`) - but the run **lost the device**: `relay: the device was lost before fence value
+4615 ... device removed: 0x887A0006`, failure_lines=2 (world still reached; no leftover process).
+
+Previous check runs without the gate (dense mirrors, same switches) were clean at 120 s, so the loss is
+an interaction of the class with the check - a defect to diagnose, not a reason to keep the class out
+of the check forever. The gate stays off by default until that is fixed. Next: name the hung command
+with the diagnostics feature and `VICTORY_D3D12_DEBUG=1` on this exact configuration, A/B the gate off
+at the same length (expected clean), and narrow the interaction - most likely the sparse-adapter path
+or a promotion under the check - then fix it with a deterministic test and a same-stage A/B.
