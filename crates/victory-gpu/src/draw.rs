@@ -6628,6 +6628,17 @@ impl State {
             ));
             return false;
         }
+        // (Design section 137, a review experiment) `VICTORY_INDIRECT_SETTLE=1`: land every flight
+        // in the air before a single-record indirect dispatch is prepared, so a block of arguments
+        // earlier dispatches of this frame wrote on the card is merged into title memory (and sent
+        // again) before the clamp pass reads it. If the sparse losses go away with it, the fault is
+        // the ordering of a GPU-written argument block.
+        if kind == 2
+            && max == 1
+            && std::env::var_os("VICTORY_INDIRECT_SETTLE").is_some_and(|v| v == "1")
+        {
+            crate::host::settle_now(crate::host::WHY_SYNC);
+        }
         // The copies and clamp passes below are recorded past no mesh
         // pipeline (`crate::mesh_rest`; an execution's own one is bound
         // again by its bind).
