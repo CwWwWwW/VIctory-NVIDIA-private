@@ -2926,3 +2926,29 @@ fence/submission investigation, not more fill tuning.
 **Code state.** The lock-free piece table is reverted: the mutex version (section 71) is what the
 branch carries, the attempt and its measurements are recorded here, and the failure modes of both
 runs are in the record. No mechanism was left half-changed.
+
+## 74. The diagnostics build repaired, and no D3D12 debug layer on the test machine
+
+The sparse path's device removal (section 73) is investigated through the diagnostics build: the
+host's own log says "a diagnostics build with `VICTORY_D3D12_DEBUG=1` names the command". Building it
+(`cargo build --profile diag -p victory --features diagnostics`) failed: two call sites of
+`same_bytes`, a diagnostics-only function, still read `Shadow::data` as a **field** after the
+no-mirror migration made it a method (design section 46). Release builds never compile those paths, so
+the break went unnoticed for many rounds - a migration-completeness defect in the diagnostics paths,
+which are exactly the ones the removal work needs.
+
+**Fixed** to `s.data()`. Verified: the diagnostics build now succeeds (132 MB, `target/diag`), the
+release build and the suite are green (964/0/59). The release binary was swapped for the diagnostics
+one only for the run below and restored afterwards.
+
+**What the run then showed.** A diagnostics sparse run with `VICTORY_D3D12_DEBUG=1`: the PC has **no
+D3D12 debug layer** - the host's own line says `no D3D12 debug layer` with `0x887A002D` (the SDK
+component is missing), so the layer's messages (and with them the command) cannot be got this way on
+this machine. The run itself failed at loading (`world_reached=False`, device removed 0x887A0006):
+recorded, not attributed (the diagnostics build is a different, slower binary and sparse has failed at
+loading before).
+
+**Next for the sparse removal, without the debug layer:** the Windows event log / WER TDR report
+names the engine and the faulting page when a removal happens; alternatively the relay's wait could
+time out (5 s) and dump the last submission, the sparse figures and the fence/completed values before
+failing, instead of waiting for the removal. Both are host-side evidence, not the debug layer's.

@@ -6233,7 +6233,7 @@ fn same_bytes() {
     }
     copies.retain(|s| s.place.is_none());
     let mapped = copies.iter().filter(|s| s.mapped).count();
-    copies.retain(|s| !s.mapped && !s.data.is_null());
+    copies.retain(|s| !s.mapped && !s.data().is_null());
 
     // Bytes: looked at, whole copies alike, pieces alike (windows,
     // buffers, card copies), pieces of zeros; then the host buffers'
@@ -6252,7 +6252,7 @@ fn same_bytes() {
         let len = s.len as usize;
         let kind = if s.card.is_some() { 2 } else if s.window { 0 } else { 1 };
         // SAFETY: the copy is alive (held here) and its mapping `len` bytes.
-        let bytes = unsafe { std::slice::from_raw_parts(s.data.cast_const(), len) };
+        let bytes = unsafe { std::slice::from_raw_parts(s.data().cast_const(), len) };
         let mut whole = blake3::Hasher::new();
         for piece in bytes.chunks(PIECE) {
             let hash = blake3::hash(piece);

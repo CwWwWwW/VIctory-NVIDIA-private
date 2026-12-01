@@ -800,12 +800,22 @@ has its fallback (design section 22), and the decisions replay in unit tests wit
   submission/fence or memory-safety fault specific to copies whose sends read title memory. Code state:
   the mutex version (section 71) is what the branch carries; no mechanism left half-changed. Sparse
   stays opt-in and off.
-- Next, in order: (1) the sparse path's fence/submission investigation (the pattern of section 73: GPU
-  idle, hundreds of drops, a fence never reached) with a diagnostics build that names the command - a
-  real defect on an opt-in path, not a tuning matter; (2) watch the adaptive default under a quiet
-  machine and a heavy world (it is the first default that reads the card's own budget): re-run the two
-  180 s runs when the desktop is quiet, and a run with the card at a different fill to see the switch
-  flip; (3) a slot-eviction design for the 17.7 thousand held copies (the existing opt-in eviction
-  evicted nothing on this title - its conditions never held - the census's per-class count is the figure
-  to move); (4) same-stage comparisons, failure counting and small revertible commits; no default is
-  left on this laptop's numbers alone.
+- Round 72 (2026-12-02): the diagnostics build repaired, and no D3D12 debug layer on the test machine
+  (design section 74). `cargo build --profile diag -p victory --features diagnostics` failed: two
+  call sites of the diagnostics-only `same_bytes` still read `Shadow::data` as a field after the
+  no-mirror migration made it a method - a migration-completeness defect in the diagnostics paths that
+  release builds never compile. Fixed to `s.data()`; diagnostics build now succeeds (132 MB,
+  `target/diag`), release build and suite green (964/0/59). A diagnostics sparse run with
+  `VICTORY_D3D12_DEBUG=1` then showed the PC has **no D3D12 debug layer** (`0x887A002D`, SDK component
+  missing), so the layer's messages - and the failing command - cannot be got this way here; that run
+  also failed at loading (world_reached=False, device removed), recorded and not attributed. The
+  release binary was swapped for the diagnostics one for that run only and restored.
+- Next, in order: (1) the sparse removal's evidence without the debug layer: the Windows event log / WER
+  TDR report (engine and faulting page), or a relay wait that times out at 5 s and dumps the last
+  submission, the sparse figures and the fence/completed values before failing; (2) watch the adaptive
+  default under a quiet machine and a heavy world (it is the first default that reads the card's own
+  budget): re-run the two 180 s runs when the desktop is quiet, and a run with the card at a different
+  fill to see the switch flip; (3) a slot-eviction design for the 17.7 thousand held copies (the
+  existing opt-in eviction evicted nothing on this title - its conditions never held - the census's
+  per-class count is the figure to move); (4) same-stage comparisons, failure counting and small
+  revertible commits; no default is left on this laptop's numbers alone.
