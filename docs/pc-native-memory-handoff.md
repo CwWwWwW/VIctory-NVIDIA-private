@@ -822,11 +822,24 @@ has its fallback (design section 22), and the decisions replay in unit tests wit
   dense in keeping title sends and in having **no card.staging** (dense promote_with sets it), so the
   bring-up takes snapshot_title_ranges where dense takes snapshot_private_ranges - the next experiment
   is to give the sparse copy a staging buffer (or force the private-range bring-up). Suite 964/0/59.
-- Next, in order: (1) the sparse holder's staging/bring-up experiment above (the narrowed suspect:
-  no card.staging after promotion, title-range bring-up); (2) watch the adaptive default under a quiet
-  machine and a heavy world (it is the first default that reads the card's own budget): re-run the two
-  180 s runs when the desktop is quiet, and a run with the card at a different fill to see the switch
-  flip; (3) a slot-eviction design for the 17.7 thousand held copies (the existing opt-in eviction
-  evicted nothing on this title - its conditions never held - the census's per-class count is the figure
-  to move); (4) same-stage comparisons, failure counting and small revertible commits; no default is
-  left on this laptop's numbers alone.
+- Round 74 (2026-12-02): the sparse staging experiment - the bring-up path is not the fault (design
+  section 76). Behind VICTORY_SPARSE_STAGING=1 the sparse branch of promote also filled card.staging
+  (as the dense branch does), so the bring-up takes CopyBufferRegion instead of snapshot_title_ranges:
+  the run lost its device with the same signature (0x887A0006), so the bring-up path is not the fault
+  (or not the only one). Experiment reverted; the branch carries the committed sparse code. Controls
+  now: sparse fails; releases off fails; dense staging given fails; class off (no sparse holder) is
+  **clean**. What is left inside the sparse path: the pieces and their consumers - the merge's compare
+  against piece bytes, declaration writes into pieces, and the post-promotion title sends. Next
+  evidence: VICTORY_UPCHECK=1 on a sparse run (what the card made of what was sent, against the
+  reference, piece by piece) - if the pieces hold bytes the card never received, the compare writes
+  back wrong bytes and the GPU fault follows. Suite 964 passed; the load-sensitive host::card_steps
+  test failed twice in parallel and passes alone (recorded).
+- Next, in order: (1) VICTORY_UPCHECK=1 on a sparse run (the piece bytes against what the card received)
+  and, if the pieces are right, a compare-limited run (VICTORY_LAZY_COMPARE_MB) to separate the merge
+  from the send; (2) watch the adaptive default under a quiet machine and a heavy world (it is the
+  first default that reads the card's own budget): re-run the two 180 s runs when the desktop is quiet,
+  and a run with the card at a different fill to see the switch flip; (3) a slot-eviction design for
+  the 17.7 thousand held copies (the existing opt-in eviction evicted nothing on this title - its
+  conditions never held - the census's per-class count is the figure to move); (4) same-stage
+  comparisons, failure counting and small revertible commits; no default is left on this laptop's
+  numbers alone.

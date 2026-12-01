@@ -2988,3 +2988,36 @@ sets), so the card-side bring-up takes `snapshot_title_ranges` where a dense cop
 The next experiment is to give the sparse copy a staging buffer despite the sparse holder (or to force
 the private-range bring-up with a small temporary mirror), isolating whether the fault is in the
 title-range bring-up or in the merge that consumes the pieces.
+
+## 76. The sparse staging experiment: the bring-up path is not the fault
+
+Section 75 narrowed the sparse removal to "the sparse holder's own path" and named the next
+experiment: a class copy after promotion keeps reading title memory at its sends and has **no
+`card.staging`** (the dense `promote_with` sets one), so its card-side bring-up takes
+`snapshot_title_ranges` where a dense copy takes `snapshot_private_ranges`. This round gave the
+sparse copy a staging buffer as well, behind an experiment switch (`VICTORY_SPARSE_STAGING=1`): in the
+sparse branch of `promote`, after the declared pieces are made, `CardCpu::allocate(size)` fills
+`card.staging` exactly as the dense branch does, and the runs are the same otherwise.
+
+**Result: it lost its device with the same signature** (0x887A0006, fence value never reached), so the
+bring-up path is not the fault (or not the only one). The experiment is reverted - the branch carries
+the committed sparse code, no switch left for it.
+
+**The controls now read:**
+
+| arm | world | device removals |
+|---|---|---|
+| sparse (the failure) | yes | 2 (0x887A0006) |
+| sparse with the release mechanisms off (`TEXTURE_OLD_MS=0`, `TEXTURE_SUPERSEDE=0`) | yes | 2 |
+| sparse with the dense staging given to sparse copies (`SPARSE_STAGING=1`, this round) | yes | 2 |
+| sparse env with the no-mirror class off (`NO_MIRROR=0`: no sparse holder at all, the dense run) | yes | **0** |
+
+That leaves, inside the sparse path, the pieces and what consumes them: the merge's compare against
+the piece bytes, the declaration writes into pieces, and the sends that keep reading title memory
+after promotion. The next evidence should come from `VICTORY_UPCHECK=1` (it records what the card made
+of what was sent against the reference, piece by piece) on a sparse run - if the pieces hold bytes the
+card never received, the compare is writing back wrong bytes and the fault follows; that is a CPU-side
+mistake the event log's GPU error would not show by itself.
+
+The suite after the revert: 964 passed; the load-sensitive `host::card_steps` test failed in the
+parallel run twice and passes alone (recorded, not attributed).
