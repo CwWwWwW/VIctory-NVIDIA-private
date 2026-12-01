@@ -2895,3 +2895,34 @@ title reads it again the copy is re-made and uploaded (that was the cost the swi
 in these runs it did not show in the preparing time). The pressure test is on the host's own budget,
 so any card near its own wall takes the same default; a card with room keeps the cache. The query is
 once per five seconds, and a host without the DXGI query keeps the old behavior.
+
+## 73. Lock-free sparse pieces tried and reverted; the sparse path's device removal reproduces without it
+
+Section 71 left the sparse holder at 78 ms of preparing against dense's 40, the fill still taking the
+pieces' mutex on the title's writing threads, and named lock-free piece access as the next step. This
+round built it: the sparse holder's `BTreeMap` under a mutex became a **boxed array of atomic piece
+slots**, one slot a 64 KiB piece, allocated when the holder is installed; a declaration publishes a
+piece with a compare-and-exchange, a reader reaches a published piece with a load, pieces are freed
+only when the copy drops (a demoted copy keeps them), and the holder's lock is gone from fill, bytes,
+write and ptr. It compiled, the suite passed (964/0/59), and the dense run after it was unchanged
+(world, 0 failures, 45 ms preparing).
+
+The sparse run, though, **lost its device about five seconds after the world** (0x887A0006, after
+frames of 377, 475 and 1,119 ms with the GPU at 0-8 ms and the draws falling). The owner's rule is
+that the implementation is the first hypothesis, so the change was reverted and a control run was made
+with the mutex version of the same tree: **it lost its device too**, with the same signature (world,
+then ~10 s later, frames of 246-376 ms, the GPU at 0-0.3 ms, draws down to 1,286-1,580 a frame, fence
+value never reached). The removal is the sparse path's own, not the lock-free change's.
+
+**What the failed runs say about the sparse path.** In both, the GPU time is ~0 while hundreds of
+draws are dropped and the frame time grows to hundreds of milliseconds, then the device goes: the
+submissions wait on a fence that never completes. That is a submission/fence or memory-safety fault
+specific to copies whose sends read title memory with sparse pieces, not a load artifact (the dense
+runs on the same machine, minutes apart, are clean). Sparse has now been run eight times across
+sections 69-73: two clean, one lost at loading, one at world+109 s, one at world+5 s, the control at
+world+10 s, two lost on earlier builds. **It stays opt-in and off**, and the next work on it is that
+fence/submission investigation, not more fill tuning.
+
+**Code state.** The lock-free piece table is reverted: the mutex version (section 71) is what the
+branch carries, the attempt and its measurements are recorded here, and the failure modes of both
+runs are in the record. No mechanism was left half-changed.

@@ -787,11 +787,25 @@ has its fallback (design section 22), and the decisions replay in unit tests wit
   placed copies superseded. About six to nine thousand copies and 0.3-0.7 GB of VRAM released, no
   preparing or fps change, no host-private movement. The freeable class is emptied at the world (1,436
   copies / 201 MB against 11-13 thousand). Suite 964/0/59.
-- Next, in order: (1) lock-free sparse piece access (or a cursor-walked piece map) to take the last 2x
-  off the sparse path, measured the same way (fill counters, median preparing); (2) watch the adaptive
-  default under a quiet machine and a heavy world (it is the first default that reads the card's own
-  budget): re-run the two 180 s runs when the desktop is quiet, and a run with the card at a different
-  fill to see the switch flip; (3) a slot-eviction design for the 17.7 thousand held copies (the
-  existing opt-in eviction evicted nothing on this title - its conditions never held - the census's
-  per-class count is the figure to move); (4) same-stage comparisons, failure counting and small
-  revertible commits; no default is left on this laptop's numbers alone.
+- Round 71 (2026-12-02): lock-free sparse pieces built, run and reverted; the sparse path's device
+  removal reproduces without it (design section 73). The sparse holder's pieces became a boxed array
+  of atomic slots (CAS on declaration, load on read, pieces freed at the copy's drop, no mutex in
+  fill/bytes/write/ptr): suite 964/0/59, dense run unchanged (world, 0 failures, 45 ms). The sparse
+  run lost its device about five seconds after the world (frames 377 / 475 / 1,119 ms with the GPU at
+  0-8 ms, draws falling). Reverted, and a control run on the mutex version lost its device too with the
+  same signature (world, ~10 s later, 246-376 ms frames, GPU 0-0.3 ms, 1,286-1,580 draws, fence never
+  reached) - so the removal is the sparse path's own. Sparse across sections 69-73: eight runs, two
+  clean, two lost at loading, one at world+109 s, one at world+5 s, the control at world+10 s, two on
+  earlier builds. The pattern (GPU idle ~0 while draws drop, then a fence never reached) points at a
+  submission/fence or memory-safety fault specific to copies whose sends read title memory. Code state:
+  the mutex version (section 71) is what the branch carries; no mechanism left half-changed. Sparse
+  stays opt-in and off.
+- Next, in order: (1) the sparse path's fence/submission investigation (the pattern of section 73: GPU
+  idle, hundreds of drops, a fence never reached) with a diagnostics build that names the command - a
+  real defect on an opt-in path, not a tuning matter; (2) watch the adaptive default under a quiet
+  machine and a heavy world (it is the first default that reads the card's own budget): re-run the two
+  180 s runs when the desktop is quiet, and a run with the card at a different fill to see the switch
+  flip; (3) a slot-eviction design for the 17.7 thousand held copies (the existing opt-in eviction
+  evicted nothing on this title - its conditions never held - the census's per-class count is the figure
+  to move); (4) same-stage comparisons, failure counting and small revertible commits; no default is
+  left on this laptop's numbers alone.
