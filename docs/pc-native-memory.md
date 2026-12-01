@@ -3177,3 +3177,40 @@ That fix, once the hypothesis is known, is small: either `shared_buffer` zero-fi
 (if it does not already), or `shadow_for_use` schedules the whole copy's first send. Both are default
 path behavior, so both need the same-stage runs of the sections before (a title buffer's bytes must be
 right in the frame that first reads it - the up-copy check's own at-rest line is the measure).
+
+## 82. Overlap ruled out, zeroing ruled out: the at-rest differences are a state divergence, not uninitialized memory
+
+Section 81 named two hypotheses for the never-sent copies' card-side bytes: (B) a piece or block shared
+with another live copy, or (A) fresh memory that was never zeroed. This round built the instrument for
+(B) and ran the experiments for (A).
+
+**The overlap instrument.** The up-copy check now records, for every carded copy created while it is on,
+the copy's card-side GPU virtual address and size, and compares the new range against every live carded
+copy's range (`upcheck::check_overlap`, called from the buffer creation path). A 120 s sparse-with-check
+run (world, 0 failures) reported **no overlap at all** - no two live carded copies' card buffers share a
+byte. Hypothesis (B) is ruled out on this title.
+
+**The zeroing experiments** (each a one-line change, A/B on the up-copy check's at-rest line, then
+reverted):
+
+| change | at-rest words differing (same stage, frame ~1200-1400) |
+|---|---|
+| none (baseline, section 79/80 runs) | 20.6M, 21.2M |
+| every piece cut from a pool block zeroed (not only a reused one) | 21.2M |
+| every own shared buffer zeroed right after creation (a UAV-flagged committed resource is not guaranteed zeroed) | 18.8M |
+
+Zeroing a fresh pool piece changed nothing, and zeroing every own buffer lowered the figure by only
+about 12%: the bulk of the bytes that differ are **not** uninitialized memory. Hypothesis (A) as a mass
+explanation is ruled out too, and both changes are reverted - the default path carries none of them.
+
+**What that leaves.** The differing card bytes were written by something (a send, a copy-back, or a
+placement) and the copy's reference (`card_held`, what the merge would compare against) no longer
+agrees with them after the fact. That is a **state divergence inside the copy's history**, not an
+initialization question - and it is what the old check could never see. The next instrument is the
+copy's history: whether it was ever sent (a `sent_once` flag set where a send takes its ranges), whether
+it has dirty ranges now, whether its title pages are mapped, and whether its mirror was replaced (the
+dense holder's pointer can move; `pre_state.bytes` would then read the new, unfilled one). Each of
+those is a plain field on `Shadow`/`Card`, and the check's per-copy line can print them.
+
+**Code kept this round**: the overlap instrument and `Shadow::card_size`, diagnostics only (called only
+when the up-copy check is on); no default-path change. Suite 964/0/59.

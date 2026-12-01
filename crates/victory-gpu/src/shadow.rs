@@ -1395,6 +1395,10 @@ static TOUCHED: Mutex<Vec<std::sync::Weak<Shadow>>> = Mutex::new(Vec::new());
 /// `shadow`, just made with a card side, is noted among the copies in the
 /// card's memory; the copies let go are dropped from the list once it has
 /// doubled since that was last done.
+    /// The card side's size in bytes, for the up-copy check's overlap instrument (design section 81).
+    pub(crate) fn card_size(shadow: &Shadow) -> Option<u64> {
+        shadow.card.as_ref().map(|card| card.size)
+    }
 fn carded(shadow: &Arc<Shadow>) {
     static KEPT: AtomicUsize = AtomicUsize::new(0);
     let Some(card) = &shadow.card else {
@@ -9546,6 +9550,7 @@ fn lookup(address: u64, len: u64, any: bool) -> Option<Arc<Shadow>> {
         let shadow = Arc::new(shadow);
         if shadow.card.is_some() {
             carded(&shadow);
+            crate::host::upcheck::check_overlap(&shadow);
         }
         entry.shadow = Some(shadow);
     }

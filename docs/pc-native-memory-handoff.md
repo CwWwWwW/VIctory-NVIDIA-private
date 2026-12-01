@@ -890,11 +890,23 @@ has its fallback (design section 22), and the decisions replay in unit tests wit
   the new range against the live ones (an overlap is (B) at once); if none, read the CPU-mapped piece
   right after creation and count non-zero bytes ((A) if not zeros). Fix is small either way: zero-fill
   the cut piece, or schedule the whole copy's first send in `shadow_for_use`. Suite 964/0/59.
-- Next, in order: (1) the never-sent copies' instrument above (overlap check + piece read at creation),
-  then the small fix it points at, with the up-copy check's at-rest line as the measure; then split the
-  class gate (its own switch, `VICTORY_UPCOPY_NO_MIRROR=1`) so a sparse-capable check can watch the
-  sparse path; (2) watch the adaptive default under a quiet machine and a heavy world (it is the first
-  default that reads the card's own budget); (3) a slot-eviction design for the 17.7 thousand held
-  copies (the existing opt-in eviction evicted nothing on this title - its conditions never held - the
-  census's per-class count is the figure to move); (4) same-stage comparisons, failure counting and
+- Round 80 (2026-12-02): overlap and zeroing ruled out - the at-rest differences are a state divergence
+  (design section 82). `upcheck::check_overlap` (called from the creation path, records each carded
+  copy's GPU VA+size and compares new ranges against live ones) reported **no overlap at all** in a
+  120 s sparse-with-check run (world, 0 failures) - hypothesis (B) ruled out. Zeroing experiments (each
+  A/B on the at-rest line, then reverted): every pool piece zeroed (not only reused) 21.2M words
+  (baseline 20.6M/21.2M), every own shared buffer zeroed after creation 18.8M - so fresh uninitialized
+  memory is not the bulk either, and neither change is kept. What that leaves: the differing card bytes
+  were written (a send, copy-back or placement) and the copy's reference no longer agrees with them: a
+  state divergence inside the copy's history, not initialization - the next instrument is the copy's
+  history (a `sent_once` flag where a send takes its ranges, dirty now, title pages mapped, the mirror
+  replaced by `demote_to_dense`/growth), each a plain field the check's per-copy line can print. Code
+  kept: the overlap instrument and `Shadow::card_size`, diagnostics only. Suite 964/0/59 (the
+  host::menu parallel-load flake failed once, green on rerun).
+- Next, in order: (1) the copy-history instrument above and its verdict on the at-rest differences; then
+  split the class gate (its own switch, `VICTORY_UPCOPY_NO_MIRROR=1`) so a sparse-capable check can
+  watch the sparse path; (2) watch the adaptive default under a quiet machine and a heavy world (it is
+  the first default that reads the card's own budget); (3) a slot-eviction design for the 17.7 thousand
+  held copies (the existing opt-in eviction evicted nothing on this title - its conditions never held -
+  the census's per-class count is the figure to move); (4) same-stage comparisons, failure counting and
   small revertible commits; no default is left on this laptop's numbers alone.

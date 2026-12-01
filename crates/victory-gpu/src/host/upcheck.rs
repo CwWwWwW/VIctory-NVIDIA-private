@@ -1415,3 +1415,39 @@ mod tests {
         }
     }
 }
+/// Section 81's instrument: a new carded copy's card-side buffer range against every live carded
+/// copy's - an overlap is a piece/block shared by two copies (an allocator defect), and with the
+/// up-copy check on it says so (design section 82). Called from the creation path when the check is
+/// on.
+pub(crate) fn check_overlap(new: &std::sync::Arc<crate::shadow::Shadow>) {
+    if !on() {
+        return;
+    }
+    let Some(size) = crate::shadow::card_size(new) else { return };
+    // SAFETY: a live resource's GPU virtual address (a query).
+    let at = unsafe { new.buffer.GetGPUVirtualAddress() };
+    let overlap = crate::shadow::carded_copies()
+        .into_iter()
+        .filter(|other| !std::sync::Arc::ptr_eq(other, new))
+        .filter_map(|other| {
+            // SAFETY: as above.
+            let other_at = unsafe { other.buffer.GetGPUVirtualAddress() };
+            let other_size = crate::shadow::card_size(&other)?;
+            (at < other_at + other_size && other_at < at + size).then_some((other_at, other_size, other.span()))
+        })
+        .collect::<Vec<_>>();
+    if overlap.is_empty() {
+        return;
+    }
+    static COUNT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let n = COUNT.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
+    tracing::warn!(
+        copies = n,
+        at = format_args!("{at:#x}"),
+        size,
+        span = format_args!("{:#x}+{:#x}", new.span().0, new.span().1),
+        overlaps = overlap.len(),
+        first = format_args!("{:#x}+{:#x} at {:#x}+{:#x}", overlap[0].2 .0, overlap[0].2 .1, overlap[0].0, overlap[0].1),
+        "up-copy check: a carded copy's buffer overlaps another live copy's (design section 81/82)"
+    );
+}
