@@ -688,3 +688,15 @@ Rejected placement (trace kept): the switch was first put in the fallback only; 
 Runs (same binary): `s5-send-title-r109` dense control, clean; `s5-send-title-r112` dense + `VICTORY_SEND_TITLE=1` with **19,855 forced title-memory sends / 5,023 MB**: **clean** (world_reached=True, failure_lines=0, full 60 s gameplay). So the class copy's send source is **not** the sparse defect.
 
 Next: (1) build the sparse-against-dense verifier of design section 121: at sparse promotion install a dense shadow mirror and compare the sparse holder's bytes against it at every `fill`/`write`/`bytes_mut`/`ptr` touch, warning once with copy/offset/bytes/call site; run sparse with it - divergence names the semantic defect directly; (2) no divergence then leaves the missing staging resource (population/timing) as the difference, attacked through the compare/`before` path and submission timing; (3) fix, rerun sparse-vs-dense A/B, retry S3; then S4, adaptive defaults, slot eviction, final A/B and cleanup.
+
+## 2026-12-01, round 95: the up-copy check under sparse ran with the class off; the gated configuration crashes the title
+
+Recovered state: branch `feat/pc-native-memory` at `298f1a4` (clean). Priority: memory workstreams 1-2 before GDKX. Selected item: the up-copy check as the sparse oracle (design section 121's oracle option). No code change this round - measurement and one source correction.
+
+Runs (one plain release build): `s5-sparse-upcheck-r113` (sparse+`VICTORY_UPCOPY_CHECK=1`) clean with 30 up-copy events / 644,665 words; `s5-dense-upcheck-r114` (dense+check) clean with 38 events / 909,044 words - the same divergence class, so not sparse-specific.
+
+Source correction (SOURCE-CONFIRMED): `no_mirror()` is false while the up-copy check is on unless `VICTORY_UPCOPY_NO_MIRROR=1` (shadow.rs 608-618); r113/r114 both report `pre-state holders: 0` - the sparse path never engaged. The pair is degenerate: it measured the class-off configuration and its baseline divergences, not the sparse defect.
+
+`s5-sparse-gate-r115` (sparse+check+`VICTORY_UPCOPY_NO_MIRROR=1`): **did not reach the world**; the title crashed on the start screen with unhandled `0xc0000005 at ucrtbase.dll+0xeda30 (read 0x0)`. A CPU-side crash in the class-gate+check combination (opt-in, not mainline) that blocks the check as the sparse oracle until diagnosed; likely a null CPU side in the upcheck's sparse adapter (upcheck.rs 535-640).
+
+Next: (1) diagnose the r115 crash source-first (upcheck.rs sparse-adapter no-CPU-side paths vs `no_mirror()`/`pre_state_bytes`), then rerun the gated sparse configuration under the check; (2) the dense-shadow verifier of design 121 stays the mainline lead for the sparse TDR; (3) fix, rerun sparse-vs-dense A/B, retry S3; then S4, adaptive defaults, slot eviction, final A/B and cleanup.

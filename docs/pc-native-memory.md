@@ -4370,3 +4370,45 @@ directly, no divergence leaves (2) the staging resource's absence (population/ti
 difference, to be attacked through the compare/`before`-buffer path and the submission timing; (2) fix what
 the verifier names, rerun the sparse-vs-dense A/B, retry S3; then S4, adaptive defaults, slot eviction,
 final A/B and cleanup.
+
+## 122. The up-copy check under the sparse configuration: the check disables the no-mirror class unless its
+## gate is on, so the first pair was degenerate - and the gated configuration crashes the title
+
+Round 95 tried the up-copy check (`VICTORY_UPCOPY_CHECK=1`, plain build: `upcheck` is not feature-gated)
+as the oracle on the failing sparse configuration. Runs, one plain release build, `run-arm.ps1`, 60 s
+gameplay after world (`C:\work\victory-test`):
+
+| run (local) | config | outcome |
+| --- | --- | --- |
+| `s5-sparse-upcheck-r113` (21:11-21:14) | sparse + upcheck | **clean** (world_reached=True, failure_lines=0); up-copy check: 30 events, **644,665 words** put older over card-written, 57 buffers |
+| `s5-dense-upcheck-r114` (21:15-21:17) | dense + upcheck | **clean**; 38 events, **909,044 words**, same class of buffers |
+
+Two facts decide what this means (SOURCE-CONFIRMED):
+
+* **The first pair is degenerate.** `no_mirror()` is false while the up-copy check is on unless the class
+  gate is also set (`VICTORY_UPCOPY_NO_MIRROR=1`; shadow.rs 608-618: `!upcheck::on() ||
+  upcheck::no_mirror_gate()`). Both runs' memory lines report `pre-state holders (VICTORY_PRE_STATE): 0
+  pieces in 0 copies` - the no-mirror class, and with it the sparse holder, **never engaged**. r113 is
+  therefore not a sparse run at all; the sparse path was never under the check.
+* The up-copy divergences it found are **not sparse-specific**: the class-off dense control (r114) has the
+  same class of events, with more words (909,044 against 644,665) and the same "no shader was declared to
+  write the buffer" signature - the picked/undeclared-write divergence class of design sections 83-108,
+  not the sparse pre-state. No new lead from these numbers; the earlier finding that sparse+upcheck is
+  clean is explained by the class being off (the stock two-sided path), not by the check masking the hang.
+
+* **The gated configuration does not survive the opening.** `s5-sparse-gate-r115` (21:17-21:18: sparse +
+  upcheck + `VICTORY_UPCOPY_NO_MIRROR=1`; args verified in `auto-enter-s5-sparse-gate-r115.log`) **did not
+  reach the world**: the title died on the start screen with an unhandled access violation,
+  `0xc0000005 at ucrtbase.dll+0xeda30 (read 0x0: nothing mapped there)`, and its memory lines still show
+  `pre-state holders: 0` (the crash came before world load, where promotions happen). This is a
+  **CPU-side title crash in the class-gate + up-copy-check combination**, a different failure from the
+  sparse TDR; the class gate is opt-in (off by default) and this combination is therefore not on the
+  mainline, but it blocks using the up-copy check as the sparse oracle until it is understood - likely a
+  null CPU side in the upcheck's sparse adapter (upcheck.rs 535-640: the pieces walk tolerates no CPU side
+  for a class copy, and the gate is what makes the class stand under it).
+
+Next: (1) diagnose the r115 crash (cheap, source-first: the sparse adapter's no-CPU-side paths in
+upcheck.rs 535-640 against `no_mirror()` and `pre_state_bytes`; a 0x0 read in ucrtbase is consistent with
+a null `data()` reaching a slice or a memcpy) so the sparse configuration can run under the check at all;
+(2) the dense-shadow verifier of section 121 remains the mainline lead for the sparse TDR; (3) the
+up-copy baseline divergences (both configs, class-off) stay recorded as the known section 83-108 class.
