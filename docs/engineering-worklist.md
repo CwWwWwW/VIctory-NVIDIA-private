@@ -938,3 +938,9 @@ Recovered state: branch `feat/pc-native-memory` at `679e510` (clean). Owner dire
 - `bn-1`/`bn-2` (sparse, card budget mapped): both clean - a weak lead only; the built release has the `fail` line and no run has produced it yet.
 - Next: `bn-3`/`bn-4` until a loss, read the clamp-notes line, then follow the interpretation in design 146.
 
+
+## 2026-12-02, round 120: bn-3 clean - the mapped-budget configuration is 3/3, no measurement line yet
+
+- `bn-3` (sparse, `VICTORY_INDIRECT_CARD_BUDGET=0`, the release with the `fail` clamp-notes line): clean. With bn-1/bn-2 that is 3/3 clean; no loss, so the removal line has not fired. A lead, not a fix (design 147).
+- Next session: keep running `bn` until a loss and read the clamp-notes line, or run the paired block mapped budget vs card budget (3+3) to test the lead.
+
