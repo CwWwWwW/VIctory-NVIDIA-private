@@ -3466,3 +3466,45 @@ address was reused, a clear/copy on a host resource reached through a title obje
 binding the wrong copy); the next instrument is a patrol - every at-rest pass compares the copy's first
 bytes with the last read, and when they change, the passes' and submissions' just-completed state is
 printed - so the writer is caught between two recorded instants instead of inferred.
+
+## 94. The patrol instrument: the target copy's card side, read at every at-rest look
+
+Section 93 named the next instrument: every at-rest pass compares the copy's first bytes with the last
+read and, when they change, prints the observations on both sides of the change - so whatever writes
+the copy's card side is bracketed between two recorded instants instead of inferred. This section is
+that instrument and its first run.
+
+**Design (SOURCE-CONFIRMED, `crates/victory-gpu/src/host/upcheck.rs`).** `VICTORY_UPCOPY_PATROL=1`
+together with `VICTORY_UPCOPY_CHECK=1` and `VICTORY_HISTORY_START=<hex>` (the per-copy trace target
+of section 86) makes every at-rest pass (`at_rest`) call `patrol` after `look_for_stale`. Each pass
+copies 64 bytes of the target's card buffer with a list of our own (`shared_buffer` + the module's
+`run`, waited for), reads its first 16 bytes, and takes `crate::host::submissions()` (the
+(begun, finished) pair the rest of the diagnostics use) *before* the copy list, so a pass-to-pass
+delta counts only other submissions (the readback itself adds exactly one). Observations - pass
+number, wall-clock ms, submission pair, copy id, the 16 bytes - are kept in a ring of 8. Every
+unchanged pass logs an `info` line; a change logs a `warn` with the from/to observations, their
+submission pairs and deltas, the copy id/address, and the ring. Diagnostics only: off by default, one
+64-byte copy and one wait per at-rest pass; `victory-gpu --lib` is 964 passed / 0 failed / 59 ignored
+with it compiled in, and nothing on a production path changed.
+
+**First run (2026-12-01, round 67).** Release build; `run-patrol-r67` =
+`run-arm.ps1 -Name patrol-r67 -GameplaySeconds 120 -ExtraSet @('VICTORY_UPCOPY_CHECK=1','VICTORY_HISTORY_START=0xafa3d0000','VICTORY_UPCOPY_PATROL=1')`
+(logs `C:\work\run-r248.log` and `run-patrol-r67.err.log`): world_reached=True, failure_lines=0,
+no device removals, no leftover process. The patrol made **16 observations in 214 s** - the checked
+at-rest look is ~10 s apart in a heavy scene, not the 4 s floor - with **14 changes and 2 unchanged**
+passes, on the same copy throughout (id 3631, title address `0xafa3d0000`):
+
+- pass 1 (right after a send): `[00, 00, ...]` - the zeros section 93's readback found;
+- pass 2 onward, every pass but one: new heap-looking 16 bytes each time (e.g. `[17, b0, 0d, c9, ...]`
+  -> `[02, 78, c0, af, ...]` -> `[47, 38, 09, ae, ...]`), while the copy's id and buffer stay the same;
+- the passes are bracketed by submission-counter deltas of **60 to 804 submissions** (e.g. from
+  `7544:7544` to `8306:8306`, 762 begun and 762 finished in 10.4 s), and the two unchanged passes
+  (pass 1->2's interval and pass 3->4) show the same kind of traffic as the changing ones.
+
+So the writer is not a rare event or one quiet phase: the copy's card side changes between almost every
+pair of looks, somewhere among hundreds of submissions. The patrol now gives the instants; naming the
+writer needs the next step - per-submission records (which lists' submissions touch a buffer in this
+range) or an A/B of the candidate mechanisms (a recycled buffer/pool, a cached or stale descriptor view,
+a host clear/copy through a title object) with the change rate as the signal. The aggregate submission
+counter alone cannot name it, and the instrument does not pretend to.
+

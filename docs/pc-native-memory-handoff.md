@@ -1156,3 +1156,32 @@ repository-local config and must be kept:
 - If the token expires the owner refreshes the file; a session must not start an interactive GitHub
   login. Owner fork only; never upstream trustno1-coder/VIctory-NVIDIA.
 
+## Round 96 (2026-12-01): the patrol instrument, and the copy's card side changes between almost every pair of at-rest looks
+
+Design section 94, worklist round 67. Code (`crates/victory-gpu/src/host/upcheck.rs`, diagnostics
+only, off by default): `VICTORY_UPCOPY_PATROL=1` (with `VICTORY_UPCOPY_CHECK=1` and
+`VICTORY_HISTORY_START=<hex>`) makes every at-rest pass copy the target's first 16 card bytes with a
+list of our own, record (pass, ms, `host::submissions()` taken before the readback, copy id, bytes) in
+a ring of 8, log unchanged passes at `info` and a change at `warn` with both observations, their
+submission deltas and the ring - the writer is bracketed between two recorded instants.
+Verification: `cargo check -p victory-gpu` exit 0; `cargo test -p victory-gpu --lib` = **964 passed /
+0 failed / 59 ignored** in 27.51 s (no behaviour change off-path); release build exit 0. Title run
+`run-patrol-r67` (120 s, `run-arm.ps1` with the three switches; logs `C:\work\run-r248.log`,
+`run-patrol-r67.err.log`): world_reached=True, failure_lines=0, no device removals, no leftover
+process. The patrol: **16 observations in 214 s, 14 changes and 2 unchanged**, the same copy
+throughout (id 3631 at `0xafa3d0000`); the look right after a send reads zeros, then almost every
+later look finds new heap-looking bytes, with **60-804 submissions between the two looks** (e.g.
+7544:7544 -> 8306:8306: 762 begun, 762 finished in 10.4 s; the unchanged passes have the same kind of
+traffic). So the writer runs between almost every pair of looks, among hundreds of submissions; the
+instrument now supplies the instants and the aggregate submission counters, not the culprit.
+- Next, in order: (1) name the writer of that copy's card side - a per-submission touched-set ring
+  (which just-completed lists had the target's range, or a buffer in it, in their writes) or an A/B of
+  the candidate mechanisms (recycled buffer/pool, cached or stale descriptor view, host clear/copy
+  through a title object, internal pass binding the wrong copy) with the patrol's change rate as the
+  signal; (2) then the class gate as its own switch (`VICTORY_UPCOPY_NO_MIRROR=1`) and phase 4
+  S3/S4 (sparse holder flip, dense-mirror deletion, by-address one-buffer rewrite); (3) the GDKX item
+  after that (other FSSM flag-word bits, corpus feature flags, header calibrations); (4) the adaptive
+  default under a quiet machine and a heavy world; (5) slot-eviction design for the 17.7 thousand held
+  copies; (6) same-stage comparisons, failure counting and small revertible commits. The
+  non-interactive git credential setup of this date is in Git access from this checkout above.
+
