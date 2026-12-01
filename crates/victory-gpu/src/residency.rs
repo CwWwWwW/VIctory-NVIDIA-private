@@ -710,6 +710,21 @@ fn fallback_mib(bytes: u64) -> u64 {
 /// system's DXGI groups to compare with. Logged every 5 seconds while `VICTORY_MEMORY_REPORT=1` is
 /// set or a fallback copy is alive.
 pub(crate) fn placement_line(memory: Option<[[u64; 4]; 2]>) {
+    if let Some(line) = placement_text(memory, false) {
+        tracing::info!("{line}");
+    }
+}
+
+/// The placement line's text for a removal report: built even when the periodic line is silenced
+/// (`VICTORY_MEMORY_REPORT`), so the run that loses the card says what the layer's memory was when
+/// it went - the periodic line can be up to five seconds old by then (design section 133).
+pub(crate) fn placement_at_removal() -> String {
+    let memory = crate::host::made_host().and_then(|h| h.video_memory_groups());
+    placement_text(memory, true).unwrap_or_else(|| "the placement line could not be built".to_owned())
+}
+
+/// The line, or None when it would not be printed.
+fn placement_text(memory: Option<[[u64; 4]; 2]>, always: bool) -> Option<String> {
     /// Most useful first.
     const ORDER: [Fallback; FALLBACKS] = [
         Fallback::Budget,
@@ -720,19 +735,21 @@ pub(crate) fn placement_line(memory: Option<[[u64; 4]; 2]>) {
         Fallback::SwitchOff,
         Fallback::ViewCopy,
     ];
-    // `VICTORY_MEMORY_REPORT=0` silences the line; =1 forces it when no copy is in system memory;
-    // unset prints it only while such a copy is alive.
-    let asked = std::env::var_os("VICTORY_MEMORY_REPORT");
-    if asked.as_deref().is_some_and(|v| v == "0") {
-        return;
-    }
-    let forced = asked.is_some();
     let live_bytes = fallback_live_bytes();
     // Also while copies are directly backed: the line is then the measurement of how much of the
     // copy machinery the direct path replaced (VICTORY_INPLACE / VICTORY_PORT_CONSTANTS runs).
     let live_direct = direct_live_bytes();
-    if !forced && live_bytes == 0 && live_direct == 0 {
-        return;
+    if !always {
+        // `VICTORY_MEMORY_REPORT=0` silences the line; =1 forces it when no copy is in system memory;
+        // unset prints it only while such a copy is alive.
+        let asked = std::env::var_os("VICTORY_MEMORY_REPORT");
+        if asked.as_deref().is_some_and(|v| v == "0") {
+            return None;
+        }
+        let forced = asked.is_some();
+        if !forced && live_bytes == 0 && live_direct == 0 {
+            return None;
+        }
     }
     let (mut live_count, mut total_count, mut total_bytes) = (0u64, 0u64, 0u64);
     let mut reasons = String::new();
@@ -797,6 +814,9 @@ pub(crate) fn placement_line(memory: Option<[[u64; 4]; 2]>) {
     // work does (docs/pc-native-memory.md).
     let placement = crate::placement::line();
     let mirrors = crate::shadow::mirror_line();
+    // The under-write merges of the stage-2/3 path (design section 133): pages merged, pages left
+    // unread because their pre-state had no piece there, and how much merged.
+    let under = crate::shadow::under_writes_line().map_or_else(String::new, |line| format!("; {line}"));
     let mapped_readonly = crate::shadow::mapped_readonly_line();
     // The in-flight reset check of design section 119 (host.rs): how many
     // resets, preludes given back and preludes re-recorded were checked, and
@@ -808,13 +828,13 @@ pub(crate) fn placement_line(memory: Option<[[u64; 4]; 2]>) {
         crate::host::ALLOCATOR_TRIMS[0].load(std::sync::atomic::Ordering::Relaxed),
         crate::host::ALLOCATOR_TRIMS[1].load(std::sync::atomic::Ordering::Relaxed),
     );
-    tracing::info!(
+    Some(format!(
         "memory placement: host buffers the copy and transfer machinery made since the start, as the API reports them: \
          device-local {dl_n} ({dl_mb} MB), CPU-visible {cv_n} ({cv_mb} MB), staging {up_n} ({up_mb} MB), \
          readback {rb_n} ({rb_mb} MB), CPU-mapped VRAM {mv_n} ({mv_mb} MB), other {ot_n} ({ot_mb} MB); copies whose \
          GPU-visible side is system memory, alive {live_count} ({live_mb} MB){detail}, {total_count} ({total_mb} MB) \
-         made since the start{direct_detail}; DXGI local {local_used}/{local_budget} MB, shared {shared_used}/{shared_budget} MB; {placement}; {mirrors}; {mapped_readonly}; {allocator_trims}{in_flight}{send_source}"
-    );
+         made since the start{direct_detail}; DXGI local {local_used}/{local_budget} MB, shared {shared_used}/{shared_budget} MB; {placement}; {mirrors}; {mapped_readonly}; {allocator_trims}{under}{in_flight}{send_source}"
+    ))
 }
 
 #[cfg(test)]

@@ -1073,13 +1073,35 @@ pub(crate) fn removal_context() -> String {
 /// host device removed.
 pub(crate) fn log_removal_context() {
     static SAID: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
-    if !(trail_on() || dred_any()) || SAID.swap(true, Ordering::Relaxed) {
+    if SAID.swap(true, Ordering::Relaxed) {
         return;
     }
-    tracing::error!("when the host device went: {}", removal_context());
-    if dred_any() {
-        let data = host().map(|h| h.removal_data(&[])).unwrap_or_default();
-        tracing::error!("device-removed data{}", if data.is_empty() { "; none" } else { &data });
+    // Always, once (design section 133): the periodic memory and placement lines can be up to five
+    // seconds old when the card goes, and a failing run has to say what the layer's memory was at
+    // the loss - which class held it. The trail and the device-removed data stay behind their own
+    // switches.
+    let host = host();
+    let video = host.and_then(|h| h.video_memory()).unwrap_or_default();
+    use windows_sys::Win32::System::ProcessStatus::{K32GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS};
+    let mut counters = PROCESS_MEMORY_COUNTERS { cb: std::mem::size_of::<PROCESS_MEMORY_COUNTERS>() as u32, ..Default::default() };
+    // SAFETY: our own process and a sized structure.
+    unsafe {
+        K32GetProcessMemoryInfo(windows_sys::Win32::System::Threading::GetCurrentProcess(), &mut counters, counters.cb);
+    }
+    tracing::error!(
+        "at the removal: process committed {} MB, the card's own {} MB in use of a budget of {} MB, the PC's shared with the card {} MB in use",
+        counters.PagefileUsage >> 20,
+        video[1] >> 20,
+        video[0] >> 20,
+        video[3] >> 20
+    );
+    tracing::error!("at the removal, the layer's memory: {}", crate::residency::placement_at_removal());
+    if trail_on() || dred_any() {
+        tracing::error!("when the host device went: {}", removal_context());
+        if dred_any() {
+            let data = host.map(|h| h.removal_data(&[])).unwrap_or_default();
+            tracing::error!("device-removed data{}", if data.is_empty() { "; none" } else { &data });
+        }
     }
 }
 

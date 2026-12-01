@@ -5917,6 +5917,27 @@ mod piece_tests {
     }
 }
 
+/// The under-write merges of the stage-2/3 path (`Shadow::merge_under_writes`): pages merged, the
+/// bytes they carried, and the pages left unread because their pre-state had no piece there (a
+/// shader write no declaration covered) - design section 133.
+static UNDER_PAGES: AtomicU64 = AtomicU64::new(0);
+static UNDER_UNREAD: AtomicU64 = AtomicU64::new(0);
+static UNDER_BYTES: AtomicU64 = AtomicU64::new(0);
+
+/// The under-write merges' line, when any happened: what the stage-2/3-only path did with the
+/// title's writes under flights, and how often it had no pre-state to compare a page against.
+pub(crate) fn under_writes_line() -> Option<String> {
+    let pages = UNDER_PAGES.load(Ordering::Relaxed);
+    let unread = UNDER_UNREAD.load(Ordering::Relaxed);
+    if pages == 0 && unread == 0 {
+        return None;
+    }
+    Some(format!(
+        "under-write merges: {pages} pages, {} MB merged; {unread} pages left unread (their pre-state had no piece)",
+        UNDER_BYTES.load(Ordering::Relaxed) >> 20
+    ))
+}
+
 /// The pages of `[a, e)` (title addresses, `a < e`) that a copy whose
 /// first page is `base` must take from title memory before it holds the
 /// title's bytes: those it never took (`copied` 0), whether or not the
@@ -7373,6 +7394,7 @@ impl Shadow {
                         match self.pre_state.ptr(lo - self.start as usize) {
                             Some(ptr) => ptr,
                             None => {
+                                UNDER_UNREAD.fetch_add(1, Ordering::Relaxed);
                                 note_stale(4);
                                 return;
                             }
@@ -7386,7 +7408,11 @@ impl Shadow {
                     // locks held above keep out what else writes them, and
                     // no two pages are the same.
                     let outcome = match unsafe { self.merge_page_under_writes(lo, hi - lo, held, &left) } {
-                        Ok(Some((runs, bytes))) => PageMerge::Merged(runs, bytes),
+                        Ok(Some((runs, bytes))) => {
+                            UNDER_PAGES.fetch_add(1, Ordering::Relaxed);
+                            UNDER_BYTES.fetch_add(bytes, Ordering::Relaxed);
+                            PageMerge::Merged(runs, bytes)
+                        }
                         Ok(None) => PageMerge::Unread,
                         Err(()) => {
                             over.store(true, Ordering::Relaxed);
