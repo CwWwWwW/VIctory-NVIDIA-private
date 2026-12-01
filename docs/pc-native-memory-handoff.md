@@ -761,11 +761,27 @@ has its fallback (design section 22), and the decisions replay in unit tests wit
   access without the mutex. Until then the sparse holder stays opt-in and off; its three runs this
   round (two device removals, one slow) stand as the record. Suite 964/0/59 (host::card_steps flaked
   once and the suite was green on rerun).
-- Next, in order: (1) the sparse fill at refresh (or lock-free piece access): the concrete fix the
-  instrumentation points at, to be measured the same way (fills a second, fill time, median preparing);
-  (2) the object-count project's last untried lever: price the layer's own populations (windows 3.4
-  thousand, host textures 27 thousand) the way the placed resources were priced before any shared-heap
-  design; (3) a slot-eviction design for the 17.7 thousand held copies (the existing opt-in eviction
-  evicted nothing on this title - its conditions never held - the census's per-class count is the figure
-  to move); (4) same-stage comparisons, failure counting and small revertible commits; no default is
-  left on this laptop's numbers alone.
+- Round 69 (2026-12-02): the sparse pre-state filled at refresh (design section 71). The refresh path
+  (Shadow::copy) for a copy whose sends read title memory now calls PreState::fill_from_title when the
+  holder is sparse: the existing pieces take title memory's bytes under one lock, on the thread that
+  wrote them; declarations keep filling their pieces, so bytes written before a declaration are covered
+  as before and a piece holds title memory's bytes as of the last write the refresh saw. The sends no
+  longer fill anything - the send loop, Shadow::fill_pre_state, fill_pre_state_many, fills_pre_state,
+  PreState::fill_many and Sparse::fill_many are removed. Measured, 120 s of world: sparse preparing
+  **78 ms** (243 ms in section 69, about 3x better) with the sends' fill counters at 0; dense (default)
+  40 ms (40-44 ms before) and 0 failures - no dense change. The sparse run's device removal came about
+  109 s in, after a 219 ms frame (the load class of sections 54/59/61/62); recorded, not attributed, but
+  the sparse path is still not called stable and remains opt-in and off. Still 78 ms against 40: the
+  refresh fill takes the pieces' lock on the title's writing threads; next would be lock-free piece
+  access or a cursor-walked piece map. Also: pipeline::make::tests::a_pipeline_made_ready_is_the_one_
+  the_title_gets built empty-shader pipelines (empty key) and collided with the global early list in the
+  parallel suite - it now uses keys of its own; two full runs 964 passed (one with the known
+  host::card_steps flake, green alone).
+- Next, in order: (1) lock-free sparse piece access (or a cursor-walked piece map) to take the last 2x
+  off the sparse path, measured the same way (fill counters, median preparing); (2) the object-count
+  project's last untried lever: price the layer's own populations (windows 3.4 thousand, host textures
+  27 thousand) the way the placed resources were priced before any shared-heap design; (3) a
+  slot-eviction design for the 17.7 thousand held copies (the existing opt-in eviction evicted nothing
+  on this title - its conditions never held - the census's per-class count is the figure to move);
+  (4) same-stage comparisons, failure counting and small revertible commits; no default is left on this
+  laptop's numbers alone.

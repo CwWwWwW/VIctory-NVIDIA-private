@@ -2814,3 +2814,47 @@ send time is what the dense holder does at refresh time without a lock. Filling 
 alternative is piece access without the mutex (pieces are stable once made; only the map's growth
 needs it). Until one of those is done, the sparse holder stays opt-in and off, and its three runs this
 round (two device removals, one slow) stand as the record.
+
+## 71. The sparse pre-state filled at refresh: 243 ms -> 78 ms of preparing, no dense change
+
+Section 70 located the sparse holder's cost in the sends' pre-state fill (about 8 thousand calls a
+second, 80-100 us a call: the pieces' mutex, the index arithmetic and contention on a copy several
+lists send at once) and named the fix: fill the pieces where the dense holder fills its mirror - at
+**refresh**, on the title's thread - and take the fill off the sending threads.
+
+**What was changed.** The refresh path (`Shadow::copy`) for a copy whose sends read title memory now
+calls `PreState::fill_from_title` when the holder is sparse: the existing pieces of the written range
+take title memory's bytes under one lock, on the thread that wrote them. Declarations already fill
+their pieces from title memory (`ensure_declared`), so bytes written before a declaration are
+covered as before, and the invariant is unchanged: a piece holds title memory's bytes as of the last
+write the refresh saw, which is what the send sends. The sends no longer fill anything: the send
+loop, `Shadow::fill_pre_state`, `fill_pre_state_many`, `fills_pre_state`, `PreState::fill_many` and
+`Sparse::fill_many` are removed (the tests' `fill`/holder reader stay). The ledger's sparse counters
+now cover the refresh fill (slot 4) as the measurements below show by its absence from the send
+counters.
+
+**The measurement** (120 s of world, same machine and configuration):
+
+| arm | world | GPU failures | median preparing | median fps |
+|---|---|---|---|---|
+| sparse, fill at refresh | yes | 2 (0x887A0006, about 109 s after the world) | **78 ms** | 3.4 |
+| dense (default) | yes | 0 | **40 ms** | 3.4 |
+
+The sparse holder's preparing fell from 243 ms (section 69) to 78 ms - about 3x - and the sends'
+fill counters read 0 for the whole run: the fill is gone from the sending path. The dense path is
+unchanged (40 ms here; 40-44 ms in the runs before) and the run reached the world with no failures.
+The sparse run's device removal came about 109 seconds in, after a 219 ms frame with 2,363 draws
+dropped; runs of every configuration on this machine have ended this way under the load (sections 54,
+59, 61, 62), so it is recorded as that class, not attributed to the change - but the sparse path is
+still not called stable, and it remains opt-in and off.
+
+**What is left on the sparse path** (if it is ever wanted as a default): 78 ms against 40 is still
+2x; the refresh fill takes the pieces' lock on the title's writing threads, so the next step is
+lock-free piece access (pieces are stable once made; only the map's growth needs the lock), or a
+piece map that is walked by a cursor rather than by BTreeMap lookups.
+**A test repaired on the way.** `pipeline::make::tests::a_pipeline_made_ready_is_the_one_the_title_gets`
+built its pipelines from empty shaders, whose key is the empty string: the early list is global, and
+in the whole suite's parallel run another test's `note_used` on that key made this one fail
+consistently (it passed alone). It now gives its pipelines keys of their own. Two full runs after:
+964 passed (one of them had the known load-sensitive `host::card_steps` flake, which passes alone -
+recorded, not attributed).

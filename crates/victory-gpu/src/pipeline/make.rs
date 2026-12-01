@@ -1856,13 +1856,33 @@ mod tests {
     /// gets the same pending pipeline; one not on the list gets its own.
     #[test]
     fn a_pipeline_made_ready_is_the_one_the_title_gets() {
+        // Keys of their own: empty-shader pipelines all share the empty key, and the early list is
+        // global - in the whole suite's parallel run another test's `note_used` on that key made
+        // this one flaky (design section 71).
+        let shader = |hash: &str| {
+            Arc::new(Shader {
+                stage: "vertex",
+                hash: hash.to_owned(),
+                container: Vec::new(),
+                #[cfg(windows)]
+                ambient: None,
+                #[cfg(windows)]
+                mirror: None,
+                #[cfg(windows)]
+                translated: OnceLock::new(),
+                #[cfg(windows)]
+                masked: false,
+                #[cfg(windows)]
+                masked_twin: OnceLock::new(),
+            })
+        };
         let graphics = || None;
-        let first = adopt(Pending::new(Vec::new(), graphics()));
-        let again = adopt(Pending::new(Vec::new(), graphics()));
+        let first = adopt(Pending::new(vec![shader("early-list-a")], graphics()));
+        let again = adopt(Pending::new(vec![shader("early-list-b")], graphics()));
         assert!(!Arc::ptr_eq(&first, &again), "not on the early list: each its own");
         super::super::library::note_used(&first.key);
-        let ready = adopt(Pending::new(Vec::new(), graphics()));
-        let title = adopt(Pending::new(Vec::new(), graphics()));
+        let ready = adopt(Pending::new(vec![shader("early-list-a")], graphics()));
+        let title = adopt(Pending::new(vec![shader("early-list-a")], graphics()));
         assert!(Arc::ptr_eq(&ready, &title), "on the early list: one for its key");
     }
 

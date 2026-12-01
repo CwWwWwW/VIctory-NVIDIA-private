@@ -919,34 +919,32 @@ impl Sparse {
         copied
     }
 
-    /// Fills many runs with one lock: the sends of a sparse copy used to take the pieces' lock and
-    /// walk the map for every run (measured at 324 thousand calls and 31.5 s of one run's 40 s, design
-    /// section 70); a run is `(to, at, n)` - source offset, copy offset, bytes.
-    fn fill_many(&self, src: *const u8, runs: &[(usize, u64, usize)]) -> usize {
+    /// Fills the existing pieces of `[at, at + n)` from title memory at the copy's own addresses:
+    /// the refresh's copy of title bytes into the pieces (design section 71).
+    fn fill_from_title(&self, at: usize, n: usize) -> usize {
+        if n == 0 {
+            return 0;
+        }
         let began = std::time::Instant::now();
+        let (first, last) = (self.index(at), self.index(at + n - 1));
         let mut pieces = self.pieces.lock().unwrap_or_else(|e| e.into_inner());
         let mut copied = 0;
-        for &(to, at, n) in runs {
-            let at = at as usize;
-            if n == 0 {
+        for index in first..=last {
+            let (lo, hi) = self.span(index);
+            let (from, end) = (at.max(lo), (at + n).min(hi));
+            if from >= end {
                 continue;
             }
-            let (first, last) = (self.index(at), self.index(at + n - 1));
-            for index in first..=last {
-                let (lo, hi) = self.span(index);
-                let (from, end) = (at.max(lo), (at + n).min(hi));
-                if from >= end {
-                    continue;
-                }
-                let Some(piece) = pieces.get_mut(&index) else {
-                    continue;
-                };
-                // SAFETY: inside the piece's mapping and inside the caller's source run.
-                unsafe { std::ptr::copy_nonoverlapping(src.add(to + (from - at)), piece.view.add(from - lo), end - from) };
-                copied += end - from;
-            }
+            let Some(piece) = pieces.get_mut(&index) else {
+                continue;
+            };
+            // SAFETY: inside the piece's mapping, and title memory is read fault-safe.
+            unsafe {
+                crate::host::copy_mapped(piece.view.add(from - lo), (self.start as usize + from) as *const u8, end - from, false)
+            };
+            copied += end - from;
         }
-        sparse_took(0, began);
+        sparse_took(4, began);
         copied
     }
     fn clear(&self) {
@@ -1046,21 +1044,11 @@ impl PreState {
         }
     }
 
-    /// Fills many runs into the reference with one lock for the sparse holder (dense: one memcpy a
-    /// run, no lock). A run is `(to, at, n)` into `src`.
-    fn fill_many(&self, src: *const u8, runs: &[(usize, u64, usize)]) -> usize {
-        let dense = self.base();
-        if !dense.is_null() {
-            let mut copied = 0;
-            for &(to, at, n) in runs {
-                // SAFETY: inside the dense reference and the caller's source.
-                unsafe { std::ptr::copy_nonoverlapping(src.add(to), dense.add(at as usize), n) };
-                copied += n;
-            }
-            return copied;
-        }
+    /// Fills the sparse holder's existing pieces of `[at, at + n)` from title memory (the refresh,
+    /// design section 71). Nothing for a dense holder (the refresh copies into it directly).
+    fn fill_from_title(&self, at: usize, n: usize) -> usize {
         match self.sparse.get() {
-            Some(sparse) if !runs.is_empty() => sparse.fill_many(src, runs),
+            Some(sparse) if n > 0 => sparse.fill_from_title(at, n),
             _ => 0,
         }
     }
@@ -8036,8 +8024,12 @@ impl Shadow {
         let (start, end) = (self.start as usize, (self.start + self.len) as usize);
         let (from, to) = (from.max(start), to.min(end));
         if self.title_sends() {
-            // A copy whose sends read title memory: the refresh only notes what must go up.
-            // (A promoted class copy with a dense mirror refreshes it as any two-sided copy.)
+            // A copy whose sends read title memory: the refresh notes what must go up, and for the
+            // sparse holder it also takes the title's bytes into the pieces here, on the title's
+            // thread - the sends themselves no longer fill them under the pieces' lock (design
+            // section 71). (A promoted class copy with a dense mirror refreshes it as any two-sided
+            // copy.)
+            self.pre_state.fill_from_title(from - start, to - from);
             self.changed(from - start, to - start);
             self.card_changed(from - start, to - start);
             return to - from;
@@ -8290,23 +8282,6 @@ impl Shadow {
         true
     }
 
-    /// The holder takes the bytes a send made: the dense holder's own bytes, or the sparse holder's
-    /// pieces that exist. Returns the bytes taken (the pre-state line counts the difference).
-    pub(crate) fn fill_pre_state(&self, src: *const u8, at: usize, n: usize) -> usize {
-        self.pre_state.fill(src, at, n)
-    }
-
-    /// The holder takes the bytes many sends made, with one lock for the sparse holder (design
-    /// section 70): a run is `(to, at, n)` - source offset into `src`, copy offset, bytes.
-    pub(crate) fn fill_pre_state_many(&self, src: *const u8, runs: &[(usize, u64, usize)]) -> usize {
-        self.pre_state.fill_many(src, runs)
-    }
-    /// Whether a send of this copy has pre-state to take: the no-mirror class's title sends with a
-    /// holder that keeps bytes (a promoted dense mirror, or the sparse pieces). Saves building the
-    /// runs for a lazy class copy that has no holder at all (design section 70).
-    pub(crate) fn fills_pre_state(&self) -> bool {
-        self.title_sends() && !self.pre_state.is_none()
-    }
     /// Whether this copy was made in the no-mirror class.
     pub(crate) fn class_no_mirror(&self) -> bool {
         self.class_no_mirror
