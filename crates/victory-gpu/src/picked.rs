@@ -257,6 +257,18 @@ pub(crate) fn shown(views: Vec<(Arc<Shadow>, u64, u64)>, all: bool) {
 /// A range of a copy: title address and bytes.
 pub(crate) type Range = (Arc<Shadow>, usize, usize);
 
+/// Whether `copy` was found written through views picked from the heap (design section 106): its writes
+/// are declared per submission and title memory is meant to stay as it is for the picked class, so the
+/// up-copy check must not treat the copy as a divergence of the mainline. False while the mechanism is
+/// off.
+pub(crate) fn written_through_picks(copy: &Shadow) -> bool {
+    if !on() {
+        return false;
+    }
+    let state = STATE.lock().unwrap_or_else(|e| e.into_inner());
+    state.as_ref().is_some_and(|s| s.found.contains(&copy.id()))
+}
+
 /// What is done with a submission.
 #[derive(Default)]
 pub(crate) struct Ranges {

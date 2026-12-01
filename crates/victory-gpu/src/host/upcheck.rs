@@ -543,6 +543,13 @@ fn look(host: &Host) -> Option<u64> {
             written_skipped += 1;
             continue;
         }
+        // A copy found written through picked heap views (design section 106): its writes are declared
+        // with every submission that may write it and title memory is meant to stay as it is - not a
+        // divergence of the mainline.
+        if crate::picked::written_through_picks(shadow) {
+            written_skipped += 1;
+            continue;
+        }
         // The title marked its contents undefined (a discard): equality is not the invariant then.
         if crate::shadow::undefined(shadow) {
             undefined_skipped += 1;
