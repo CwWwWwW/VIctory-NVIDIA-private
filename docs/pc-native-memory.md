@@ -4046,3 +4046,33 @@ by default (`VICTORY_UPCOPY_NO_MIRROR` unset), the class it exposes remains revi
 and future diagnostic runs keep `VICTORY_D3D12_DRED=1` (cheap with `=faults`) so that if the event
 recurs the report names it. The memory workstreams continue with the larger migration items: the sparse
 pre-state default flip (phase 4 S3) and the dense-mirror deletion / by-address one-buffer rewrite (S4).
+
+## 113. The sparse pre-state default flip (phase 4 S3) was attempted and reverted: the title lost the
+## device in both sparse-default runs
+
+Round 86 audited the switch (`shadow::pre_state_sparse`): the pre-state holder of a promoted no-mirror
+copy is dense unless `VICTORY_PRE_STATE=sparse`; phase 4 S3 asks for sparse by default (a declared write
+then keeps only the 64 KiB pieces its ranges cover instead of a dense mirror for the whole copy). The
+flip was implemented (`sparse` unless `VICTORY_PRE_STATE=full|dense`), compiled, and A/B-run at the same
+stage (two 120 s gameplay runs, plain release build):
+
+| run | setting | result |
+| --- | --- | --- |
+| `s3-sparse-r100` | sparse (new default) | **device lost (0x887A0006, fence 3937), world_reached=False, failure_lines=2** |
+| `s3-sparse-r102` | sparse (new default) | **device lost (0x887A0006, fence 10090), world reached, failure_lines=2** |
+| `s3-dense-r101` | `VICTORY_PRE_STATE=full` (old default) | world_reached=True, failure_lines=0, clean |
+
+So the sparse pre-state path (or its interaction with promotion/declaration) has an **implementation
+defect**: with the flip on it lost the device in 2 of 2 runs, while the dense control was clean. Unlike
+the rare class-gate event of sections 110-112 this one is reliably reproducible, which makes it
+debuggable. The default was **reverted** in the same round (sparse stays opt-in under
+`VICTORY_PRE_STATE=sparse`; the code comment records the attempt and the evidence, design section 113),
+tests were rerun (964 passed / 1 failed / 59 ignored, the failure the known `card_steps` flake, passing
+alone; after the revert the suite showed the other known flake `watch::tests::a_late_fault_leaves_the_guard_taken_since`, also passing alone), and the release rebuilt.
+
+Next: diagnose the sparse path with the reproducible configuration - a diagnostics build with
+`VICTORY_PRE_STATE=sparse VICTORY_D3D12_DRED=1` should now produce the removal report that names the
+list/commands (the event reproduces), then audit the sparse holder's `ensure`/`ptr`/piece fill,
+`declare_pre_state`, the sends/merge and the `pre_state_bytes` sparse adapter, fix it, rerun the same
+A/B, and only then retry the S3 default flip. S4 (dense-mirror deletion / by-address one-buffer rewrite)
+follows the same discipline: attempt, measure against a control, keep only what the A/B supports.

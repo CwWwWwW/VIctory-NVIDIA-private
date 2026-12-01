@@ -593,3 +593,16 @@ Measurement (EXPERIMENTALLY-VERIFIED): four more gate-configuration runs - `gate
 Cumulative: the configuration has run 11 times and lost the device once (`gate-nomirror-r88`, 90 s, plain release, 0x887A0006 fence 4615); the other ten runs were clean. Observed rate ~1/11, single occurrence in the first run after a release build; no breadcrumbs, debug layer unavailable on this host (section 111). The event stays UNKNOWN.
 
 Decision: the rare unreproduced event does not block the migration. Gate stays off by default (`VICTORY_UPCOPY_NO_MIRROR` unset) until explained; future diagnostic runs keep `VICTORY_D3D12_DRED=1` (cheap as `=faults`) to catch a recurrence. Continue with the remaining workstream-2 items: sparse pre-state default flip (phase 4 S3), dense-mirror deletion and by-address one-buffer rewrite (S4), adaptive-default review, slot eviction, final A/B and obsolete-path cleanup. Recorded in design section 112.
+
+## 2026-12-01, round 86: S3 sparse pre-state default flip attempted - device lost 2/2, reverted
+
+Recovered state: branch `feat/pc-native-memory` at `bb28c36` (clean). Priority: memory workstreams 1-2 before GDKX. Selected item: phase 4 S3, the sparse pre-state default flip (handoff Round 114 next step 1).
+
+Change attempted (`crates/victory-gpu/src/shadow.rs`): `pre_state_sparse()` defaults to sparse unless `VICTORY_PRE_STATE=full|dense`; comments updated. **Reverted in the same round** after the A/B below; the committed diff keeps only the documented comment recording the attempt and its evidence, plus the original env-only default.
+
+Verification:
+- `cargo check` exit 0; release build exit 0. Suite with the flip on: **964 passed / 1 failed / 59 ignored**, the failure the known `card_steps` flake (passes alone, 1/0).
+- A/B at the same stage (120 s each, plain release): `s3-sparse-r100` (sparse default) **device lost (0x887A0006, fence 3937), world_reached=False, failure_lines=2**; `s3-sparse-r102` (sparse default) **device lost (fence 10090), failure_lines=2**; `s3-dense-r101` (`VICTORY_PRE_STATE=full`) world_reached=True, failure_lines=0.
+- After revert: suite **964 passed / 1 failed / 59 ignored** with the known `watch::tests::a_late_fault_leaves_the_guard_taken_since` flake (passes alone, 1/0); release rebuilt (exit 0).
+
+Conclusion: the sparse pre-state path has an implementation defect (reproducible 2/2, dense control clean); the default stays dense, sparse remains opt-in. Next: diagnose under `VICTORY_PRE_STATE=sparse VICTORY_D3D12_DRED=1` with a diagnostics build to capture the removal report, audit the sparse holder/promotion/send/merge paths, fix, rerun the A/B, then retry S3. Recorded in design section 113.

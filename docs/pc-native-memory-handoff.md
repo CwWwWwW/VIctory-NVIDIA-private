@@ -1581,3 +1581,23 @@ recurrence, and the memory workstreams continue with the larger migration items.
   machine + heavy world), held-copy slot eviction, final A/B and failure counting, obsolete-path/test/
   diagnostics cleanup; (4) keep DRED on in diagnostic runs to catch the class-gate event if it recurs.
   GDKX resumes only after memory workstreams 1-2 are complete (goal revision 4).
+
+## Round 115 (2026-12-01): S3 sparse pre-state flip attempted - device lost 2/2, reverted
+
+Worklist round 86, design section 113. Implemented phase 4 S3 (sparse pre-state by default) and A/B-tested
+it at the same stage: sparse default `s3-sparse-r100` lost the device before the world
+(0x887A0006, fence 3937, world_reached=False, failure_lines=2) and `s3-sparse-r102` lost it after the
+world (fence 10090, failure_lines=2), while the dense control `s3-dense-r101`
+(`VICTORY_PRE_STATE=full`) was clean (world reached, failure_lines=0). The default was reverted in the
+same round: sparse remains opt-in under `VICTORY_PRE_STATE=sparse`, the code comment records the attempt
+and evidence, tests after revert are 964/1/59 with the known `watch` flake (passes alone, 1/0) and the
+release was rebuilt (exit 0). The sparse path's defect is reliably reproducible (2/2), unlike the rare
+class-gate event, which makes it debuggable.
+- Next, in order (memory-only): (1) diagnose the sparse defect: diagnostics build with
+  `VICTORY_PRE_STATE=sparse VICTORY_D3D12_DRED=1` to capture the removal report/breadcrumbs, and audit
+  the sparse holder (`ensure`/`ptr`/piece fill), `declare_pre_state`, sends/merge and the
+  `pre_state_bytes` sparse adapter; fix it, rerun the same A/B (sparse vs dense control), then retry the
+  S3 default flip with the evidence recorded; (2) S4 (dense-mirror deletion / by-address one-buffer
+  rewrite) with the same attempt/control discipline; (3) adaptive-default review, slot eviction, final
+  A/B and obsolete-path cleanup. GDKX resumes only after memory workstreams 1-2 are complete (goal
+  revision 4). Repository: HEAD `bb28c36` before this round's commit; working tree clean after it.
