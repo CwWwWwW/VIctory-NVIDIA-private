@@ -207,3 +207,38 @@ Extend perf-stats.ps1 with the draw-band filter and a 60 s warmup, re-measure th
 arms), then decide whether the present-depth block is measurable at all. If the spread stays wider than the expected effect, close the
 candidate as not measurable on this title state and move to the send-bridge `VICTORY_SUBMIT_SPLIT=1` block, which has a mechanism and
 an existing switch.
+
+## 5. Round 5 (2026-12-03, HEAD 1e5dc90): present-depth closed as not measurable; send-bridge split mechanism verified, no e2e gain
+
+Round start: no subagents running; serial measurement only (recorded). Protocol work outside the repo: perf-stats.ps1 gained a draw-band
+filter (`-MinDraws`: metrics and a band line over the 5-s frame lines with that many draws, the benchmark's own band-comparison idea), and
+split-stats.ps1 parses the submitting-thread split line (host.rs:13273-13320) and the sender-thread line (host.rs:7240) per arm.
+
+### 5.1 Banded present-depth verdict
+
+Banded (>=4,500 draws) medians: controls 134.7 ms (pd-ctrl-a, 7 lines), 151.8 (route control, 6), 119.1 (base-c, 6), plus pd2-ctrl-a
+561.8 ms from a single 5,712-draw line (not comparable); split-side arms 279.4 ms (pd-frames2-a, 5 lines) and 142.5 (pd-frames2-b, 6).
+One further frames2 arm (pd2-frames2-a) ended with a 14 s window and no band lines (invalid). The two sides still overlap, so the
+candidate is recorded as **not measurable on this title state** rather than adopted: no default change, no code change.
+
+### 5.2 Send-bridge split block (120 s windows, banded)
+
+Two arms, same route/cap/binary, `VICTORY_SUBMIT_SPLIT=1` vs defaults, window world+30 s:
+
+| arm | band fps (>=4,500 draws) | band ms | submit-split total | copies in card's memory | sending the lists | sender thread |
+|---|---|---|---|---|---|---|
+| sb-ctrl-a | 5.84 | 171.1 | 80.3 ms | 42.9 ms | 1.4 ms | - |
+| sb-split-a | 5.95 | 168.2 | 70.0 ms | 36.9 ms | 0.1 ms | 6.6 ms worked/frame |
+
+**Mechanism: EXPERIMENTALLY-VERIFIED.** With the switch the submitting thread's split drops 10.3 ms/frame (card-record part 6.0 ms, list
+sending 1.3 ms) and a sender thread appears working 6.6 ms/frame: the work moved off the critical submitting thread as designed, not
+eliminated. **End to end: no gain demonstrated** - banded fps 5.84 -> 5.95 (+2 %, inside run-to-run noise) and the whole-window p95 is
+noisier (305 -> 556 ms, scene different). Per the objective's own rule a local counter reduction is not proof of a frame-rate gain, so the
+switch is NOT enabled by default and no code is changed. It stays recorded as the first mechanism-verified lever with a plausible but
+unproven end-to-end benefit.
+
+### 5.3 Next action
+
+Two more split arms and one more control arm (120 s windows, same route) to see whether the small end-to-end trend holds; if it stays
+inside the noise, reject the split as a default and move to the next-largest verified cost: the relay landing/merge (19.8-42.2 ms/frame on
+one thread, task-66) with the same banded protocol, or a GPU-side item if the banded GPU time shows it is the limiter in the measured band.
