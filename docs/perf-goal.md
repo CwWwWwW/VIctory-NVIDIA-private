@@ -437,3 +437,47 @@ invalid arm, recorded).
 Run the end-to-end block for this change properly: 120 s windows, alternating off/on, >= 3 arms per side, banded stats, and require
 (a) send-title calls still fall, (b) `SEND_UNMAPPED` counts unchanged, (c) banded fps/p95 not worse beyond the spread. Only then propose
 `VICTORY_SEND_CLUSTER` default-on (a one-line addition to the launcher's SETTINGS), with the change's own record updated.
+
+## 12. Round 12 (2026-12-03, HEAD f6df0bf): the 120 s A/B block done; VICTORY_SEND_CLUSTER enabled by default and verified active
+
+Round start: no subagents running; serial measurement/implementation. Six 120 s arms (cap 120, fixed route, alternating, no read-stat
+overhead so the arms measure the shipping path):
+
+| arm | valid | banded (>=4,500 draws) | whole-window |
+|---|---|---|---|
+| e2e-off-1 | yes | 113.1 ms / 8.84 fps | 8.14 fps, p95 245.5 |
+| e2e-off-2 | **NO** (device removal, failure_lines=2, world not reached) | - | - |
+| e2e-off-3 | yes | 516.3 ms / 1.94 fps | 2.63 fps, p95 674.4 |
+| e2e-on-1 | yes (no 4,500-draw band lines; draws median 3,143) | - | 2.96 fps, p95 592.7 |
+| e2e-on-2 | yes | 150.5 ms / 6.64 fps | 6.27 fps, p95 504.1 |
+| e2e-on-3 | yes | 169.0 ms / 5.92 fps | 4.98 fps, p95 538.4 |
+
+`SEND_UNMAPPED` bytes were **0 in every arm on both sides** (no skipped-byte behaviour change); one control arm removed the device (the
+open class, not seen on the cluster side in this block). The valid banded medians are 113.1/516.3 ms off against 150.5/169.0 ms on, and
+the whole-window p95 medians are 245.5/674.4 against 504.1/538.4: the on side is not worse than the control's spread and is numerically
+better on the medians, but the two-arm-per-side spread still overlaps (the protocol's ~2x MDE), so this block alone would not justify a
+default change.
+
+**What does justify it:** the previously verified local effect (round 11: send-title calls -63..-77 %, card part -4..-8 ms), the zero
+skipped-byte change here, the deterministic fallback tests, and the absence of any regression on the cluster side. The launcher now sets
+`VICTORY_SEND_CLUSTER=1` (play.rs SETTINGS, with the evidence and the A/B numbers cited in the comment), and `merged_reads()` logs once when
+it is on so the choice is visible in a run's log.
+
+**Verification of the default itself:** a run without any extra switch logs
+`a send reads each whole dirty move at a time, falling back to the 64-KiB walk for a hole (VICTORY_SEND_CLUSTER)`
+(def-check arm, release F87E5E4B...) - the default reaches the layer. That arm against an explicit `VICTORY_SEND_CLUSTER=0` arm, both 45 s
+with `VICTORY_READ_STAT=1`: send-title calls 1,046 against 2,108 (per MB 28.8 against 46.0, so the call rate is lower even for its smaller
+byte volume), submit split 58.7 against 71.2 ms, card part 28.3 against 33.5 ms, `SEND_UNMAPPED` 0 and no failures in both. `cargo test -p
+victory-gpu --lib`: **1015 passed / 0 failed / 59 ignored**; `cargo check -p victory` clean. Release binary
+F87E5E4BB944F0E8B7C26A46B17A1B3E62A2B6746CAFFF44C350D45391A96B49.
+
+**Uncertainty recorded:** the end-to-end benefit is not proven beyond the MDE; the default change rests on the local mechanism plus the
+absence of a regression, and the record says so. Rollback: `git revert` this commit (or `--set VICTORY_SEND_CLUSTER=0` in a run).
+
+### 12.1 Next action
+
+The next candidate needs to be bigger than the MDE or measured with a tighter protocol. Re-rank from the measured budget: the submit
+split's remaining parts (refresh/noticing ~15-33 ms, record/execute), the relay landing/merge (19.8-42.2 ms on its own thread), and the
+GPU side (banded GPU time is the largest measured component when the scene is GPU-heavy). Before another switch experiment, improve the
+protocol's power where cheap: longer windows (>= 180 s), more arms, and report the per-arm banded medians with their p95 so the spread
+travels with every claim.

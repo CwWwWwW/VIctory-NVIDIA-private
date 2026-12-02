@@ -35,7 +35,17 @@ use crate::shadow::Shadow;
 /// runs, the unmapped counters and the plan are the same as today. Only the calls differ: one
 /// instead of `ceil(len/64 KiB)` for a long move, plus one failed attempt for a move with a hole.
 pub(crate) fn merged_reads() -> bool {
-    crate::asked_for!("VICTORY_SEND_CLUSTER")
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = crate::asked_for!("VICTORY_SEND_CLUSTER");
+        if on {
+            tracing::info!(
+                "a send reads each whole dirty move at a time, falling back to the 64-KiB walk for a hole \
+                 (VICTORY_SEND_CLUSTER)"
+            );
+        }
+        on
+    })
 }
 
 /// The runs of `[from, from+len)` kept from title memory into `to..` (a destination region that is

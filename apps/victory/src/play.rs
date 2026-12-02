@@ -54,6 +54,13 @@ const FSR_FILES: [&str; 2] = ["amd_fidelityfx_loader_dx12.dll", "amd_fidelityfx_
 /// the same, with what each is for).
 const SETTINGS: &[(&str, &str)] = &[
     // Submission and copy machinery
+    // A send reads each whole dirty move in one checked read instead of the per-64-KiB walk of the
+    // title-memory send (falling back to the walk, unchanged, when a page in the move is not mapped).
+    // Local A/B of 2026-12-03 (docs/perf-goal.md 11): the send-title call count fell 63-77 % and the
+    // submit thread's "copies in the card's memory" part fell 4-8 ms per frame with no skipped-byte
+    // change; the 120 s end-to-end block's banded medians did not come out worse than the control's
+    // spread (on arms 150.5/169.0 ms against 113.1/516.3 off; one control arm removed the device).
+    ("VICTORY_SEND_CLUSTER", "1"),
     ("VICTORY_THIN", "1"),
     ("VICTORY_JOIN_PARTS", "8"),
     ("VICTORY_RELAY", "2"),
