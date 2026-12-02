@@ -125,6 +125,7 @@ mod wave64_tests;
 #[cfg(all(test, windows))]
 mod folded_tests;
 mod wave;
+pub mod wave_census;
 
 use crate::dxbc::{Container, FourCC};
 
@@ -639,6 +640,28 @@ pub fn defrag_lds_sites() -> (u32, u32) {
 /// underwater picture's program (`926c46bab3b86bd6`) translated before it and no longer did, so
 /// its dispatch was dropped and diving showed a field of white flares (#539, #570).
 pub fn emit(
+    c: &Container,
+    native: &NativeProgram,
+    p: &ir::Program,
+    st: &structure::Structured,
+    io: &io::Io,
+    res: &resource::Resources,
+) -> Result<HostShader, ShaderError> {
+    let result = emit_inner(c, native, p, st, io, res);
+    // The per-stage R2 census (design 208): one note per console wave64 program, on the same
+    // chokepoint the runtime and the offline translator share.
+    let outcome = match &result {
+        Ok(_) if matches!(native.stage, HwStage::Vs | HwStage::Ps | HwStage::Ms) => {
+            wave_census::Outcome::GraphicsHostMask
+        }
+        Ok(_) => wave_census::Outcome::Translated,
+        Err(_) => wave_census::Outcome::Refused,
+    };
+    wave_census::note(native.stage, native.wave64, outcome);
+    result
+}
+
+fn emit_inner(
     c: &Container,
     native: &NativeProgram,
     p: &ir::Program,
