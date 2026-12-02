@@ -1,11 +1,10 @@
-//! Per-stage wave-form census (designs 208/210, round 204 step 2a).
+//! Per-stage wave-form census (designs 208/210/212, rounds 204-206).
 //!
 //! What is measured: for every `emit()` of a console wave64 program, whether it translated and
 //! through which structural path - for the graphics stages the host-mask path, for the compute
-//! stage the translated path (the finer compute forms - exact/folded/local - are a later step).
-//! This is the R2 measurement's missing half: the census of saved containers knows how many
-//! wave64 programs exist per stage, but not how many of them the translator refuses, which is
-//! the class a graphics-stage lowering would have to serve.
+//! stage the translated path (the finer compute forms - exact/folded/local - are a later step) -
+//! and (step 2b) whether a translated PS/VS program relies on wave-size-agnostic cross-lane
+//! operations, i.e. where a 32-lane half answer can differ from the console's 64-lane answer.
 //!
 //! The counters are gated on the existing `VICTORY_WAVE_WHY` switch (never a new `VICTORY_*`
 //! name: a new literal would enter the translator fingerprint and the shader cache's
@@ -20,6 +19,8 @@ use crate::native::HwStage;
 pub const STAGES: usize = 8;
 /// Outcomes measured so far.
 pub const OUTCOMES: usize = 3;
+/// The cross-lane dimension: not cross-lane, cross-lane.
+pub const CROSS: usize = 2;
 
 /// One wave64 program's emit outcome.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -32,8 +33,8 @@ pub enum Outcome {
     Refused = 2,
 }
 
-static COUNTS: [[AtomicU64; OUTCOMES]; STAGES] =
-    [const { [const { AtomicU64::new(0) }; OUTCOMES] }; STAGES];
+static COUNTS: [[[AtomicU64; OUTCOMES]; CROSS]; STAGES] =
+    [const { [const { [const { AtomicU64::new(0) }; OUTCOMES] }; CROSS] }; STAGES];
 
 /// `VICTORY_WAVE_WHY=1` (or a test's counting override).
 pub fn enabled() -> bool {
@@ -65,19 +66,45 @@ pub const STAGE_NAMES: [&str; STAGES] = ["LS", "HS", "ES", "GS", "VS", "PS", "MS
 pub const OUTCOME_NAMES: [&str; OUTCOMES] = ["translated", "graphics-host-mask", "refused"];
 
 /// Records one wave64 program's emit outcome (no-op unless the census is enabled).
-pub fn note(stage: HwStage, wave64: bool, outcome: Outcome) {
+pub fn note(stage: HwStage, wave64: bool, cross_lane: bool, outcome: Outcome) {
     if !wave64 || !enabled() {
         return;
     }
-    COUNTS[stage_index(stage)][outcome as usize].fetch_add(1, Ordering::Relaxed);
+    COUNTS[stage_index(stage)][usize::from(cross_lane)][outcome as usize]
+        .fetch_add(1, Ordering::Relaxed);
+}
+
+/// Whether a translated graphics program (PS/VS only - MS cannot reach the host-mask data rule
+/// and CS uses its own ladder) relies on a cross-lane use that is allowed only because it is
+/// wave-size-agnostic. This is an **upper bound** by construction: it flags the opcode presence
+/// that the Host path admits (mask-as-data reads/selects, `v_mbcnt` with the inline all-ones
+/// mask, computed-lane `v_readlane`), not proof that the program's result depends on the
+/// console's lanes 32..63. The precise mask-data predicate can be refined later; the separate
+/// `v_readfirstlane` class (R6) is deliberately not counted.
+pub fn program_cross_lane(
+    stage: HwStage,
+    p: &crate::ir::Program,
+    st: &crate::structure::Structured,
+) -> bool {
+    if !matches!(stage, HwStage::Ps | HwStage::Vs) {
+        return false;
+    }
+    p.blocks.iter().flat_map(|b| b.insts.iter()).any(|i| {
+        super::lower::reads_mask_as_data(st, i)
+            || super::lower::selects_on_mask_data(st, i)
+            || i.name().starts_with("v_mbcnt")
+            || matches!(i.name(), "v_readlane_b32")
+    })
 }
 
 /// The counters, stage-major in [`STAGE_NAMES`] order.
-pub fn counts() -> [[u64; OUTCOMES]; STAGES] {
-    let mut out = [[0u64; OUTCOMES]; STAGES];
-    for (stage, row) in COUNTS.iter().enumerate() {
-        for (outcome, cell) in row.iter().enumerate() {
-            out[stage][outcome] = cell.load(Ordering::Relaxed);
+pub fn counts() -> [[[u64; OUTCOMES]; CROSS]; STAGES] {
+    let mut out = [[[0u64; OUTCOMES]; CROSS]; STAGES];
+    for (stage, rows) in COUNTS.iter().enumerate() {
+        for (cross, row) in rows.iter().enumerate() {
+            for (outcome, cell) in row.iter().enumerate() {
+                out[stage][cross][outcome] = cell.load(Ordering::Relaxed);
+            }
         }
     }
     out
@@ -87,13 +114,20 @@ pub fn counts() -> [[u64; OUTCOMES]; STAGES] {
 pub fn print_census() {
     let counts = counts();
     println!("wave64 census (VICTORY_WAVE_WHY=1; one row per stage that saw a wave64 program):");
-    for (stage, row) in counts.iter().enumerate() {
-        if row.iter().all(|&n| n == 0) {
+    for (stage, rows) in counts.iter().enumerate() {
+        if rows.iter().all(|row| row.iter().all(|&n| n == 0)) {
             continue;
         }
+        let sum = |outcome: Outcome| -> u64 {
+            rows.iter().map(|row| row[outcome as usize]).sum()
+        };
         println!(
-            "  {:<2}  translated {:>5}  graphics-host-mask {:>5}  refused {:>5}",
-            STAGE_NAMES[stage], row[Outcome::Translated as usize], row[Outcome::GraphicsHostMask as usize], row[Outcome::Refused as usize]
+            "  {:<2}  translated {:>5}  graphics-host-mask {:>5}  cross-lane {:>5}  refused {:>5}",
+            STAGE_NAMES[stage],
+            sum(Outcome::Translated),
+            sum(Outcome::GraphicsHostMask),
+            rows[1][Outcome::GraphicsHostMask as usize],
+            sum(Outcome::Refused)
         );
     }
 }
@@ -118,11 +152,13 @@ impl Drop for CountingGuard {
 }
 
 #[cfg(test)]
-pub(crate) fn take_counts() -> [[u64; OUTCOMES]; STAGES] {
-    let mut out = [[0u64; OUTCOMES]; STAGES];
-    for (stage, row) in COUNTS.iter().enumerate() {
-        for (outcome, cell) in row.iter().enumerate() {
-            out[stage][outcome] = cell.swap(0, Ordering::Relaxed);
+pub(crate) fn take_counts() -> [[[u64; OUTCOMES]; CROSS]; STAGES] {
+    let mut out = [[[0u64; OUTCOMES]; CROSS]; STAGES];
+    for (stage, rows) in COUNTS.iter().enumerate() {
+        for (cross, row) in rows.iter().enumerate() {
+            for (outcome, cell) in row.iter().enumerate() {
+                out[stage][cross][outcome] = cell.swap(0, Ordering::Relaxed);
+            }
         }
     }
     out
@@ -132,21 +168,25 @@ pub(crate) fn take_counts() -> [[u64; OUTCOMES]; STAGES] {
 mod tests {
     use super::*;
 
-    /// The census counts a wave64 program once under its stage and outcome, ignores a wave32
-    /// program and clears with `take_counts`.
+    /// The census counts a wave64 program once under its stage, cross-lane flag and outcome,
+    /// ignores a wave32 program and clears with `take_counts`.
     #[test]
-    fn census_counts_wave64_programs_by_stage_and_outcome() {
+    fn census_counts_wave64_programs_by_stage_crossing_and_outcome() {
         let _counting = counting();
         let _ = take_counts();
-        note(HwStage::Ps, true, Outcome::GraphicsHostMask);
-        note(HwStage::Ps, true, Outcome::Refused);
-        note(HwStage::Ps, false, Outcome::Refused);
-        note(HwStage::Cs, true, Outcome::Translated);
+        note(HwStage::Ps, true, true, Outcome::GraphicsHostMask);
+        note(HwStage::Ps, true, true, Outcome::GraphicsHostMask);
+        note(HwStage::Ps, true, false, Outcome::GraphicsHostMask);
+        note(HwStage::Ps, true, true, Outcome::Refused);
+        note(HwStage::Ps, false, true, Outcome::Refused);
+        note(HwStage::Cs, true, false, Outcome::Translated);
         let counts = take_counts();
-        assert_eq!(counts[stage_index(HwStage::Ps)][Outcome::GraphicsHostMask as usize], 1);
-        assert_eq!(counts[stage_index(HwStage::Ps)][Outcome::Refused as usize], 1);
-        assert_eq!(counts[stage_index(HwStage::Cs)][Outcome::Translated as usize], 1);
-        assert_eq!(counts[stage_index(HwStage::Vs)].iter().sum::<u64>(), 0);
-        assert_eq!(counts.iter().map(|r| r.iter().sum::<u64>()).sum::<u64>(), 3);
+        let ps = stage_index(HwStage::Ps);
+        let cs = stage_index(HwStage::Cs);
+        assert_eq!(counts[ps][1][Outcome::GraphicsHostMask as usize], 2);
+        assert_eq!(counts[ps][0][Outcome::GraphicsHostMask as usize], 1);
+        assert_eq!(counts[ps][1][Outcome::Refused as usize], 1);
+        assert_eq!(counts[cs][0][Outcome::Translated as usize], 1);
+        assert_eq!(counts.iter().flatten().flatten().sum::<u64>(), 5);
     }
 }

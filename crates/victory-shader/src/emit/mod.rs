@@ -648,8 +648,9 @@ pub fn emit(
     res: &resource::Resources,
 ) -> Result<HostShader, ShaderError> {
     let result = emit_inner(c, native, p, st, io, res);
-    // The per-stage R2 census (design 208): one note per console wave64 program, on the same
-    // chokepoint the runtime and the offline translator share.
+    // The per-stage R2 census (designs 208/212): one note per console wave64 program, on the same
+    // chokepoint the runtime and the offline translator share. The cross-lane flag is only
+    // computed when the census is on, so the default path stays free of the scan.
     let outcome = match &result {
         Ok(_) if matches!(native.stage, HwStage::Vs | HwStage::Ps | HwStage::Ms) => {
             wave_census::Outcome::GraphicsHostMask
@@ -657,7 +658,10 @@ pub fn emit(
         Ok(_) => wave_census::Outcome::Translated,
         Err(_) => wave_census::Outcome::Refused,
     };
-    wave_census::note(native.stage, native.wave64, outcome);
+    let cross_lane = matches!(&result, Ok(_))
+        && wave_census::enabled()
+        && wave_census::program_cross_lane(native.stage, p, st);
+    wave_census::note(native.stage, native.wave64, cross_lane, outcome);
     result
 }
 

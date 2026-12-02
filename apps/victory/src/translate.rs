@@ -780,6 +780,14 @@ fn translate_programs(
                     match emit::emit(container, &p, &program, &s, &i, &r) {
                         Ok(shader) => {
                             census_line(&label(), &p, &program, &shader);
+                            // R2 step 2b (design 213): name the wave64 graphics programs whose
+                            // half-wave answer can differ, for the consumer triage.
+                            if p.wave64
+                                && emit::wave_census::enabled()
+                                && emit::wave_census::program_cross_lane(p.stage, &program, &s)
+                            {
+                                eprintln!("cross-lane graphics host-mask data: {}", label());
+                            }
                             // `VICTORY_EMIT_OUT=<dir>`: each emitted shader's DXIL, to read with `dxc -dumpbin`
                             if let Some(dir) = std::env::var_os("VICTORY_EMIT_OUT") {
                                 let name: String = label().chars().map(|c| if c.is_ascii_alphanumeric() { c } else { '_' }).collect();
