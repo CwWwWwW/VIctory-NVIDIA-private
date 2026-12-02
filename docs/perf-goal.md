@@ -304,3 +304,33 @@ window's send line runs/bytes, and count the site calls from a single submission
 Resolve the count mismatch above (most likely a double attribution or an interval semantic), then implement span-read clustering with the
 checked per-span fallback (task-68 candidate b) and show the send-title calls/bytes and the submit-split `card` part falling before any
 end-to-end claim.
+
+## 8. Round 8 (2026-12-03, HEAD 1ce52a6): resolving the send-title count mismatch - calls agree, bytes do not (two concrete causes named)
+
+Round start: no subagents running; serial analysis (no title run needed for this step; the round-7 arm's logs are the evidence).
+
+The site line is printed in the **1-second** section of `Meter::frame` (host.rs:16246-16255, counters swapped every second), so its
+numbers are true per-second values. The send line is printed by `relay_line(frames)` (host.rs:7340-7353) from inside the **5-second**
+block (host.rs:15775) with `frames` being the frames of the **last 1 second** (reset at host.rs:15626): the send line's "per frame"
+values divide five seconds of accumulated bytes by one second of frames and are therefore inflated by roughly the block ratio. That
+alone explains part of the factor recorded in round 7.
+
+Against that, the *call counts* agree in order of magnitude: in the round-7 arm the site counted 2,330-39,182 calls per second while the
+same vicinity's send line reported 492-14,313 runs (a runs figure that is itself divided by the one-second frame count), so the site's
+call count and the runs are consistent once the divisor is accounted for; the byte totals are **not** yet comparable (site 64-124 MB/s
+against a corrected send volume that is roughly an order of magnitude lower). Two named causes remain (UNKNOWN which dominates):
+(a) the 5 s/1 s divisor semantics above; (b) a possible second title read per submission outside `send::take`'s checked chunk loop - the
+scatter/list path (`run_scatter`, host.rs:654+) and `snapshot_title_ranges` (host.rs:8698/8710) also read title memory for some copies,
+and those reads are not attributed to the new site, so a byte total summed from the site alone cannot be expected to match the send line.
+
+**What is settled:** the counter is present, attributed, cheap and consistent in call counts; it is usable now as a *relative* local
+metric (before/after a change, same arm conditions). **What is not:** an absolute bytes/frame baseline from it. **How to settle:** log the
+per-submission `take` totals (moves, chunks, bytes) locally under `VICTORY_READ_STAT=1` and compare their sum over one report second with
+the site line (one 45 s arm), and audit which other paths read title memory for the same submission.
+
+### 8.1 Next action
+
+Either settle the byte baseline with the per-submission log above, or (if the relative call metric is judged sufficient) proceed directly to
+the span-read clustering change (task-68 candidate b) and verify locally by (i) send-title calls per submission and (ii) the submit-split
+`copies in the card's memory` part, before any end-to-end claim. The clustering must keep the checked per-span fallback and the exact-span
+write invariant (only the bytes the plan carries may reach the card).
