@@ -27,7 +27,9 @@ pub const CROSS: usize = 2;
 pub enum Outcome {
     /// Translated through the ordinary path (the compute stage's forms are not split yet).
     Translated = 0,
-    /// A graphics program translated through the host-mask path (PS/VS/MS).
+    /// A graphics program translated through the host-mask path (PS/VS; MS is counted here but
+    /// its cross-lane flag is always false - MS uses `MaskData::None`, so a zero MS cross-lane
+    /// count is a gate, not evidence of no cross-lane operations).
     GraphicsHostMask = 1,
     /// `emit` returned an error.
     Refused = 2,
@@ -150,12 +152,17 @@ pub fn print_census() {
         let sum = |outcome: Outcome| -> u64 {
             rows.iter().map(|row| row[outcome as usize]).sum()
         };
+        // Cross-lane is a subset of the graphics-host-mask outcomes by construction (the flag is
+        // only noted for a successful PS/VS emit); assert that rather than silently dropping a
+        // future stage/outcome combination from the printed column.
+        debug_assert_eq!(rows[1][Outcome::Translated as usize], 0);
+        debug_assert_eq!(rows[1][Outcome::Refused as usize], 0);
         println!(
             "  {:<2}  translated {:>5}  graphics-host-mask {:>5}  cross-lane {:>5}  refused {:>5}",
             STAGE_NAMES[stage],
             sum(Outcome::Translated),
             sum(Outcome::GraphicsHostMask),
-            rows[1][Outcome::GraphicsHostMask as usize],
+            rows[1].iter().sum::<u64>(),
             sum(Outcome::Refused)
         );
     }

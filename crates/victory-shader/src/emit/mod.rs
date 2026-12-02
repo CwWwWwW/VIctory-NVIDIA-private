@@ -126,6 +126,8 @@ mod wave64_tests;
 mod folded_tests;
 mod wave;
 pub mod wave_census;
+#[cfg(test)]
+mod wave_census_tests;
 
 use crate::dxbc::{Container, FourCC};
 
