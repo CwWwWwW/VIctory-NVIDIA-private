@@ -94,3 +94,52 @@ spread), then test VICTORY_SUBMIT_FRAMES 2 against 1 in the controlled route; on
 over that spread justifies a default change. Send bridge (candidate 2) stays queued behind it.
 
 Binary note: the two arm binaries of this block (F25422E1 = HEAD source defaults; 35E57443 = the experiment default 2) were not archived; their source difference is the one SETTINGS line that was reverted. After the revert the release binary was rebuilt from the clean tree (FAB92E2F67F63646DA6A0BA74E3AC23ACCB056F6D5DC2A4022DE6577D73EE860), and all arm logs are saved under C:\work\victory-test (run-perf-*.err.log, summary-*.txt, shot-*.png).
+
+## 2. Round 2 (2026-12-03, HEAD 793ab85): controlled-arm tooling repaired; the seeded diagnostics arm is pathological and unexplained
+
+Round start: no subagents running; one read-only audit assigned (task-68 send-bridge narrowing). Lead ran the serial slot (diag build, seed/bench arms).
+
+### 2.1 A real defect in the controlled-arm tool, found and fixed
+
+`scripts/bench.ps1` could not detect the world on the current tree: its host frame-line regex still expected the old wording
+`dropped N without a host pipeline (M being made)`, while the current log says `dropped N draws or dispatches (M being made)`
+(host.rs:16273-16285). Consequence: every arm was summarised as `the world never started (no frame line with 500 draws or
+more)` even when the log held 4,704-draw lines, so the tool could not measure at all. Fixed by updating the regex in
+`scripts/bench.ps1` (the frame-log `each (0.1 ms)` regex was already correct). Verified by re-summarising the saved run with
+`-From`: the summary then reports the world at 107 s, 13 frame lines, medians and p99 (per-frame log, 56 frames) - the parse
+works.
+
+### 2.2 Diagnostics build and seeded arms
+
+`cargo build --profile diag -p victory --features diagnostics`: OK (diag exe 0DF56B63...; release from clean HEAD FAB92E2F...).
+First-boot seed arm crashed before the world (exit -1073740791, peak private 18.4 GB), so the existing launcher data folder
+`C:\work\victory-home2\data` (75 files, 1.14 GB, has saves) was used as -Seed instead (the tool copies it per run).
+
+The seeded arm reached the world after 107 s but its numbers are pathological: 0.2-0.6 fps, 4,484 ms median frame,
+2,005 ms preparing, GPU 36 ms (card 0.5 % busy), draws 2,055-2,213, and the window was incomplete (13 of ~33 expected
+frame lines; the run stopped by the script). For comparison the release arms of round 1 at the same save/data folder run
+3.1-4.8 fps with preparing 67-75 ms. The difference is not explained yet; candidates recorded as UNKNOWN: diagnostics-build
+overhead (capture/log file/validation paths), a different in-world start caused by the bench key walk, or the run having
+paused. No controlled A/B is valid until this is understood, so no switch comparison was attempted and no performance code
+or default was changed.
+
+### 2.3 Send-bridge audit (task-68, read-only; recorded for candidate 2)
+
+The recorded 16.7-22.6 MB/frame is the send line's volume and 31.6-60.9 ms is SPLIT[4] ('copies in the card's memory'), not
+the 5-s 'copies' figure (a different stream; do not sum them). Composition: title read per dirty span (median ~19.5 ms/frame
+at ~1.0 ms/MB, call/page-bound INF), then one ordered record+execute prelude per submission (median ~26 ms; ordering and
+write-visibility require it), one CopyBufferRegion per span (cannot be batched; destinations differ), upload memory from the
+SPARE pool, pre-state per declared copy. Only one lever is testable today without semantics change: `VICTORY_SUBMIT_SPLIT=1`
+moves card_record to the sender (expected submit-thread saving = the non-take remainder, median 26.1 ms; frame-time gain
+UNKNOWN). Read clustering (merge spans into one kernel read with a checked-walk fallback) is the only CPU-bytes lever but
+needs a send READ_SITE counter first. `VICTORY_SEND_UNMAPPED=0` is a validation control, not a lever (2+2 saved arms show no
+take separation).
+
+### 2.4 Next action
+
+Diagnose the diag/bench gap first, in this order: (1) run the same seeded arm with `-CaptureEvery 0 -SampleEvery 0` and
+check whether VICTORY_CAPTURE/log-file paths are the cost; (2) compare one short diag arm against the release arm at the
+same seed/window using the fixed parser; (3) if the diagnostics build is inherently too slow for A/B, either lower its
+overhead (it must not add per-frame work) or run A/B with the release binary using the fixed `perf-stats.ps1` window math plus
+a fixed seed/route, accepting the release build's coarser per-second lines. Only then run the present-depth block, and the
+send-bridge `VICTORY_SUBMIT_SPLIT` block after it.

@@ -173,7 +173,7 @@ $fields = 'fps', 'ms', 'prep', 'copyms', 'texms', 'gpu', 'back', 'draws', 'dropp
 $lineRe = [regex]('^(?<ts>\S+Z)\s+INFO victory_gpu::host: (?<fps>[\d.]+) fps, (?<ms>[\d.]+) ms/frame ' +
     '\((?<prep>[\d.]+) preparing: copies (?<copyms>[\d.]+) ms [\d.]+ MB, textures (?<texms>[\d.]+) ms [\d.]+ MB; ' +
     '(?<gpu>[\d.]+) on the GPU; (?<back>[\d.]+) copying back [\d.]+ MB\), (?<draws>\d+) draws/frame, ' +
-    'dropped (?<dropped>\d+) without a host pipeline \((?<making>\d+) being made\)')
+    'dropped (?<dropped>\d+) draws or dispatches \((?<making>\d+) being made\)')
 $worldDraws = 500
 # The frame log's line of every frame's length (diagnostics builds).
 # (host.rs `FrameTimes::line`: every 5 s, lengths in tenths of a millisecond.)
