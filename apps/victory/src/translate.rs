@@ -784,9 +784,9 @@ fn translate_programs(
                             // half-wave answer can differ, for the consumer triage.
                             if p.wave64
                                 && emit::wave_census::enabled()
-                                && emit::wave_census::program_cross_lane(p.stage, &program, &s)
+                                && let Some(reason) = emit::wave_census::cross_lane_reason(p.stage, &program, &s)
                             {
-                                eprintln!("cross-lane graphics host-mask data: {}", label());
+                                eprintln!("cross-lane graphics host-mask data ({reason}): {}", label());
                             }
                             // `VICTORY_EMIT_OUT=<dir>`: each emitted shader's DXIL, to read with `dxc -dumpbin`
                             if let Some(dir) = std::env::var_os("VICTORY_EMIT_OUT") {

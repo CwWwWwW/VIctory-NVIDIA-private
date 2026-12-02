@@ -39,7 +39,7 @@ static COUNTS: [[[AtomicU64; OUTCOMES]; CROSS]; STAGES] =
 /// `VICTORY_WAVE_WHY=1` (or a test's counting override).
 pub fn enabled() -> bool {
     #[cfg(test)]
-    if COUNTING.load(Ordering::Relaxed) {
+    if COUNTING.with(|c| c.get()) {
         return true;
     }
     crate::emit::wave_why()
@@ -81,20 +81,47 @@ pub fn note(stage: HwStage, wave64: bool, cross_lane: bool, outcome: Outcome) {
 /// mask, computed-lane `v_readlane`), not proof that the program's result depends on the
 /// console's lanes 32..63. The precise mask-data predicate can be refined later; the separate
 /// `v_readfirstlane` class (R6) is deliberately not counted.
+pub fn cross_lane_reason(
+    stage: HwStage,
+    p: &crate::ir::Program,
+    st: &crate::structure::Structured,
+) -> Option<&'static str> {
+    if !matches!(stage, HwStage::Ps | HwStage::Vs) {
+        return None;
+    }
+    for i in p.blocks.iter().flat_map(|b| b.insts.iter()) {
+        if super::lower::reads_mask_as_data(st, i) {
+            return Some("mask data read");
+        }
+        if super::lower::selects_on_mask_data(st, i) {
+            return Some("mask data select");
+        }
+        // The Host path admits `v_mbcnt` only with the inline all-ones mask (a ballot mask is
+        // handled through the mask-data rules above), and `v_readlane` only with a computed
+        // lane (a constant lane is refused outside compute) - mirror exactly those forms.
+        if let crate::gfx10::Fields::Valu(v) = &i.fields {
+            if i.name().starts_with("v_mbcnt")
+                && matches!(v.src.first(), Some(crate::gfx10::Operand::Const(193)))
+            {
+                return Some("v_mbcnt with the inline all-ones mask");
+            }
+            if i.name() == "v_readlane_b32"
+                && !matches!(v.src.get(1), Some(crate::gfx10::Operand::Const(_)))
+            {
+                return Some("v_readlane with a computed lane");
+            }
+        }
+    }
+    None
+}
+
+/// [`cross_lane_reason`] as a boolean (kept for the counter side and the tests).
 pub fn program_cross_lane(
     stage: HwStage,
     p: &crate::ir::Program,
     st: &crate::structure::Structured,
 ) -> bool {
-    if !matches!(stage, HwStage::Ps | HwStage::Vs) {
-        return false;
-    }
-    p.blocks.iter().flat_map(|b| b.insts.iter()).any(|i| {
-        super::lower::reads_mask_as_data(st, i)
-            || super::lower::selects_on_mask_data(st, i)
-            || i.name().starts_with("v_mbcnt")
-            || matches!(i.name(), "v_readlane_b32")
-    })
+    cross_lane_reason(stage, p, st).is_some()
 }
 
 /// The counters, stage-major in [`STAGE_NAMES`] order.
@@ -133,11 +160,15 @@ pub fn print_census() {
 }
 
 #[cfg(test)]
-static COUNTING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+thread_local! {
+    /// Thread-local so a parallel test that emits a wave64 program cannot pollute another
+    /// test's exact assertions (the review of design 213, finding 5).
+    static COUNTING: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
 
 #[cfg(test)]
 pub(crate) fn counting() -> CountingGuard {
-    COUNTING.store(true, Ordering::Relaxed);
+    COUNTING.with(|c| c.set(true));
     CountingGuard
 }
 
@@ -147,7 +178,7 @@ pub(crate) struct CountingGuard;
 #[cfg(test)]
 impl Drop for CountingGuard {
     fn drop(&mut self) {
-        COUNTING.store(false, Ordering::Relaxed);
+        COUNTING.with(|c| c.set(false));
     }
 }
 
