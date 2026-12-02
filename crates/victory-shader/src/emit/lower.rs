@@ -1343,10 +1343,10 @@ impl<'a> Lower<'a> {
                             }
                         }
                         // `VICTORY_WAVE_WHY=1`: why a program keeps 64-lane waves (one line per reason)
-                        if wave == 64 && std::env::var_os("VICTORY_WAVE_WHY").is_some() {
+                        if wave == 64 && super::wave_why() {
                             log_wave64_why(p, x.st, group, s.lds_dwords > 0, false, lds_refusal);
                         }
-                    } else if wave == 64 && std::env::var_os("VICTORY_WAVE_WHY").is_some() {
+                    } else if wave == 64 && super::wave_why() {
                         log_wave64_why(p, x.st, group, s.lds_dwords > 0, true, None);
                     }
                 }
@@ -1584,7 +1584,7 @@ impl<'a> Lower<'a> {
             },
             own_bits: match &exchange {
                 Some((_, false, _)) if !LOCAL_WAVES.get() && own_bits_on() => {
-                    super::own_bits::find(p, x.st, std::env::var_os("VICTORY_WAVE_WHY").is_some())
+                    super::own_bits::find(p, x.st, super::wave_why())
                 }
                 _ => Default::default(),
             },
@@ -2269,7 +2269,7 @@ impl<'a> Lower<'a> {
         self.pair_safe = !counted;
         // A host group has 32 KiB of LDS (D3D12): the program's LDS with the meetings' and
         // exchanges' dwords past it must fit (`CS_CollectTriangles_Meshlets` uses all 32 KiB).
-        if self.s.lds_dwords > HOST_LDS_DWORDS && std::env::var_os("VICTORY_WAVE_WHY").is_some() {
+        if self.s.lds_dwords > HOST_LDS_DWORDS && super::wave_why() {
             // (the program's own LDS, then what the translation adds past it)
             let own = match &self.x.native.io {
                 StageIo::Cs(cs) => cs.lds_bytes() / 4,
