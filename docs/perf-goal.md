@@ -365,3 +365,37 @@ Look for a call-overhead lever where merging is safe, in this order: (1) the ref
 part's remaining components (record/execute, 36-43 ms) for batching that does not change ordering; (3) if no safe lever exceeds the
 protocol's ~2x MDE, record the performance line's state and stop chasing sub-MDE effects. Task-69's design report is to be reviewed first
 and either folded into (1) or closed as the same negative result.
+
+## 10. Round 10 addendum (2026-12-03, task-69 report received at HEAD af4e275): two corrections to the record and the Tier-1 decision
+
+**Correction 1 (supersedes round 8's first sentence):** the send-title site line is *not* a true per-second line. It prints inside the
+same 5-second gate as the send line (host.rs:15775-16337, site print 16246-16255) while `frames` is the last >=1 s block's count
+(host.rs:15621, reset 15626), so its printed calls/bytes are 5-s totals divided by ~1-s frames, exactly like the send line. This is
+SOURCE-CONFIRMED by task-69 and by the saved log's line spacing (site lines 5.4-6.8 s apart, send lines ~1 s apart). The round-7/8
+comparison was therefore between two lines with the same divisor; the *ratios* (bytes/call, ns/call) remained valid, the per-frame
+absolute values were not printed. The counter is still usable as a relative metric; do not quote absolute calls/frame from it.
+
+**Correction 2 (nuance to round 9's last bullet):** the send read is not always a kernel ReadProcessMemory. `safecopy::on()` is the
+default, so the checked read is a fault-safe `rep movsb` (safecopy.rs:1-12,379-402); ReadProcessMemory is used under
+`VICTORY_SAFE_COPY=0`. The 1.8-2.1 us/call (and other blocks' 2.3-6.7 us/call) is the measured cost of the default path, whose
+composition (fault/materialize vs per-byte) is UNKNOWN.
+
+**Tier-1 chunk merge: accepted as the next change to implement.** Within one send move (an exact dirty range, already coalesced),
+reading the whole move with one checked read and falling back to today's per-64-KiB checked walk on failure changes no destination byte
+and no plan: skipped chunks are then omitted from the plan exactly as today, so their destination bytes never reach the card. It can only
+remove the `ceil(len/64 KiB)-1` calls of long moves, at the cost of one extra failed read for moves with a hole in the middle. task-69's
+plan (Tier 1: planner-free per-move whole read; tests T1/T4/T5; counters via the site line and SPLIT[4]) is the implementation basis.
+
+**Tier-2 scratch clustering across moves: not accepted yet.** It requires reading the gaps between moves into a scratch buffer; the
+read path calls watch::materialize over the whole span read (host.rs:14824-14829), so gap pages would be materialized - the same observable
+side effect round 9 recorded for the send itself. task-69 argues only that no gap byte reaches a destination and that a merged read is
+atomic; that does not address the materialization side effect, so the objection stands unless the read path is changed to skip materialize
+for the gaps (a separate, larger change).
+
+### 10.1 Next action
+
+Implement Tier-1 only: in the checked branch of host/send.rs, replace the per-move chunk walk with one whole-move checked read and the
+existing chunk walk as the failure fallback (switch: reuse `VICTORY_SEND_CLUSTER` guarded off by default for the first arm), add the
+deterministic tests from task-69 (planner not needed for Tier 1; plan-equality reference test, unmapped-middle fallback, read-count shim),
+then a `VICTORY_READ_STAT=1` arm with the switch on and off comparing send-title calls (same 5-s divisor both sides) and SPLIT[4]. Only
+after a call-count fall with `SEND_UNMAPPED` and removal counts unchanged should the change be proposed as default-on.
