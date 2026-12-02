@@ -172,3 +172,38 @@ release-route protocol is usable, and bench.ps1's parser is fixed for when the d
 Run the present-depth block on the release-route protocol: control (defaults) and `VICTORY_SUBMIT_FRAMES=2`, alternating A/B/A/B, >= 3
 per side, same cap 120 and the same route, stats from perf-stats.ps1 over world+30 s; pre-registered rule: keep the finding only if the
 two sides separate beyond the baseline spread (3.1-4.8 fps, p95 540-571 ms). Then the send-bridge block with `VICTORY_SUBMIT_SPLIT=1`.
+
+## 4. Round 4 (2026-12-03, HEAD e7047a0): present-depth block run; no separation, the scene variance still dominates
+
+Round start: no subagents running; serial measurement (no independent read task; recorded in the handoff). Release binary FAB92E2F,
+cap 120, route 5-10:W,10-12:L,12-18:W, data folder in place, window world+30 s, alternating A/B (two arms each; one earlier route
+control):
+
+| arm | draws median | fps weighted | frame ms | p95 | prep | GPU |
+|---|---|---|---|---|---|---|
+| pd-ctrl-a (default) | 4,544 | 5.52 | 155.0 | 524.1 | 83.8 | 157.4 |
+| pd-ctrl-b (default) | 1,605 | 2.45 | 471.8 | 716.9 | 84.8 | 4.4 |
+| perf-route-nocopy-a (default, round 3) | 4,558 | 4.01 | 276.9 | 578.3 | 76.9 | 41.7 |
+| pd-frames2-a (VICTORY_SUBMIT_FRAMES=2) | 4,416 | 3.47 | 346.6 | 607.9 | 85.1 | 40.1 |
+| pd-frames2-b (VICTORY_SUBMIT_FRAMES=2) | 4,580 | 6.44 | 142.3 | 376.5 | 90.9 | 121.3 |
+
+**Verdict:** no separation. The control side spans 2.45-5.52 fps (p95 524-717 ms) and the test side 3.47-6.44 fps (p95 377-608 ms);
+the arms overlap completely and a per-band read does not rescue it (within 4.4-4.6k draws: control 155.0 / 276.9 ms, test 346.6 / 142.3
+ms). Even with a fixed route and the data folder in place, the run-to-run scene/streaming state still dominates; pd-ctrl-b's 1,605 draw
+median shows the world entry itself was different in that arm. Per the pre-registered rule (the effect must separate beyond the
+baseline spread) the present-depth candidate is **not adopted**: no default change, no code change. It stays recorded as unproven, not
+as rejected (the mechanism is still plausible; the measurement is not able to isolate it at this noise level).
+
+### 4.1 Protocol correction needed before another block
+
+Two changes: (a) filter the window by draw band (the benchmark's own band comparison, e.g. only frame lines with >= 4,500 draws) so
+arms are compared on the same scene weight; (b) skip the first 60 s of the world (not 30) and/or require the window to contain the route's
+whole walk, because the title's streaming state is still changing in the first minute; (c) three arms per side, alternating, and report
+the per-arm medians with their p95 so the spread is visible.
+
+### 4.2 Next action
+
+Extend perf-stats.ps1 with the draw-band filter and a 60 s warmup, re-measure the run-to-run spread on the control side (two or three
+arms), then decide whether the present-depth block is measurable at all. If the spread stays wider than the expected effect, close the
+candidate as not measurable on this title state and move to the send-bridge `VICTORY_SUBMIT_SPLIT=1` block, which has a mechanism and
+an existing switch.
