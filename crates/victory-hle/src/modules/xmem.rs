@@ -622,7 +622,9 @@ pub extern "system" fn XMemFreeDefault(address: *mut c_void, attributes: u64) {
     unsafe {
         if attributes & ALLOC_32BIT != 0 {
             // The title's own memory, served by `XMemVirtualAlloc`: anything of ours opened on
-            // it must let go before the kernel releases it.
+            // it must let go before the kernel releases it (and at rest, with the Direct runtime
+            // coordination, its heaps are closed so the release can go through).
+            victory_gpu::title_memory_release(address as usize, 0);
             victory_gpu::title_memory_freed(address as usize, 0);
             VirtualFree(address, 0, MEM_RELEASE);
             return;
@@ -633,6 +635,7 @@ pub extern "system" fn XMemFreeDefault(address: *mut c_void, attributes: u64) {
         if header.reservation.is_null() {
             dealloc(user.sub(header.layout.align()), header.layout);
         } else {
+            victory_gpu::title_memory_release(header.reservation as usize, header.layout.size());
             victory_gpu::title_memory_freed(header.reservation as usize, header.layout.size());
             VirtualFree(header.reservation, 0, MEM_RELEASE);
         }
@@ -3589,6 +3592,9 @@ extern "system" fn title_virtual_free(address: *mut c_void, size: usize, kind: u
     materialize_for(address as usize, size, Touch::TitleCall);
     // Splitting and joining placeholders changes nothing they show.
     if kind & (MEM_PRESERVE_PLACEHOLDER | MEM_COALESCE_PLACEHOLDERS) == 0 {
+        // The Direct runtime coordination first: placed heaps over the memory are closed at rest
+        // (VICTORY_INPLACE_RELEASE), so the title's own free can go through.
+        victory_gpu::title_memory_release(address as usize, size);
         victory_gpu::title_memory_freed(address as usize, size);
     }
     // SAFETY: the title's own arguments.
@@ -3617,6 +3623,7 @@ extern "system" fn title_virtual_query(address: *const c_void, out: *mut MEMORY_
 /// let go first, through the same path a mapping change uses.
 extern "system" fn title_virtual_protect(address: *const c_void, size: usize, protect: u32, old: *mut u32) -> BOOL {
     use windows_sys::Win32::System::Memory::VirtualProtect;
+    victory_gpu::title_memory_release(address as usize, size.max(1));
     victory_gpu::title_memory_freeing(address as usize, size.max(1));
     materialize_for(address as usize, size, Touch::TitleCall);
     // SAFETY: the title's own arguments.

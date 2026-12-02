@@ -10112,10 +10112,10 @@ fn remember_placed(shadow: &Arc<Shadow>) {
 }
 
 /// Title memory `[at, at + len)` is about to show something else or be given up: what is in
-/// place there (`crate::inplace`) is taken out of the tables, so that the next ask makes a copy
-/// or opens the memory anew, and goes when no list and no slot holds it any more. Returns how
-/// many.
-pub(crate) fn in_place_let_go(at: u64, len: u64) -> u64 {
+/// place there (`crate::inplace`) is taken out of the tables and handed back, so that the next ask
+/// makes a copy or opens the memory anew. The caller decides when they go: [`in_place_let_go`]
+/// retires them, [`release_placed`] frees them at rest (the Direct runtime coordination).
+pub(crate) fn in_place_let_go_now(at: u64, len: u64) -> Vec<Arc<Shadow>> {
     let end = at.saturating_add(len);
     let mut gone: Vec<Arc<Shadow>> = Vec::new();
     let mut empty: Vec<u64> = Vec::new();
@@ -10149,7 +10149,7 @@ pub(crate) fn in_place_let_go(at: u64, len: u64) -> u64 {
         }
     }
     if gone.is_empty() {
-        return 0;
+        return gone;
     }
     // Out of the tables, by the key the ask that made each copy used; a copy the tables hold
     // under another key is removed by identity, in one pass when any key misses.
@@ -10192,11 +10192,45 @@ pub(crate) fn in_place_let_go(at: u64, len: u64) -> u64 {
             }
         }
     }
+    gone
+}
+
+/// [`in_place_let_go_now`] with the deferred retirement: the copies go when no list and no slot
+/// holds them any more. Returns how many.
+pub(crate) fn in_place_let_go(at: u64, len: u64) -> u64 {
+    let gone = in_place_let_go_now(at, len);
     let n = gone.len() as u64;
     for shadow in gone {
         crate::host::retire(shadow);
     }
     n
+}
+
+/// The Direct runtime coordination's release: the flights in the air are settled, the lists they
+/// ran are recycled now (not kept for the bury lag) so no list holds a placed copy of the memory
+/// the title is about to free, then every copy handed over is freed if nothing but this call names
+/// it - dropping a placed copy closes its buffer and heap, which unpins the title's pages, so the
+/// title's `VirtualFree`/`VirtualProtect` can go through. A copy a descriptor slot or anything else
+/// still names is retired as usual and the kernel call is left to fail as before (nothing unproven
+/// is destroyed). Returns (released, held).
+pub(crate) fn release_placed(copies: Vec<Arc<Shadow>>) -> (u64, u64) {
+    if copies.is_empty() {
+        return (0, 0);
+    }
+    crate::host::release_at_rest();
+    let mut released = 0u64;
+    let mut held = 0u64;
+    for shadow in copies {
+        let alone = Arc::strong_count(&shadow) == 1 && crate::host::references(&shadow.buffer) == 1;
+        if alone {
+            drop(shadow);
+            released += 1;
+        } else {
+            crate::host::retire(shadow);
+            held += 1;
+        }
+    }
+    (released, held)
 }
 
 /// For the in-place census (`crate::inplace`): the title buffers (start,

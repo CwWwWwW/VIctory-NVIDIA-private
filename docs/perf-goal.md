@@ -594,3 +594,48 @@ Complete the default's end-to-end verification with a longer block (180 s window
 read through arm-compare.ps1); the 120 s block was two-valid-arms-per-side and inside the spread. If that block confirms no regression,
 the performance line's state is final for this architecture: record it and do not reopen switch-level levers unless the copy-machinery
 workstream lands the Direct runtime coordination (the recorded precondition for the only >MDE class).
+
+## 16. Round 16 (2026-12-03, HEAD bf16f5a): Direct runtime coordination landed behind a switch (owner directive); carded placement still refused by the invariant audit
+
+Owner directive: land the Direct runtime coordination for the copy-machinery workstream. Round start: no subagents running; two read-only
+audits assigned (task-72 code map/staged plan, task-73 invariants) and both returned and reviewed. No carded title-buffer placement was
+enabled: task-73's verdict is that the byte-visibility invariant (pc-native-memory.md:60-63) breaks in both directions for title-writable
+copies, the COMMON pin rule forbids shader-state transitions on placed heaps, and no gating can restore it without tracking per-flight reads
+(not done); the only byte-safe class remains the already-implemented card-refused/view-run subset (1-4 MB here), below the MDE.
+
+**Landed (Stage A core of task-72's plan, switch `VICTORY_INPLACE_RELEASE=1`, default off - off means byte-identical):**
+
+- `crates/victory-gpu/src/shadow.rs`: `in_place_let_go_now(at,len) -> Vec<Arc<Shadow>>` is the table-removal half of the old let-go;
+  `in_place_let_go` keeps its deferred-retirement behaviour on top of it; new `release_placed(copies) -> (released, held)` settles at rest
+  (`host::release_at_rest`), then frees a copy only when nothing but this call names it (`Arc::strong_count == 1 && host::references(buffer)
+  == 1`), which drops the placed buffer and closes its heap - the pages unpin so the title's kernel call can go through - and retires
+  anything still named (the call then fails with error 87 exactly as before; nothing unproven is destroyed).
+- `crates/victory-gpu/src/host.rs`: `release_at_rest()` = `settle_now(WHY_SYNC)` + recycle every landed host list now (not kept for the
+  bury lag) + `bury(FINISHED)`; safe from a title thread that holds none of our locks (the `land_before_remap` precedent).
+- `crates/victory-gpu/src/inplace.rs`: `title_memory_release(at,len)` (len 0 = whole allocation) with the switch gate, the same table
+  forgets the ordinary let-go does, the shadow hand-back, the release, and `RELEASE[5]` counters (calls reached, copies released, held,
+  time) printed by the in-place line; `crates/victory-gpu/src/watch.rs`: `allocation_end` made crate-visible for the len-0 case.
+- `crates/victory-hle/src/modules/xmem.rs`: `title_memory_release` is called before the kernel call in `title_virtual_free`,
+  `title_virtual_protect`, and both `XMemFreeDefault` paths that reach `title_memory_freed` today; `title_memory_unmapping` stays
+  untouched (it must not block; the view route covers it).
+
+**Verification:** `cargo check -p victory-gpu -p victory-hle` clean; `cargo test -p victory-gpu --lib`: 1015 passed / 0 failed / 59 ignored.
+Release binary 353285B4... A 45 s title arm with the switch on (`drc-a`, cap 120, fixed route, READ_STAT=1) was clean (world reached,
+failure_lines=0, SEND_UNMAPPED=0, in-place line 118 windows / 73 MB) but logged **no coordination event**: releases print only when copies
+are handed back, and the reached counter was added after that arm, so whether the title reached the hooked calls in that window is
+UNKNOWN. That is the next verification step, not a claim.
+
+**What this does and does not change:** the mechanism the design (pc-native-memory.md:217-235) names as the precondition for Direct is now
+implemented and tested at the unit level; it does not by itself make carded placement safe (task-73's R1-R3 stand), so the placement class
+and all defaults are unchanged. The value today is small (the reachable refresh share is <=9.2-9.5 ms, below the MDE); the coordination is
+a prerequisite for any later carded/read-only subset the memory workstream may define, and it fixes a documented failure mode (the title's
+VirtualFree/Protect failing 87 while a placed heap lives) on the path it covers.
+
+### 16.1 Next action
+
+Verify the coordination in a run and in a deterministic test: (1) rebuild with the `RELEASE[4]` reached-counter line (this commit) and run
+one 45 s arm with `VICTORY_INPLACE_RELEASE=1`, reading the in-place line's reached/released/held counters and any 'title memory handed back'
+lines; (2) add a WARP/deterministic test for G2 as task-73 describes (a placed copy held by a recorded, not-yet-executed list; the title's
+free must either release after settling or report Held, never free a heap still referenced), plus a test for the off-switch byte-identical
+path. Only after both does the switch get considered for a default, and carded placement stays out until the invariant workstream defines a
+safe subset.

@@ -6624,6 +6624,28 @@ pub(crate) fn settle_for_fence() {
     settle_now(WHY_FENCE);
 }
 
+/// The Direct runtime coordination's at-rest point (`crate::inplace::title_memory_release`): the
+/// flights in the air are settled, every landed host list is recycled now rather than kept for the
+/// bury lag (so no list still names a placed copy of memory the title is about to free), and what
+/// was retired up to the newest finished submission is dropped. Called from a thread of the
+/// title's that holds none of our locks, as [`land_before_remap`] is.
+pub(crate) fn release_at_rest() {
+    settle_now(WHY_SYNC);
+    loop {
+        let landed: Vec<_> = {
+            let mut line = line();
+            if line.landed.is_empty() {
+                break;
+            }
+            line.landed.drain(..).collect()
+        };
+        for (lists, order) in landed {
+            crate::list::recycle(lists, &order);
+        }
+    }
+    bury(FINISHED.load(Ordering::Acquire));
+}
+
 /// Resets the host lists of settled flights and keeps them for reuse, as
 /// a queue does for the lists it ran (`crate::list::recycle`).
 fn land() {

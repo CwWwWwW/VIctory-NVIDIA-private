@@ -1014,6 +1014,56 @@ pub(crate) fn holds_any() -> bool {
 /// is let go (the tables forget it; its heap goes when the last list and
 /// slot that hold it do). Called for memory the runtime maps anew, and
 /// before the title's own `VirtualFree` (`crate::watch::title_memory_freed`).
+/// The Direct runtime coordination (`VICTORY_INPLACE_RELEASE=1`, off by default): what is in place
+/// over `[at, at + len)` is let go first - taken out of the tables, the flights in the air settled
+/// and their lists recycled, every placed copy nothing else names freed now, which drops its buffer
+/// and closes its heap and unpins the title's pages - so the title's `VirtualFree`/`VirtualProtect`
+/// that is about to run can go through. A copy a slot or a list still names goes back to the
+/// deferred retirement and the kernel call is left to fail as before (nothing unproven is destroyed).
+/// `len` 0 means the whole allocation at `at`. Called from a thread of the title's before its kernel
+/// call; returns how many placed copies were released.
+pub fn title_memory_release(at: usize, len: usize) -> u64 {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    if !*ON.get_or_init(|| std::env::var("VICTORY_INPLACE_RELEASE").is_ok_and(|v| v.trim() == "1")) {
+        return 0;
+    }
+    if !holds_any() {
+        return 0;
+    }
+    let bytes = if len != 0 { len } else { crate::watch::allocation_end(at, at).saturating_sub(at) };
+    if bytes == 0 {
+        return 0;
+    }
+    RELEASE[4].fetch_add(1, Ordering::Relaxed);
+    forget_regions(at, bytes);
+    forget_private_regions(at, bytes);
+    crate::port::forget(at, bytes);
+    let copies = crate::shadow::in_place_let_go_now(at as u64, bytes as u64);
+    if copies.is_empty() {
+        return 0;
+    }
+    let began = std::time::Instant::now();
+    let (released, held) = crate::shadow::release_placed(copies);
+    RELEASE[0].fetch_add(1, Ordering::Relaxed);
+    RELEASE[1].fetch_add(released, Ordering::Relaxed);
+    RELEASE[2].fetch_add(held, Ordering::Relaxed);
+    RELEASE[3].fetch_add(began.elapsed().as_micros() as u64, Ordering::Relaxed);
+    if RELEASE[0].load(Ordering::Relaxed) <= 8 {
+        tracing::info!(
+            released,
+            held,
+            bytes,
+            us = began.elapsed().as_micros() as u64,
+            "title memory handed back: placed copies released before the title's call (VICTORY_INPLACE_RELEASE)"
+        );
+    }
+    released
+}
+
+/// [`title_memory_release`] calls, reached, released, held, and the time they took (microseconds),
+/// for the in-place line.
+static RELEASE: [AtomicU64; 5] = [const { AtomicU64::new(0) }; 5];
+
 pub fn title_memory_freeing(at: usize, len: usize) {
     // Our shared region heaps there: the title's addresses show other pages now.
     forget_regions(at, len);
@@ -1037,6 +1087,16 @@ fn say() {
     }
     let s: Vec<u64> = STATS.iter().map(|s| s.load(Ordering::Relaxed)).collect();
     let heap_mb = HEAP_CHARGE.load(Ordering::Relaxed) >> 20;
+    if RELEASE[4].load(Ordering::Relaxed) != 0 {
+        tracing::info!(
+            calls = RELEASE[0].load(Ordering::Relaxed),
+            reached = RELEASE[4].load(Ordering::Relaxed),
+            released = RELEASE[1].load(Ordering::Relaxed),
+            held = RELEASE[2].load(Ordering::Relaxed),
+            waited_us = RELEASE[3].load(Ordering::Relaxed),
+            "Direct runtime coordination (VICTORY_INPLACE_RELEASE): releases before the title's memory calls"
+        );
+    }
     let view = view_refused::counts();
     let views_line = if view.iter().any(|&n| n != 0) {
         format!(
