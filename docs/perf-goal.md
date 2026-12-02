@@ -242,3 +242,39 @@ unproven end-to-end benefit.
 Two more split arms and one more control arm (120 s windows, same route) to see whether the small end-to-end trend holds; if it stays
 inside the noise, reject the split as a default and move to the next-largest verified cost: the relay landing/merge (19.8-42.2 ms/frame on
 one thread, task-66) with the same banded protocol, or a GPU-side item if the banded GPU time shows it is the limiter in the measured band.
+
+## 6. Round 6 (2026-12-03, HEAD b15ab3a): send-bridge split block finished; switch rejected as a default
+
+Round start: no subagents running; serial measurement only (recorded). Three further 120 s arms (same route/cap/binary), giving n=2 controls
+and n=3 split arms; banded (>=4,500-draw) and whole-window numbers, plus the submit-split counters:
+
+| arm | valid | band fps / ms | whole-window fps / p95 | submit split total | card part | sender thread |
+|---|---|---|---|---|---|---|
+| sb-ctrl-a | yes | 5.84 / 171.1 | 7.22 / 305.2 | 80.3 ms | 42.9 ms | - |
+| sb-ctrl-b | yes | 10.83 / 92.3 | 9.51 / 101.7 | 71.7 ms | 38.0 ms | - |
+| sb-split-a | yes | 5.95 / 168.2 | 4.33 / 555.7 | 70.0 ms | 36.9 ms | 6.6 ms |
+| sb-split-b | NO (device removal, failure_lines=2) | 8.06 / 124.0 | 5.55 / 485.8 | 73.6 ms | 36.2 ms | 5.5 ms |
+| sb-split-c | yes | 11.86 / 84.3 | 4.95 / 574.3 | 68.3 ms | 36.0 ms | 6.6 ms |
+
+**Verdict: the switch is rejected as a default.** The mechanism is real and repeatable (card-record part 36.0-36.9 ms on the split side
+against 38.0-42.9 on the controls, sending 0.1 against 1.3-1.4, a sender thread doing 5.5-6.6 ms/frame), but the end-to-end result does
+not improve: the valid split arms' whole-window weighted fps (4.33, 4.95) is below both controls (7.22, 9.51) and their p95 is worse
+(556, 574 ms against 102-305), while the banded numbers only overlap. One split arm lost the device (sb-split-b, the open class) and is
+excluded. No default change and no code change are made; the switch stays opt-in and the finding is recorded as a local mechanism win
+that does not translate into a frame-rate or frame-time gain.
+
+### 6.1 Measurement power (what this block establishes)
+
+With the banded 120 s protocol, two controls on the same scene weight differed by 5.84 against 10.83 fps and 171 against 92 ms (about
+2x), and the split side spanned 5.95-11.86 fps. So the minimum detectable end-to-end effect of this protocol is roughly a factor of two -
+far larger than any layer-side lever found so far (the split moved ~10 ms of a 90-170 ms frame, the send read is ~40 ms, the refresh
+~15-33 ms). Any further candidate must either be measured with a tighter method (paired samples in one run, more/longer windows) or be
+large enough to exceed that spread. This is now a stated limit of the performance line, not a hidden one.
+
+### 6.2 Next action
+
+Stop chasing sub-noise switch effects. The largest layer-side CPU costs measured on the critical path are the send bridge's title read
+(~40 ms/frame; the only CPU-bytes lever per task-68, needs a send READ_SITE counter first) and the refresh/noticing pass (~15-33 ms).
+Next round: add the send READ_SITE counter (diagnostics only, no behaviour change), record the read cost per site/byte, then implement
+span-read clustering with the checked per-span fallback (task-68 candidate b) and verify it first by the counter (local) and then by
+the banded protocol (end to end, with the factor-of-two MDE stated above).
