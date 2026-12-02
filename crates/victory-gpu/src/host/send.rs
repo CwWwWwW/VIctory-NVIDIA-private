@@ -29,6 +29,39 @@
 use super::*;
 use crate::shadow::Shadow;
 
+/// Whether a send may read a whole move in one checked read instead of the per-64-KiB walk
+/// (`VICTORY_SEND_CLUSTER`; off by default for the first arm). A merged success writes exactly the
+/// move's bytes into its planned destination; a failure falls back to the walk below, so the kept
+/// runs, the unmapped counters and the plan are the same as today. Only the calls differ: one
+/// instead of `ceil(len/64 KiB)` for a long move, plus one failed attempt for a move with a hole.
+pub(crate) fn merged_reads() -> bool {
+    crate::asked_for!("VICTORY_SEND_CLUSTER")
+}
+
+/// The runs of `[from, from+len)` kept from title memory into `to..` (a destination region that is
+/// contiguous by layout): one run for the whole move when the merged read succeeds, else today's
+/// 64-KiB chunk walk, each chunk skipped and counted when its source pages are not mapped.
+/// `merged` is [`merged_reads`], passed in so a test can cover both paths.
+fn read_title_move(from: usize, to: usize, len: usize, merged: bool) -> Vec<(usize, usize, usize)> {
+    if len > (64 << 10) && merged && super::copy_mapped_checked(to as *mut u8, from as *const u8, len) {
+        crate::shadow::read_site(crate::shadow::READ_SITE_SEND_TITLE, len);
+        return vec![(from, to, len)];
+    }
+    let mut runs = Vec::new();
+    for (chunk_at, chunk_end) in super::chunks(from, from + len) {
+        let chunk_len = chunk_end - chunk_at;
+        let at = to + (chunk_at - from);
+        if super::copy_mapped_checked(at as *mut u8, chunk_at as *const u8, chunk_len) {
+            runs.push((chunk_at, at, chunk_len));
+            crate::shadow::read_site(crate::shadow::READ_SITE_SEND_TITLE, chunk_len);
+        } else {
+            super::SEND_UNMAPPED_BYTES.fetch_add(chunk_len as u64, Ordering::Relaxed);
+            super::SEND_UNMAPPED_CHUNKS.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+    runs
+}
+
 pub(crate) fn own() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| std::env::var_os("VICTORY_SEND_OWN").is_none_or(|v| v != "0"))
@@ -580,27 +613,14 @@ pub(super) fn take(host: &Host, dirty: &[(std::sync::Arc<Shadow>, crate::shadow:
             // chunks are counted for `host::log_send_unmapped` (design section 155's round-136
             // hypothesis).
             let kept: Mutex<Vec<Vec<(usize, usize, usize)>>> = Mutex::new(vec![Vec::new(); title_moves.len()]);
+            let merged = merged_reads();
             let one = |i: usize| {
                 let (from, to, len, _) = title_moves[i];
-                let mut runs = Vec::new();
-                for (chunk_at, chunk_end) in super::chunks(from, from + len) {
-                    let chunk_len = chunk_end - chunk_at;
-                    let at = to + (chunk_at - from);
-                    // SAFETY: the destination is the submission's own memory at this run's planned
-                    // offset (the layout reserved the whole run), and the source is title memory the
-                    // copy's span was recorded for. The checked read reports an unmapped source page
-                    // instead of reading it as zeros.
-                    if super::copy_mapped_checked(at as *mut u8, chunk_at as *const u8, chunk_len) {
-                        runs.push((chunk_at, at, chunk_len));
-                        // The send bridge's own reads, attributed to their site for
-                        // `VICTORY_READ_STAT=1` (the SHIPPING default path): how many bytes a
-                        // submission takes out of title memory and at what call count.
-                        crate::shadow::read_site(crate::shadow::READ_SITE_SEND_TITLE, chunk_len);
-                    } else {
-                        super::SEND_UNMAPPED_BYTES.fetch_add(chunk_len as u64, Ordering::Relaxed);
-                        super::SEND_UNMAPPED_CHUNKS.fetch_add(1, Ordering::Relaxed);
-                    }
-                }
+                // SAFETY: the destination is the submission's own memory at this run's planned offset
+                // (the layout reserved the whole run), and the source is title memory the copy's span
+                // was recorded for. The checked read reports an unmapped source page instead of
+                // reading it as zeros; a failed merged read falls back to the same chunk walk.
+                let runs = read_title_move(from, to, len, merged);
                 let mut slots = kept.lock().unwrap_or_else(|e| e.into_inner());
                 slots[i] = runs;
             };
@@ -969,5 +989,83 @@ mod tests {
             words
         };
         assert_eq!(actual, expected, "changed words and untouched neighbors");
+    }
+}
+#[cfg(test)]
+mod merged_read_tests {
+    use super::read_title_move;
+    use windows_sys::Win32::System::Memory::{
+        MEM_COMMIT, MEM_RELEASE, MEM_RESERVE, PAGE_READWRITE, VirtualAlloc, VirtualFree,
+    };
+
+    /// A source region `len` bytes long: `commit` bytes are committed and filled with `byte`, the
+    /// rest is reserved and never committed (an unmapped page, as a title send may meet).
+    fn source(len: usize, commit: usize, byte: u8) -> Option<*mut std::ffi::c_void> {
+        let base = unsafe { VirtualAlloc(std::ptr::null(), len, MEM_RESERVE, PAGE_READWRITE) };
+        if base.is_null() {
+            return None;
+        }
+        if commit != 0 && unsafe { VirtualAlloc(base, commit, MEM_COMMIT, PAGE_READWRITE) }.is_null() {
+            unsafe { VirtualFree(base, 0, MEM_RELEASE) };
+            return None;
+        }
+        if commit != 0 {
+            // SAFETY: the first `commit` bytes of our reservation are committed above.
+            unsafe { std::slice::from_raw_parts_mut(base.cast::<u8>(), commit) }.fill(byte);
+        }
+        Some(base)
+    }
+
+    /// A long move with every page mapped goes as ONE read and carries exactly the move's bytes.
+    #[test]
+    fn a_long_fully_mapped_move_is_one_read() {
+        const K: usize = 64 << 10;
+        let len = 2 * K + 9;
+        let Some(base) = source(len, len, 0x5a) else { return };
+        let mut dst = vec![0u8; len];
+        let (from, to) = (base as usize, dst.as_mut_ptr() as usize);
+        let runs = read_title_move(from, to, len, true);
+        // SAFETY: our reservation and destination buffer of `len` bytes; compared before the free.
+        let copied = unsafe { std::slice::from_raw_parts(from as *const u8, len) }.to_vec();
+        unsafe { VirtualFree(base, 0, MEM_RELEASE) };
+        assert_eq!(runs, vec![(from, to, len)], "one merged read keeps the whole move");
+        assert_eq!(dst, copied, "the destination holds the move's bytes");
+    }
+
+    /// A hole in the second 64 KiB chunk: the merged read fails and the chunk walk keeps exactly the
+    /// mapped chunk, counts the skipped one, and gives the same runs on both paths.
+    #[test]
+    fn a_hole_falls_back_to_the_chunk_walk_unchanged() {
+        const K: usize = 64 << 10;
+        let Some(base) = source(2 * K, K, 0xa5) else { return };
+        let mut dst = vec![0u8; 2 * K];
+        let (from, to) = (base as usize, dst.as_mut_ptr() as usize);
+        let chunks_before = super::super::SEND_UNMAPPED_CHUNKS.load(std::sync::atomic::Ordering::Relaxed);
+        let merged = read_title_move(from, to, 2 * K, true);
+        let chunks_after_merged = super::super::SEND_UNMAPPED_CHUNKS.load(std::sync::atomic::Ordering::Relaxed);
+        let walked = read_title_move(from, to, 2 * K, false);
+        let chunks_after_walk = super::super::SEND_UNMAPPED_CHUNKS.load(std::sync::atomic::Ordering::Relaxed);
+        // SAFETY: our reservation and destination buffer of 2 * K bytes; copied before the free.
+        let copied = unsafe { std::slice::from_raw_parts(from as *const u8, K) }.to_vec();
+        unsafe { VirtualFree(base, 0, MEM_RELEASE) };
+        assert_eq!(merged, vec![(from, to, K)], "only the mapped chunk is kept");
+        assert_eq!(walked, merged, "the fallback keeps the same runs as the walk");
+        assert_eq!(chunks_after_merged - chunks_before, 1, "the skipped chunk is counted");
+        assert_eq!(chunks_after_walk - chunks_after_merged, 1, "and counted the same way by the walk");
+        assert_eq!(&dst[..K], copied, "the mapped chunk's bytes reach the destination");
+    }
+
+    /// A move shorter than one chunk is one read either way (nothing to merge).
+    #[test]
+    fn a_short_move_is_the_same_single_chunk() {
+        let len = 100;
+        let Some(base) = source(len, len, 0x11) else { return };
+        let mut dst = vec![0u8; len];
+        let (from, to) = (base as usize, dst.as_mut_ptr() as usize);
+        let merged = read_title_move(from, to, len, true);
+        let walked = read_title_move(from, to, len, false);
+        unsafe { VirtualFree(base, 0, MEM_RELEASE) };
+        assert_eq!(merged, vec![(from, to, len)]);
+        assert_eq!(merged, walked);
     }
 }

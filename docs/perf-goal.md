@@ -399,3 +399,41 @@ existing chunk walk as the failure fallback (switch: reuse `VICTORY_SEND_CLUSTER
 deterministic tests from task-69 (planner not needed for Tier 1; plan-equality reference test, unmapped-middle fallback, read-count shim),
 then a `VICTORY_READ_STAT=1` arm with the switch on and off comparing send-title calls (same 5-s divisor both sides) and SPLIT[4]. Only
 after a call-count fall with `SEND_UNMAPPED` and removal counts unchanged should the change be proposed as default-on.
+
+## 11. Round 11 (2026-12-03, HEAD b4f55aa): Tier-1 merged move read implemented behind a switch - local call overhead falls 63-77 %, end-to-end still inside the MDE
+
+Round start: no subagents running; serial implementation/measurement. Changed files: `crates/victory-gpu/src/host/send.rs` only.
+
+**Change.** The checked branch of `send::take` now calls a new `read_title_move(from, to, len, merged)`: for a move longer than one
+64-KiB chunk with `VICTORY_SEND_CLUSTER=1`, it tries ONE `copy_mapped_checked` of the whole move; success keeps one run and counts one
+`READ_SITE_SEND_TITLE` read, failure runs today's 64-KiB checked walk unchanged (same chunks, same skipped-chunk counters, same runs).
+Moves shorter than a chunk and the `VICTORY_SEND_UNMAPPED=0` control path behave exactly as before; with the switch off the executable path
+is byte-identical. No destination byte or plan changes: a skipped chunk is omitted from the plan exactly as today, so its destination bytes
+never reach the card. Three deterministic tests were added (`merged_read_tests`): a long fully mapped move is one read and carries the
+move's bytes; a hole in the second chunk falls back to the walk with the same runs and the same skipped-chunk count on both paths; a short
+move is the same single chunk either way. `cargo test -p victory-gpu --lib`: **1015 passed / 0 failed / 59 ignored**. Release binary
+F54E3AD2E40D6F6D7F94A9685404F902442E86973D11C0B610922C7148F8C895.
+
+**A/B (45 s gameplay arms, cap 120, fixed route, `VICTORY_READ_STAT=1`, two pairs, all four arms clean):**
+
+| pair | switch | send-title calls (median) | send-title MB (median) | submit split | copies in the card's memory |
+|---|---|---|---|---|---|
+| 1 | off | 7,599 | 57.4 | 77.1 ms | 42.1 ms |
+| 1 | ON | 1,768 | 46.8 | 74.7 ms | 38.1 ms |
+| 2 | off | 2,964 | 67.3 | 77.7 ms | 38.7 ms |
+| 2 | ON | 1,935 | 52.0 | 74.6 ms | 30.9 ms |
+
+**Local effect: EXPERIMENTALLY-VERIFIED and consistent** - the send-title call count falls by 63-77 % and the submit thread's
+"copies in the card's memory" part falls by ~4-8 ms in both pairs (the split total by ~2.5 ms), with `failure_lines=0` in every arm.
+**End to end: not demonstrated** - banded (>=4,500 draws) medians were 8.37/0.95 fps off and 3.77/5.59 fps on (the off pair's second arm
+has one band line only), i.e. the arms still overlap around the protocol's ~2x MDE. Per the objective's rules the switch therefore stays
+**off by default**; the local win is recorded, no default or launcher change is made.
+
+Harness note: `run-perf.ps1` now splits `-ExtraSet` on commas (a second `-ExtraSet` parameter rebind is a PowerShell error; this cost one
+invalid arm, recorded).
+
+### 11.1 Next action
+
+Run the end-to-end block for this change properly: 120 s windows, alternating off/on, >= 3 arms per side, banded stats, and require
+(a) send-title calls still fall, (b) `SEND_UNMAPPED` counts unchanged, (c) banded fps/p95 not worse beyond the spread. Only then propose
+`VICTORY_SEND_CLUSTER` default-on (a one-line addition to the launcher's SETTINGS), with the change's own record updated.
