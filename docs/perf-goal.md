@@ -481,3 +481,23 @@ split's remaining parts (refresh/noticing ~15-33 ms, record/execute), the relay 
 GPU side (banded GPU time is the largest measured component when the scene is GPU-heavy). Before another switch experiment, improve the
 protocol's power where cheap: longer windows (>= 180 s), more arms, and report the per-arm banded medians with their p95 so the spread
 travels with every claim.
+
+## 13. Round 13 (2026-12-03, HEAD 4427976): block-reading tool added; next-lever audit assigned (running at round end)
+
+Round start: no subagents running; one read-only audit assigned (task-70: rank the next performance levers above the measurement's MDE;
+still running at the round's end, to be reviewed next round). No production code changed this round.
+
+**Protocol tool (outside the repo):** `C:\work\victory-test\arm-compare.ps1` reads the saved logs of a block and prints one row per arm:
+world/window state, frames, weighted fps and frame time, median of the per-second p95, and the draw-banded (>= `-MinDraws`) lines/ms/fps,
+so a block's arms and its spread can be read at once. Verified on the round-12 block: `e2e-off-1` 8.14 fps / 94.8 ms / p95 245.5 / band
+9 lines 8.84 fps; `e2e-off-3` 2.63 / 461.2 / 674.4 / band 15 lines 1.94; `e2e-on-1` 2.96 / 473.5 / 592.7 / no band lines; `e2e-on-2`
+6.27 / 166 / 504.1 / band 12 lines 6.64; `e2e-on-3` 4.98 / 182.2 / 538.4 / band 10 lines 5.92; `e2e-off-2` no frame times after warmup
+(the removal arm). This makes the arms' overlap visible in one table, as the objective requires.
+
+### 13.1 Next action
+
+Review task-70's ranking; implement only the highest-ranked lever whose expected saving can exceed the ~2x MDE or whose local mechanism
+is as strong as the send-title Tier 1 was (call-count and card-part deltas measured on the same scene), with the same standard of
+deterministic fallback tests and an A/B block read through `arm-compare.ps1`. Candidates the auditor was asked to rank: the
+refresh/noticing read path (whether the whole-move read applies), the submit split's record/execute parts, the relay landing/merge
+over-fetch (318-324 64-KiB pieces fetched for 1.1-1.3 MB merged), and one GPU-side item only if the banded data shows GPU is the limiter.
