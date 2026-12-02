@@ -978,3 +978,5 @@ single-precision bits; the affected class is f16 arithmetic inside those scopes,
 The census's R1 row and R1 risk rank should be read with that refinement; the opcode counts and the
 program population are unchanged. See docs/pc-native-memory.md section 195-196 for the decision and the
 named future fix (statically-scoped toward-zero conversion at the f16 conversion points).
+
+**Correction (round 201, task-44): the MODE/f16 round-mode fix named as a future fix is already implemented, partially, in HEAD source.** `crates/victory-shader/src/emit/lower/round16.rs` tracks MODE.FP_ROUND[3:2] statically and `emit/lower.rs` applies Explicit(0) as nearest-even and Explicit(3) as toward-zero at the scalar f16 conversion sites (default-on, no switch; it existed in the design-196 commit `ff19e58`). Coverage is partial (packed/fma-mix/interpolation/d16/wave-sum sites are not tracked) and tests exist but are narrow; design section 205 records the corrected status and the gap list.

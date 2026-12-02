@@ -228,10 +228,47 @@ fn create(
 
 fn texture(desc: &ResourceDesc, path: DescriptionPath) -> Option<Texture> {
     let dimension = dimension(desc.dimension)?;
+    // The oracle's layout_grid acceptance rules (design 203, task-40; every row named there):
+    // a 64 KiB standard layout field is refused at creation (e02) even though the suggestion
+    // API answers the standard mode for it; the reserved layout is valid only for a 2-D
+    // single-sample texture (e11 3-D, e24 4x); a DCC-allowed render target takes only an XOR
+    // mode (e26/e27 refused); 1-D takes only LINEAR (d04); a block-compressed format cannot be
+    // LINEAR (k09). All are refusal directions except the DCC one, so a title that ran on the
+    // console cannot depend on them.
+    if desc.layout == texture::LAYOUT_64KB_STANDARD {
+        return None;
+    }
+    if desc.layout == texture::LAYOUT_64KB_UNDEFINED && (dimension != Dimension::Tex2d || desc.samples > 1) {
+        return None;
+    }
     let swizzle = layout_swizzle(dimension, desc.layout, desc.flags)?;
     if !mode_allowed(desc, dimension, swizzle) {
         return None;
     }
+    if dimension == Dimension::Tex1d && swizzle != Swizzle::LINEAR {
+        return None;
+    }
+    let block_compressed = victory_formats::texture::format(desc.format).is_some_and(|f| f.block != 1);
+    if swizzle == Swizzle::LINEAR && block_compressed {
+        return None;
+    }
+    // The DCC allow bit (0x0040_0000, the bit victory-formats treats as a CMASK denial) on a
+    // render target: only the XOR modes are accepted (e31/s037/s055 accepted, e26/e27 refused).
+    let dcc = desc.flags & 0x0040_0000 != 0 && desc.flags & texture::ALLOW_RENDER_TARGET != 0;
+    if dcc && !matches!(swizzle.0, 24 | 25 | 27) {
+        return None;
+    }
+    // Multisampled rows (R7): modes 24/27 are accepted and the requested mips collapse to the
+    // one mip the data plane has (b23/k075), mode 25 is refused (k074); other modes are
+    // unmeasured and left to the layout computers.
+    let mips = if desc.samples > 1 {
+        if swizzle.0 == 25 {
+            return None;
+        }
+        if matches!(swizzle.0, 24 | 27) { 1u32 } else { u32::from(desc.mips) }
+    } else {
+        u32::from(desc.mips)
+    };
     // The console's compression-metadata planes come from the same shared arithmetic as the
     // device footprint (docs/research/d2-metadata-oracle.md; design 189). The allow bits and the
     // suppression/misc bits travel in the description's flags; the path picks the truth table.
@@ -243,7 +280,7 @@ fn texture(desc: &ResourceDesc, path: DescriptionPath) -> Option<Texture> {
             width: u32::try_from(desc.width).ok()?,
             height: desc.height,
             depth_or_array: u32::from(desc.depth_or_array),
-            mips: u32::from(desc.mips),
+            mips: mips,
             format: desc.format,
             samples: desc.samples.max(1),
             swizzle,
@@ -269,7 +306,17 @@ const MIPS: usize = 15;
 /// neither elements wider than 64 bits nor block-compressed formats, and
 /// there is no 4 KiB render mode.
 fn mode_allowed(desc: &ResourceDesc, dimension: Dimension, swizzle: Swizzle) -> bool {
-    let depth = desc.flags & texture::ALLOW_DEPTH_STENCIL != 0 && dimension == Dimension::Tex2d;
+    // The depth/stencil rule is a metadata-class rule: it applies to the resolved mips 1 case
+    // only (R1: c02/c09 are accepted at 11 mips, h070-h076 refused at one; n010 D3D12 one mip).
+    let resolved = if desc.mips == 0 {
+        let largest = desc.width.max(u64::from(desc.height)).max(u64::from(desc.depth_or_array)).max(1);
+        64 - largest.leading_zeros()
+    } else {
+        u32::from(desc.mips)
+    };
+    let depth = desc.flags & texture::ALLOW_DEPTH_STENCIL != 0
+        && dimension == Dimension::Tex2d
+        && resolved == 1;
     let wide =
         victory_formats::texture::format(desc.format).is_some_and(|f| f.bytes > 8 || f.block != 1);
     let z = swizzle == Swizzle::SW_64KB_Z_X;
@@ -2067,27 +2114,34 @@ mod tests {
         let tiled = |c: This| slot::<extern "system" fn(This) -> bool>(c, 12)(c);
         let release = |c: This| slot::<extern "system" fn(This) -> u32>(c, 1)(c);
         let standard = create(&desc(512, 512, 0, 28, 0x109));
-        for (layout, is_tiled) in [(2, true), (3, false)] {
-            let c = create(&desc(512, 512, 0, 28, layout));
-            assert_eq!(size(c), size(standard), "layout {layout}");
-            assert_eq!(tiled(c), is_tiled, "layout {layout}");
-            // The tile layout of a 64 KiB mode answers.
-            let mut tiles = 0;
-            let tiling: extern "system" fn(
-                This,
-                *mut u32,
-                *mut PackedMips,
-                *mut [u32; 3],
-                *mut u32,
-                u32,
-                *mut SubresourceTiling,
-            ) -> HRESULT = slot(c, 10);
-            use std::ptr::null_mut as n;
-            assert_eq!(tiling(c, &mut tiles, n(), n(), n(), 0, n()), S_OK);
-            assert_eq!(u64::from(tiles) * TILE, size(c));
-            release(c);
-        }
+        // The reserved layout (2) is accepted and tiled, the standard 64 KiB layout (3) is
+        // refused at creation (the layout_grid's e02, design 204 R3) while the suggestion API
+        // still answers the standard mode for it below.
+        let c = create(&desc(512, 512, 0, 28, 2));
+        assert_eq!(size(c), size(standard));
+        assert!(tiled(c));
+        // The tile layout of a 64 KiB mode answers.
+        let mut tiles = 0;
+        let tiling: extern "system" fn(
+            This,
+            *mut u32,
+            *mut PackedMips,
+            *mut [u32; 3],
+            *mut u32,
+            u32,
+            *mut SubresourceTiling,
+        ) -> HRESULT = slot(c, 10);
+        use std::ptr::null_mut as n;
+        assert_eq!(tiling(c, &mut tiles, n(), n(), n(), 0, n()), S_OK);
+        assert_eq!(u64::from(tiles) * TILE, size(c));
+        release(c);
         release(standard);
+        let mut refused = std::ptr::null_mut();
+        assert_eq!(
+            XGCreateTextureComputer(&desc(512, 512, 0, 28, 3), &mut refused),
+            E_INVALIDARG,
+            "the standard 64 KiB layout field is refused at creation (e02)"
+        );
 
         let mut out = 0;
         let mut d = desc(512, 512, 1, 28, 2);
@@ -2766,16 +2820,15 @@ mod tests {
     /// the whole case is counted and reported rather than asserted.
     fn grid_deferred(header: &[&str], row: &[&str]) -> Option<&'static str> {
         match oracle_field(header, row, "case") {
-            "b23" | "c19" => {
-                Some("multisampled (design 190: the MSAA metadata/resolve planes are unmodelled)")
-            }
-            "c02" | "c09" => Some(
-                "D10 acceptance asymmetry: the official lays a depth-flagged texture out in a \
-                 non-Z mode, the layer refuses it (deferred by design 190)",
+            // c19 is not an MSAA case: it is a colour format with the depth/stencil bind bit, for
+            // which the official answers a degenerate HTILE plus a zero-size data plane (size 0,
+            // alignment 16,384). The D2 record already lists it UNKNOWN and design 190 leaves it
+            // unmodelled; the rest of the layout grid's acceptance classes are compared now
+            // (design 204: R1-R7).
+            "c19" => Some(
+                "colour format + depth/stencil bind (degenerate HTILE/zero-data answer, UNKNOWN; \
+                 design 190 leaves it unmodelled)",
             ),
-            "e02" | "e11" | "e24" | "e26" | "e27" | "d04" => {
-                Some("D10 acceptance asymmetry (deferred by design 190)")
-            }
             _ => None,
         }
     }
@@ -2783,22 +2836,11 @@ mod tests {
     /// A field of an otherwise comparable layout row that a deferred decision
     /// owns; the rest of the row is still compared.
     fn grid_deferred_field(header: &[&str], row: &[&str], field: &str) -> Option<&'static str> {
-        let case = oracle_field(header, row, "case");
-        match field {
-            // D6: a reserved (layout field 2) row reports the mode the driver
-            // chose (0x10A, 64 KiB_D) while the layer lays it out in 64 KiB_S and
-            // reports that; size, pitch and offsets are the same arithmetic.
-            "m_sw" if matches!(case, "e01" | "e05" | "e09" | "e17" | "e22") => {
-                Some("D6 reserved layout's reported swizzle mode (deferred by design 190)")
-            }
-            // D13: the oracle labels a depth format without the depth/stencil
-            // bind flag luma/chroma (5/6); the layer's usage rule has not been
-            // extended (record D13, an open candidate, no code change here).
-            "p_usage" if matches!(case, "c08" | "c25") => {
-                Some("D13 usage labels for a depth format without the DS bind flag (open candidate)")
-            }
-            _ => None,
-        }
+        let _ = oracle_field(header, row, "case");
+        let _ = field;
+        // Every deferred layout field was closed by design 197/199: the D6 reserved-layout report
+        // word, the D13 usage labels and the D10 acceptance classes are compared now.
+        None
     }
 
     /// One recorded layout field: fails when the class is decided, prints the
@@ -3345,7 +3387,8 @@ mod tests {
     /// linear round trip (data region and whole buffer) and the number of bytes
     /// the copy touched are the recorded answers. The placement count is the
     /// harness's self-check against its own re-derivation, so it is reported,
-    /// not failed. k09 (BC7 in the linear layout) is the D10 acceptance case.
+    /// not failed. k09 (BC7 in the linear layout) is the D10 acceptance case: the
+    /// layer refuses it with the official now (design 204, R6).
     fn grid_copy(header: &[&str], rows: &[&[&str]]) -> (usize, usize, usize) {
         let mut compared = 0usize;
         let mut deferred = 0usize;
@@ -3355,17 +3398,8 @@ mod tests {
             let (hr, c) = grid_request(header, row);
             let official_hr = oracle_number(oracle_field(header, row, "hr")) as u32;
             if official_hr != 0 {
-                let layer_ok = hr == S_OK;
-                if layer_ok {
-                    eprintln!(
-                        "  MISMATCH {case}: acceptance, the official refuses this description \
-                         ({official_hr:#010x}) and the layer lays it out (D10, deferred by \
-                         design 190)"
-                    );
-                    reported += 1;
-                    assert_eq!(release(c), 0);
-                }
-                deferred += 1;
+                assert_ne!(hr, S_OK, "{case}: the layer refuses the description the official refuses");
+                compared += 1;
                 continue;
             }
             assert_eq!(hr, S_OK, "{case}: the layer accepts the description the official copied");
