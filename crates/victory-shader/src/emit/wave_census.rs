@@ -98,7 +98,9 @@ pub fn cross_lane_reason(
         }
         // The Host path admits `v_mbcnt` only with the inline all-ones mask (a ballot mask is
         // handled through the mask-data rules above), and `v_readlane` only with a computed
-        // lane (a constant lane is refused outside compute) - mirror exactly those forms.
+        // lane: a constant lane is either simulated inside a whole-wave section (the compiler's
+        // reduction/prefix expansion, emit/wave.rs decision 0003) or refused outside compute -
+        // in both cases it is not a per-lane divergence, so it is not flagged.
         if let crate::gfx10::Fields::Valu(v) = &i.fields {
             if i.name().starts_with("v_mbcnt")
                 && matches!(v.src.first(), Some(crate::gfx10::Operand::Const(193)))

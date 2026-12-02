@@ -5700,3 +5700,23 @@ The design-215 review items are implemented. **Predicate narrowed to the Host-ad
 
 **Measured effect (EXECUTED):** the narrowed census on `shards-r2` lists **8** pixel programs (was 9 with the broad predicate) - the one dropped (`dc8af7c2fbf4bfa7`) matched only the constant-lane `v_readlane` form, exactly the over-count the review predicted. Reasons: `mask data read` for `4536a8bd77616602`, `4af5fbd951bb410a`, `c706ecc8ef573459`; `v_mbcnt with the inline all-ones mask` for `5630e9f88a7bf24d`, `6a3a8d3fe52b4eab`, `73644c6a0b7b5b35`, `9bd8ee867331df96`, `b33b72bb2a0e920d`. The stage rows are unchanged (VS 192/PS 507/MS 380/CS 419, zero refusals) and **A==B still reproduces exactly**: 1,970 emitted lines, SHA256 `41479115EA6836EB2AE116E8D38295242F5D6149F48623FE18CF32002B6971AB`, identical to the pre-change arms - the narrowing is observation-only. The counter unit test passes; the seven predicate fixtures and the remaining doc fixes (table stream, MS label, cross-lane subset arithmetic) are still owed, as is the triage of the eight names (a read-only decoder triage of their containers is running).
 
+## 217. R2 graphics decision: the cross-lane candidates are documented approximations, no lowering (round 208, task-55 triage)
+
+The eight narrowed cross-lane pixel programs (design 216) and the broad-only ninth were triaged by decoding their containers with the out-of-tree GFX10 decoder (read-only; SOURCE-CONFIRMED instruction facts, INFERRED consumer semantics):
+
+| program | trigger (narrowed) | consumer | verdict |
+|---|---|---|---|
+| `4536a8bd77616602` | mask data read: `s_ff1_i32_b64` of `s_and(s78,exec_lo)`, `s_bcnt1` of an XOR'd mask | per-lane active-lane loop (first-set lane indexes a VGPR via computed `v_readlane`); popcount only zero-tested / feeds mask update | DOCUMENTED-APPROXIMATION-SAFE |
+| `4af5fbd951bb410a` | mask data read: `s_ff1` of `s_and(s44,exec)` + `s_bcnt1` | two per-lane active-lane loops (lane value read, mask cleared) | DOCUMENTED-APPROXIMATION-SAFE |
+| `5630e9f88a7bf24d` | `v_mbcnt` inline all-ones | `(lane+base)` consumed only through bits 0-1 (`v_and`/`bfe`), which are the same for console lane L and host L&31 | DOCUMENTED-APPROXIMATION-SAFE |
+| `6a3a8d3fe52b4eab` | `v_mbcnt` inline all-ones | same bits 0-1 idiom | DOCUMENTED-APPROXIMATION-SAFE |
+| `73644c6a0b7b5b35` | `v_mbcnt` inline all-ones | same bits 0-1 idiom | DOCUMENTED-APPROXIMATION-SAFE |
+| `9bd8ee867331df96` | `v_mbcnt` inline all-ones | same bits 0-1 idiom | DOCUMENTED-APPROXIMATION-SAFE |
+| `b33b72bb2a0e920d` | `v_mbcnt` inline all-ones | bits 0-1 idiom | DOCUMENTED-APPROXIMATION-SAFE |
+| `c706ecc8ef573459` | mask data read: `s_bcnt1` of `s_xor(mask,exec_lo)` where the mask holds a wave-uniform broadcast | lane-mismatch loop, count only zero-tested; conservative EXEC-touch hit of the mask tracker | DOCUMENTED-APPROXIMATION-SAFE (tracker caveat) |
+| `dc8af7c2fbf4bfa7` | broad-only: six constant-lane `v_readlane` in whole-wave sections | documented reduction/prefix only; no tracked mask read | DOCUMENTED-APPROXIMATION-SAFE (dropped by the narrowing) |
+
+**No STRUCTURAL-RISK program was found**: every narrowed trigger is a per-lane use whose half-wave answer is equivalent, or a lane-number use where only bits 0-1 are consumed (console L and host L&31 agree there). Two record corrections from the triage: (1) the constant-lane `v_readlane` inside a **whole-wave section** (`s_or_saveexec -1` ... `v_readlane`) is the compiler's reduction/prefix expansion and is **simulated**, not refused - the `cross_lane_reason` comment now says so (the review's 'refused outside compute' is true only outside such a section, and this is why all nine translate with zero refusals); (2) the narrowed flag reports only the per-lane cross-lane class - 8 of the 9 also carry the documented whole-wave reduction approximation (2-6 section readlanes each, `emit/wave.rs` decision 0003), so '8' is not a full cross-lane-site count.
+
+**Decision (R2 graphics):** the documented-approximation route, by named hash - the eight programs above (with `dc8af7c2fbf4bfa7` as the broad-only ninth) are recorded as the measured, bounded approximation; no lowering is attempted, because PS/VS have no exact half-to-half exchange form (cross-lane refuses outside compute) and every consumer analysed is equivalent under the host's lane numbering. Reopen trigger: a visual symptom (blocky/broken pixel effects in these programs' passes) traced to one of these hashes. The remaining R2 work is the record/document clean-up and the seven predicate fixtures (design 215/216), not a semantic change.
+
