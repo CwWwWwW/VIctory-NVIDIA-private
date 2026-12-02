@@ -5701,13 +5701,13 @@ pub(crate) fn read_chunk_kb() -> usize {
 /// Title reads by call site, since the last frame line (`VICTORY_READ_STAT=1`): calls and
 /// bytes. The refresh, the landings and the merges each read title memory their own way; this
 /// is where the 75,000-235,000 reads a frame are attributed.
-pub(crate) static READ_SITES: [[std::sync::atomic::AtomicU64; 2]; 8] =
-    [const { [const { std::sync::atomic::AtomicU64::new(0) }; 2] }; 8];
+pub(crate) static READ_SITES: [[std::sync::atomic::AtomicU64; 2]; 9] =
+    [const { [const { std::sync::atomic::AtomicU64::new(0) }; 2] }; 9];
 
 /// [`READ_SITES`]'s sites, in the frame line's order. (The landing echo's `landed` site was removed
 /// in stage S4.3 with the echo itself - S4.2 deleted the read path - so the indices below are the
 /// ones left.)
-pub(crate) const READ_SITE_NAMES: [&str; 8] = [
+pub(crate) const READ_SITE_NAMES: [&str; 9] = [
     "refresh",
     "copy-card",
     "copy-memory",
@@ -5716,6 +5716,7 @@ pub(crate) const READ_SITE_NAMES: [&str; 8] = [
     "relay-merge",
     "copy-back",
     "land-back",
+    "send-title",
 ];
 pub(crate) const READ_SITE_REFRESH: usize = 0;
 pub(crate) const READ_SITE_COPY: usize = 1;
@@ -5724,6 +5725,9 @@ pub(crate) const READ_SITE_CARD_MERGE: usize = 4;
 pub(crate) const READ_SITE_RELAY_MERGE: usize = 5;
 pub(crate) const READ_SITE_COPY_BACK: usize = 6;
 pub(crate) const READ_SITE_LAND_BACK: usize = 7;
+/// The send bridge's title read (`send::take`): the bytes a submission copies out of title memory
+/// into its own upload memory. Counted when `VICTORY_READ_STAT=1`, like every site.
+pub(crate) const READ_SITE_SEND_TITLE: usize = 8;
 
 /// [`READ_SITE_COPY`] of a copy outside the card's memory (its CPU side is the only side).
 pub(crate) const READ_SITE_COPY_MEMORY: usize = 2;
@@ -5737,7 +5741,7 @@ pub(crate) fn read_site(site: usize, len: usize) {
 }
 
 /// [`READ_SITES`], taken.
-pub(crate) fn read_site_stats() -> [[u64; 2]; 8] {
+pub(crate) fn read_site_stats() -> [[u64; 2]; 9] {
     std::array::from_fn(|i| [READ_SITES[i][0].swap(0, Ordering::Relaxed), READ_SITES[i][1].swap(0, Ordering::Relaxed)])
 }
 

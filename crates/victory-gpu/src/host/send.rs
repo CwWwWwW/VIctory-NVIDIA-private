@@ -564,6 +564,7 @@ pub(super) fn take(host: &Host, dirty: &[(std::sync::Arc<Shadow>, crate::shadow:
             let one = |i: usize| {
                 let (from, to, len, _) = title_moves[i];
                 crate::host::copy_mapped(to as *mut u8, from as *const u8, len, false);
+                crate::shadow::read_site(crate::shadow::READ_SITE_SEND_TITLE, len);
             };
             if title_moves.len() > 1 {
                 crate::land::each_under(title_moves.len(), &one);
@@ -591,6 +592,10 @@ pub(super) fn take(host: &Host, dirty: &[(std::sync::Arc<Shadow>, crate::shadow:
                     // instead of reading it as zeros.
                     if super::copy_mapped_checked(at as *mut u8, chunk_at as *const u8, chunk_len) {
                         runs.push((chunk_at, at, chunk_len));
+                        // The send bridge's own reads, attributed to their site for
+                        // `VICTORY_READ_STAT=1` (the SHIPPING default path): how many bytes a
+                        // submission takes out of title memory and at what call count.
+                        crate::shadow::read_site(crate::shadow::READ_SITE_SEND_TITLE, chunk_len);
                     } else {
                         super::SEND_UNMAPPED_BYTES.fetch_add(chunk_len as u64, Ordering::Relaxed);
                         super::SEND_UNMAPPED_CHUNKS.fetch_add(1, Ordering::Relaxed);

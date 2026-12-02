@@ -278,3 +278,29 @@ Stop chasing sub-noise switch effects. The largest layer-side CPU costs measured
 Next round: add the send READ_SITE counter (diagnostics only, no behaviour change), record the read cost per site/byte, then implement
 span-read clustering with the checked per-span fallback (task-68 candidate b) and verify it first by the counter (local) and then by
 the banded protocol (end to end, with the factor-of-two MDE stated above).
+
+## 7. Round 7 (2026-12-03, HEAD a0b794c): send-title READ_SITE counter added and verified in a title arm
+
+Round start: no subagents running; serial work (code change + title arm; no independent read task). Change (instrumentation only, no
+behaviour change): `shadow.rs` gained a ninth read site, `READ_SITE_SEND_TITLE` ("send-title"), and `host/send.rs` now attributes both
+of the send bridge's title reads to it - the shipping checked path per successful 64-KiB chunk, and the `VICTORY_SEND_UNMAPPED=0` control
+path per run. The counters are written only when `VICTORY_READ_STAT=1` (the existing switch and the existing per-site print line), so a
+normal run is unchanged.
+
+**Verification:** `cargo test -p victory-gpu --lib` (shadow filter first: 96 passed / 5 ignored; full library suite in the round's log), and
+a 45 s title arm (release 09DFF0FB..., cap 120, fixed route, world reached, no removal) with `VICTORY_READ_STAT=1`. The per-site lines now
+carry the new site and it is large: `send-title 2,330-39,182 calls, 64.1-123.6 MB per interval` against `under-writes 65-253 calls, 0.5-6.1
+MB` and `copy-memory 713-2,568 calls, 32.7-190.5 MB`; the aggregate line reads `title reads: 105,772-107,260 a frame, 1,360-1,521 MB, 12.9-14.2
+KB a call`, `title read time: 191.5-226.4 ms a frame, 1,811-2,111 ns a call` (all-thread totals, with the switch's own timing overhead on).
+
+**Open question recorded, not explained:** the same seconds' send line says 17.5-21.7 MB/frame and 20.2-32.8 ms taking the bytes, while the
+send-title site counts 64-124 MB per 1 s interval - a factor of about 5. Two candidate explanations (UNKNOWN): the two counters' intervals
+differ in the way their code reads them, or the send's read is counted more than once (the checked path's chunk loop plus an uncounted
+second pass elsewhere). Resolve before using the number for the clustering change: compare one 5 s window's site bytes against the same
+window's send line runs/bytes, and count the site calls from a single submission in a unit test.
+
+### 7.1 Next action
+
+Resolve the count mismatch above (most likely a double attribution or an interval semantic), then implement span-read clustering with the
+checked per-span fallback (task-68 candidate b) and show the send-title calls/bytes and the submit-split `card` part falling before any
+end-to-end claim.
