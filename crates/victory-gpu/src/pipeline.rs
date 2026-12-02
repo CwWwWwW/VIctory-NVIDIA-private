@@ -292,6 +292,14 @@ fn translate(container: &[u8], masked: bool) -> Result<Translated, String> {
     let mesh_requires_link = host.stage == HwStage::Ms
         && victory_shader::emit::mesh_link_enabled()
         && victory_shader::emit::mesh_requires_link(&host.dxil).map_err(|e| e.to_string())?;
+    if mesh_requires_link {
+        // Engagement evidence for the design-178 default: the linked variant is what gets validated
+        // and created for this program; at most a few programs a run, so an INFO line each is cheap.
+        tracing::info!(
+            bytes = host.dxil.len(),
+            "mesh program needs linking against its pixel signature (VICTORY_MESH_LINK, design 178)"
+        );
+    }
     Ok(Translated {
         mesh_requires_link,
         host,
@@ -1236,7 +1244,9 @@ extern "system" fn information_x(
     object::E_NOTIMPL
 }
 
-/// IUnknown 3, object 4, device child 1, pipeline 3.
+/// IUnknown 3, object 4, device child 1, pipeline 6: `GetCachedBlob` 0x40,
+/// `GetGraphicsDesc` 0x48, `GetComputeDesc` 0x50, `GetInformationX` 0x58
+/// (the only one answered), `SetOptionX` 0x60 and `PatchShadersX` 0x68.
 static FUNCTIONS: Table<24> = {
     let mut f = object::d3d12_object(object::missing_table::<PIPELINE, 24>());
     f[0] = query as *const ();

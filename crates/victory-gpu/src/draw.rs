@@ -451,6 +451,9 @@ struct Window {
     base: u64,
     records: u32,
     scratch: ID3D12Resource,
+    /// The clamp ring's first seq for the window's records
+    /// (`VICTORY_INDIRECT_CLAMP_RING=1`; `None`: not captured).
+    watch: Option<u32>,
 }
 
 /// The most records clamped in one pass ([`windows`]).
@@ -6479,16 +6482,20 @@ impl State {
 
     /// Where the clamped record of `kind` at `arguments` (`len` bytes) of the copy `args`
     /// is, from the open batch or a new one ([`batches`]): the scratch
-    /// buffer, the offset, the step between records there (a slot), and
-    /// whether the pass of a new batch was recorded for it. `None` if it
-    /// cannot be clamped in one.
+    /// buffer, the offset, the step between records there (a slot), whether
+    /// the pass of a new batch was recorded for it, and its clamp ring seq
+    /// when the batch's pass writes the record into the ring
+    /// (`VICTORY_INDIRECT_CLAMP_RING=1`). `None` if it cannot be clamped in
+    /// one.
     fn batched(
         &mut self,
         list: &HostList,
         args: &std::sync::Arc<crate::shadow::Shadow>,
         (arguments, len): (u64, u64),
         kind: u32,
-    ) -> Option<(ID3D12Resource, u64, u32, bool)> {
+        stride: u32,
+        ctx: crate::indirect::clamp_ring::Ctx<'_>,
+    ) -> Option<(ID3D12Resource, u64, u32, bool, Option<u32>)> {
         const SLOT: u32 = crate::indirect::batch::SLOT;
         const BATCH_USE: usize = usize::MAX - 0x78;
         const DISPATCH: u32 = 2;
@@ -6506,24 +6513,43 @@ impl State {
             crate::copystat::add(crate::copystat::C::BatchArgsWritten, 1);
         }
         let (id, offset) = (args.id(), args.offset(arguments));
-        if let Some(b) = &mut self.batch
-            && let Some(at) = b.table.place(id, offset, kind)
-        {
-            return Some((b.scratch.clone(), at, SLOT, false));
+        if let Some(b) = &mut self.batch {
+            // A job added to a watched batch reserves its ring seq here, and
+            // the table writes the seq for the pass to find.
+            let placed = if b.table.is_watching() {
+                b.table.place_watched(id, offset, kind, stride, arguments, |kind, stride, addr| {
+                    crate::indirect::clamp_ring::reserve(ctx, kind, stride, 1, addr, crate::indirect::clamp_ring::BATCHED)
+                })
+            } else {
+                b.table.place(id, offset, kind).map(|at| (at, None))
+            };
+            if let Some((at, watch)) = placed {
+                return Some((b.scratch.clone(), at, SLOT, false, watch));
+            }
         }
         self.batch = None;
         // What is held back runs before the new batch's pass.
         unsettle_indirect(list);
         let wait = self.wait_needed(list);
         let (mut table, scratch) = crate::indirect::open_batch(list, (id, &args.buffer), &argument_copies(args), wait)?;
+        // (VICTORY_CLAMP_SRC_CHECK=1) The batch's pass reads this execution's
+        // copy: whether it has a before hash, and where the record lies
+        // against a send.
+        clamp_src::note(args, list, arguments, offset, (kind, stride, 1), false);
         self.host_pipeline = 0;
         self.host_roots[1] = 0;
-        let at = table.place(id, offset, kind)?;
+        let (at, watch) = if table.is_watching() {
+            table.place_watched(id, offset, kind, stride, arguments, |kind, stride, addr| {
+                crate::indirect::clamp_ring::reserve(ctx, kind, stride, 1, addr, crate::indirect::clamp_ring::BATCHED)
+            })?
+        } else {
+            (table.place(id, offset, kind)?, None)
+        };
         self.batch = Some(Batch { table, scratch: scratch.clone(), wrote: false, anywhere: false });
         if batches() == 3 {
             list.batch_opened();
         }
-        Some((scratch, at, SLOT, true))
+        Some((scratch, at, SLOT, true, watch))
     }
 
     /// A watched indirect dispatch (\`VICTORY_INDIRECT_WATCH=1\`; diagnostics, design section 137): the
@@ -6678,7 +6704,18 @@ impl State {
         // One record without a count: clamped in a batch (`batches`).
         let batch = if batches() > 0 && max == 1 && count.is_none() {
             args.refresh(list, arguments, len);
-            self.batched(list, &args, (arguments, len), kind)
+            self.batched(
+                list,
+                &args,
+                (arguments, len),
+                kind,
+                stride,
+                crate::indirect::clamp_ring::Ctx {
+                    list,
+                    pipeline: p.pso.as_raw() as usize,
+                    name: p.name.as_str(),
+                },
+            )
         } else {
             None
         };
@@ -6708,11 +6745,30 @@ impl State {
             .as_ref()
             .filter(|w| same(w) && offset >= w.base)
             .filter(|w| (offset - w.base) % u64::from(w.step) == 0 && (offset - w.base) / u64::from(w.step) < u64::from(w.records))
-            .map(|w| (w.scratch.clone(), offset - w.base, w.step, false));
+            .map(|w| (w.scratch.clone(), offset - w.base, w.step, false, None));
+        let from_window = hit.is_some();
         // The scratch buffer, the record's offset there, the step to the
-        // next record there, and whether a clamp pass was recorded for it.
-        let (bounded, at, step, clamped) = match batch.or(hit) {
-            Some(hit) => hit,
+        // next record there, whether a clamp pass was recorded for it, and
+        // its clamp ring seq if the pass wrote it into the ring
+        // (`VICTORY_INDIRECT_CLAMP_RING=1`; design section 143 option (b)).
+        let (bounded, at, step, clamped, watch) = match batch.or(hit) {
+            Some((bounded, at, step, clamped, batch_watch)) => {
+                // A record of a window clamped ahead: the window's
+                // reservation is the ring's base, this record `at / step` into
+                // it. A record of an open batch carries its job's ring seq
+                // already (None when the batch's pass does not watch).
+                let watch = if from_window {
+                    from_window
+                        .then(|| self.window.as_ref().and_then(|w| w.watch))
+                        .flatten()
+                        .and_then(|base| u32::try_from(at / u64::from(step)).ok().and_then(|i| base.checked_add(i)))
+                        .and_then(crate::indirect::clamp_ring::watch)
+                        .map(|watch| watch.seq)
+                } else {
+                    batch_watch
+                };
+                (bounded, at, step, clamped, watch)
+            }
             None => {
                 // A record a short step after the last window's last one
                 // (the same step as that window's, if it had one): the
@@ -6744,14 +6800,35 @@ impl State {
                 // own and copies clamped active records into a scratch
                 // buffer at offset 0. What is held back runs before it.
                 unsettle_indirect(list);
+                // (VICTORY_CLAMP_SRC_CHECK=1) The copy the clamp pass will
+                // read: whether it has the card-side before hash the barrier
+                // arm needs, and where the record lies against a send.
+                clamp_src::note(&args, list, arguments, offset, (kind, step, records), windowed && records > 1);
                 let count_arg = counter.as_ref().map(|(s, at)| (&s.buffer, s.offset(*at)));
                 // More than the record asked for: a window clamped ahead,
                 // whose unfilled slots must not spend the list's budget.
                 let wait = self.wait_needed(list);
+                // (Design section 143 option (b)) The clamp ring reserves
+                // the pass's records before it is recorded, and the watched
+                // clamp writes what each execution reads into memory the CPU
+                // maps (`VICTORY_INDIRECT_CLAMP_RING=1`; off by default).
+                let watch = crate::indirect::clamp_ring::reserve(
+                    crate::indirect::clamp_ring::Ctx {
+                        list,
+                        pipeline: p.pso.as_raw() as usize,
+                        name: p.name.as_str(),
+                    },
+                    kind,
+                    step,
+                    records,
+                    arguments,
+                    if windowed && records > 1 { crate::indirect::clamp_ring::AHEAD } else { 0 },
+                )
+                .and_then(crate::indirect::clamp_ring::watch);
                 let bounded = if windowed && records > 1 {
-                    crate::indirect::bound_ahead(list, (&args.buffer, offset), (kind, step, records), wait)
+                    crate::indirect::bound_ahead(list, (&args.buffer, offset), (kind, step, records), wait, watch)
                 } else {
-                    crate::indirect::bound(list, (&args.buffer, offset), count_arg, (kind, step, records), wait)
+                    crate::indirect::bound(list, (&args.buffer, offset), count_arg, (kind, step, records), wait, watch)
                 };
                 let Some(bounded) = bounded else {
                     self.window = None;
@@ -6761,6 +6838,7 @@ impl State {
                 };
                 self.host_pipeline = 0;
                 self.host_roots[1] = 0;
+                let watch = watch.map(|watch| watch.seq);
                 self.window = windowed.then(|| Window {
                     copy: args.id(),
                     kind,
@@ -6769,8 +6847,9 @@ impl State {
                     base: offset,
                     records,
                     scratch: bounded.clone(),
+                    watch,
                 });
-                (bounded, 0, step, true)
+                (bounded, 0, step, true, watch)
             }
         };
         // Joined to the run before it, or weighed for the frame line
@@ -6885,6 +6964,14 @@ impl State {
                 }
             }
         }
+        // (Design section 143 option (b)) The execution recorded read the
+        // ring entry the clamp wrote at `watch` (None: it was not captured).
+        if let Some(seq) = watch {
+            crate::indirect::clamp_ring::note_exec(
+                seq,
+                crate::indirect::clamp_ring::Ctx { list, pipeline: p.pso.as_raw() as usize, name: p.name.as_str() },
+            );
+        }
         #[cfg(feature = "diagnostics")]
         list.ran_indirect(p.pso.as_raw() as usize, &p.name, kind, max, &self.user);
         if kind == DISPATCH {
@@ -6930,6 +7017,165 @@ impl State {
         crate::copystat::stage("ei.after", &mut mark);
         true
     }
+}
+
+/// Diagnostics (`VICTORY_CLAMP_SRC_CHECK=1`; off by default; design section
+/// 143's barrier arm): whether the host copies the indirect clamps read have
+/// the card-side before hash that arm compares, and where their records lie
+/// against the send the copy's next submission makes. The arm is only sound
+/// for a copy with a before hash; if clamp recordings that read a copy
+/// without one are common - its card side just written by a send, with no
+/// transition between - the arm's clean runs would be luck, and the missing
+/// transition a latent bug.
+///
+/// At recording time the coming submission's send set is not formed yet: the
+/// copy's dirty ranges are what that submission will send, so a record in
+/// them is one the send puts on the card side before the lists run. The
+/// `sent` bookkeeping itself exists only with `VICTORY_RELAY=1` and is not
+/// exposed. The line is [`clamp_src_line`], for host.rs's periodic and removal
+/// reports.
+mod clamp_src {
+    use std::sync::Mutex;
+    use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+
+    use crate::host::HostList;
+    use crate::shadow::Shadow;
+
+    /// Whether the checks are on (`VICTORY_CLAMP_SRC_CHECK=1`). Read once.
+    pub(super) fn on() -> bool {
+        static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        *ON.get_or_init(|| std::env::var_os("VICTORY_CLAMP_SRC_CHECK").is_some_and(|v| v == "1"))
+    }
+
+    /// Since the start: clamp recordings that read a host copy, ones of a copy
+    /// in the card's memory, of those the ones without a before hash, and of
+    /// those the ones whose records lay in the copy's dirty set, in an earlier
+    /// flight's declared-not-landed range, in a copy that sends from title
+    /// memory, and in a copy in place.
+    static COUNTS: [AtomicU64; 7] = [const { AtomicU64::new(0) }; 7];
+    const CLAMPS: usize = 0;
+    const CARDED: usize = 1;
+    const NO_BEFORE: usize = 2;
+    const NO_BEFORE_DIRTY: usize = 3;
+    const NO_BEFORE_PENDING: usize = 4;
+    const NO_BEFORE_TITLE_SENDS: usize = 5;
+    const NO_BEFORE_IN_PLACE: usize = 6;
+
+    /// The first few clamp recordings without a before hash: what the copy is
+    /// and where the record is.
+    const SAMPLES: usize = 6;
+    static FIRST: Mutex<Vec<String>> = Mutex::new(Vec::new());
+    /// Whether the samples were part of a line already.
+    static SAMPLES_SAID: AtomicBool = AtomicBool::new(false);
+
+    /// One clamp recording reads the host copy `shadow` at the title address
+    /// `arguments` (offset `offset` in the copy): `spec` is the clamp's
+    /// (kind, stride, records), `ahead` a window clamped ahead of its draws.
+    pub(super) fn note(
+        shadow: &Shadow,
+        list: &HostList,
+        arguments: u64,
+        offset: u64,
+        spec: (u32, u32, u32),
+        ahead: bool,
+    ) {
+        if !on() {
+            return;
+        }
+        COUNTS[CLAMPS].fetch_add(1, Ordering::Relaxed);
+        // Only a copy in the card's memory is put there by a send; a copy in
+        // the PC's memory has no card side to transition.
+        if crate::shadow::card_size(shadow).is_none() {
+            return;
+        }
+        COUNTS[CARDED].fetch_add(1, Ordering::Relaxed);
+        if shadow.card_has_before() {
+            return;
+        }
+        let (start, len) = shadow.span();
+        let (kind, stride, records) = spec;
+        let records = records.max(1);
+        let first = offset.min(len);
+        let end = first
+            .saturating_add(u64::from(stride).saturating_mul(u64::from(records)))
+            .min(len);
+        let (at, to) = (first as usize, end as usize);
+        // The ranges of the copy the next submission sends.
+        let dirty = shadow.card_dirty_now();
+        let in_dirty = dirty.iter().any(|&(a, b)| a < to && at < b);
+        let pending = shadow.pending_covers(at, to.saturating_sub(at));
+        let title_sends = shadow.title_sends();
+        let in_place = shadow.in_place();
+        COUNTS[NO_BEFORE].fetch_add(1, Ordering::Relaxed);
+        if in_dirty {
+            COUNTS[NO_BEFORE_DIRTY].fetch_add(1, Ordering::Relaxed);
+        }
+        if pending {
+            COUNTS[NO_BEFORE_PENDING].fetch_add(1, Ordering::Relaxed);
+        }
+        if title_sends {
+            COUNTS[NO_BEFORE_TITLE_SENDS].fetch_add(1, Ordering::Relaxed);
+        }
+        if in_place {
+            COUNTS[NO_BEFORE_IN_PLACE].fetch_add(1, Ordering::Relaxed);
+        }
+        let mut samples = FIRST.lock().unwrap_or_else(|e| e.into_inner());
+        if samples.len() < SAMPLES {
+            let id = shadow.id();
+            let frame = crate::frame::current();
+            let list = std::ptr::from_ref(list) as usize;
+            let label = if title_sends { "sends from title memory" } else { "with a CPU side" };
+            let how = if ahead { "a window clamped ahead" } else { "clamped alone" };
+            samples.push(format!(
+                "copy {id} at {start:#x}+{len:#x} ({label}), record at +{offset:#x} of {stride}-byte records x{records}, \
+                 kind {kind}, {how}, arguments {arguments:#x}, frame {frame}, list {list:#x}: no before hash; \
+                 dirty {in_dirty}, pending {pending}, title sends {title_sends}, in place {in_place}"
+            ));
+        }
+    }
+
+    /// The counters' line, for the periodic and removal reports: empty until
+    /// the switch is on and something was noted.
+    #[allow(dead_code)] // wired into host.rs's reports by the lead
+    pub(super) fn line() -> String {
+        if !on() {
+            return String::new();
+        }
+        let count = |i: usize| COUNTS[i].load(Ordering::Relaxed);
+        if count(CLAMPS) == 0 {
+            return String::new();
+        }
+        let mut text = format!(
+            "the indirect clamps' source copies (VICTORY_CLAMP_SRC_CHECK=1, so far): {} clamp recordings read a host copy, \
+             {} of them a copy in the card's memory; of those {} have no before hash (the barrier arm has nothing to compare \
+             there), and of those {} had their records in the copy's dirty set (which the next submission sends), {} in an \
+             earlier flight's declared-not-landed range, {} in a copy that sends from title memory, {} in place",
+            count(CLAMPS),
+            count(CARDED),
+            count(NO_BEFORE),
+            count(NO_BEFORE_DIRTY),
+            count(NO_BEFORE_PENDING),
+            count(NO_BEFORE_TITLE_SENDS),
+            count(NO_BEFORE_IN_PLACE),
+        );
+        // The first few samples, once.
+        if !SAMPLES_SAID.swap(true, Ordering::Relaxed) {
+            let samples = FIRST.lock().unwrap_or_else(|e| e.into_inner());
+            if !samples.is_empty() {
+                text.push_str("; first: ");
+                text.push_str(&samples.join("; "));
+            }
+        }
+        text
+    }
+}
+
+/// Diagnostics (`VICTORY_CLAMP_SRC_CHECK=1`): the line of the indirect clamps'
+/// source copies ([`clamp_src`]), for host.rs's periodic and removal reports.
+/// Empty with the switch off; the caller prints it only when it is not empty.
+#[allow(dead_code)] // wired into host.rs's reports by the lead
+pub(crate) fn clamp_src_line() -> String {
+    clamp_src::line()
 }
 
 /// Before something is recorded into `list` for an indirect execution (a

@@ -3034,6 +3034,7 @@ impl HostHeap {
                 );
                 fitted
             };
+
             match make(size) {
                 Ok(heap) => (heap, fitted, size),
                 Err(e) => {
@@ -7637,6 +7638,45 @@ mod tests {
         assert_eq!(view_kind(&uav(39, 0, 1)), 0, "raw");
         assert_eq!(view_kind(&uav(0, 16, 0)), 0, "structured");
         assert_eq!(view_stride(&uav(12, 0, 0)), Some(8));
+    }
+
+    /// A typed buffer view keeps the console's channel order: the host makes
+    /// its description from the title's own words, passing only the format
+    /// word through `resource::pc_format` (the identity for every buffer
+    /// format), and a mapping it does not know it normalises to
+    /// `D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING` - the identity, r,g,b,a in
+    /// order - in `buffer_srv`. This is the host half of the shader-side
+    /// identity-swizzle assumption (crates/victory-shader/src/emit/lower.rs:7723,
+    /// whose descriptor code rebuilds the image descriptor's dword 3 with the
+    /// identity swizzle, emit/descriptor_data.rs:182): a typed load reads the
+    /// format's own channels. Shortcut audit section 3 item 9, shortlist item 8.
+    #[test]
+    fn typed_buffer_view_descriptions_keep_the_consoles_channel_order() {
+        // d3d12.h: three bits a channel, r,g,b,a = 0,1,2,3, bit 12 set.
+        assert_eq!(D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING, 0x1688, "identity mapping");
+        // Typed buffer formats across float, unorm/snorm and integer kinds.
+        for format in [2u32, 3, 4, 10, 12, 28, 41, 42, 58, 59] {
+            assert_eq!(
+                crate::resource::pc_format(format),
+                format,
+                "format {format}: the host keeps the title's format number"
+            );
+            let mut words = [0u32; 10];
+            words[0] = format;
+            words[1] = 1; // BUFFER: the same value in both dimensions' enums
+            words[2] = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
+            let srv = srv_desc(&words);
+            assert_eq!(srv.Format.0 as u32, format, "format {format}: no channel change");
+            assert_eq!(srv.ViewDimension, D3D12_SRV_DIMENSION_BUFFER);
+            assert_eq!(
+                srv.Shader4ComponentMapping, D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING,
+                "format {format}: the title's identity mapping, not a host reorder"
+            );
+            words[2] = 0; // the host UAV description has no component mapping
+            let uav = uav_desc(&words);
+            assert_eq!(uav.Format.0 as u32, format, "format {format}: no channel change");
+            assert_eq!(uav.ViewDimension, D3D12_UAV_DIMENSION_BUFFER);
+        }
     }
 
     /// What may stand for a texture that is not there yet: one of its kind in

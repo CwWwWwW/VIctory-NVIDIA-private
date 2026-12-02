@@ -1435,30 +1435,42 @@ pub fn layout_swizzle(dimension: Dimension, layout: u32, flags: u32) -> Option<S
         {
             Swizzle::SW_64KB_S
         }
+        // The oracle's D2 grid (case n012) accepts a reserved 64 KiB layout with a depth bind
+        // and lays it out in the Z-order 64 KiB mode (with its HTILE); the layer used to refuse
+        // it because the depth arm above only covered layout 0. A standard 64 KiB layout with a
+        // depth bind is not measured and stays refused.
+        LAYOUT_64KB_UNDEFINED
+            if dimension != Dimension::Tex1d && flags & ALLOW_DEPTH_STENCIL != 0 =>
+        {
+            Swizzle::SW_64KB_Z_X
+        }
         l if l & !0xff == 0x100 => Swizzle(l & 0xff),
         _ => return None,
     })
 }
 
 /// `XGSuggestSwizzleMode(dimension, layout, resource flags, flags)`'s pick: the library's
-/// suggestion for a texture the title is about to create (docs/engineering-worklist.md, round 59).
+/// suggestion for a texture the title is about to create (docs/engineering-worklist.md round 59,
+/// extended by the G4a oracle grid: docs/research/xg-oracle-grid-results.md §2.10, defect D7).
 ///
-/// The rules are the ones the GDK's own `xg_xs.dll` returned for the cases recorded in the
-/// GDK analysis document (section 5.2 - official oracle table):
+/// The rules are the ones the GDK's own `xg_xs.dll` returned for the cases recorded in the GDK
+/// analysis document (section 5.2 - official oracle table) and the G4a grid rows f01-f18:
 ///
 /// - 1D: `LINEAR`, whatever the flags;
-/// - `64KB_UNDEFINED_SWIZZLE` (2, a reserved/tiled resource): `SW_64KB_D` - the suggestion the
-///   driver gives such a texture; the layout's own size/placement are still the 64 KiB tiles
-///   ([`layout_swizzle`] keeps `SW_64KB_S` there, as before, because that is what the layout
-///   computers and the device were measured to use);
-/// - `64KB_STANDARD_SWIZZLE` (3): `SW_64KB_S` - the swizzle the name states;
+/// - `64KB_UNDEFINED_SWIZZLE` (2, a reserved/tiled resource): `SW_64KB_D` for a colour texture,
+///   `SW_64KB_Z_X` for a depth/stencil one (record f16/f17); the layout's own size/placement are
+///   still the 64 KiB tiles ([`layout_swizzle`] keeps `SW_64KB_S` there, as before, because that
+///   is what the layout computers and the device were measured to use);
+/// - `64KB_STANDARD_SWIZZLE` (3): `SW_4KB_S` - the measured suggestion is the standard 4 KiB
+///   mode, not the 64 KiB tiles the layout field names (record f12/f18);
 /// - otherwise (0/1): a depth/stencil texture takes `SW_64KB_Z_X` always; a render target or an
 ///   unordered-access texture takes `SW_64KB_R_X` when optimizing for performance (flags 0/1) and
 ///   `SW_4KB_S` when optimizing for memory footprint (flags 2); anything else takes `SW_4KB_S`.
 ///   (Layout 1, row major, is a CPU layout and is not suggested; the caller normalizes it away.)
 ///
-/// A depth/stencil texture with the reserved/tiled layout has no documented suggestion: `None`
-/// (the caller refuses it, as before), rather than a guess.
+/// Two combinations were not measured: a depth/stencil texture with the `64KB_STANDARD_SWIZZLE`
+/// layout and a `64KB_*` layout field on a 1D texture. Both stay `None` (the caller refuses
+/// them, as before), rather than a guess.
 pub fn suggest_swizzle(
     dimension: Dimension,
     layout: u32,
@@ -1466,9 +1478,11 @@ pub fn suggest_swizzle(
     memory_footprint: bool,
 ) -> Option<Swizzle> {
     let depth = flags & ALLOW_DEPTH_STENCIL != 0;
+    let not_1d = dimension != Dimension::Tex1d;
     Some(match layout {
-        LAYOUT_64KB_UNDEFINED if dimension != Dimension::Tex1d && !depth => Swizzle::SW_64KB_D,
-        LAYOUT_64KB_STANDARD if dimension != Dimension::Tex1d && !depth => Swizzle::SW_64KB_S,
+        LAYOUT_64KB_UNDEFINED if not_1d && depth => Swizzle::SW_64KB_Z_X,
+        LAYOUT_64KB_UNDEFINED if not_1d => Swizzle::SW_64KB_D,
+        LAYOUT_64KB_STANDARD if not_1d && !depth => Swizzle::SW_4KB_S,
         LAYOUT_64KB_UNDEFINED | LAYOUT_64KB_STANDARD => return None,
         _ if dimension == Dimension::Tex1d => Swizzle::LINEAR,
         _ if depth => Swizzle::SW_64KB_Z_X,
@@ -1505,17 +1519,49 @@ pub struct Plane {
     pub layout: Layout,
 }
 
-/// Every data plane of a texture (depth, then stencil), placed one after
-/// the other.
+/// One compression-metadata plane of a texture as the console lays it out
+/// (`docs/research/d2-metadata-oracle.md`: the HTILE and CMASK rules).
 ///
-/// shortcut: no compression metadata planes (HTILE, CMASK, FMASK, DCC);
-/// the console adds them to render targets and depth buffers unless the
-/// description denies them, so those are smaller here than on the console.
-/// The host GPU renders them, so nothing reads that memory; add the planes
-/// if a title sizes a pool from console sizes and runs out.
+/// Kept apart from [`Texture::planes`] so the ~20 data-plane readers keep
+/// their indices: `planes` are the data planes only.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MetadataPlane {
+    /// 4 for HTILE (depth/stencil), 2 for CMASK (colour).
+    pub usage: u32,
+    /// Whole-plane bytes over every array slice.
+    pub size: u64,
+    /// From the start of the texture: 0 for HTILE, after the data for CMASK.
+    pub offset: u64,
+    pub alignment: u64,
+    /// One array slice's bytes; 0 for HTILE (the official record leaves the
+    /// per-slice word zero for it).
+    pub slice_size: u64,
+}
+
+/// Which API path supplied a description. The two official metadata
+/// suppression truth tables differ (docs/research/d2-metadata-oracle.md
+/// 2.7): classic HTILE is denied by 0x100000, D3D12 HTILE only by
+/// 0x80000000; classic CMASK only by 0x80000, D3D12 CMASK by 0x100000 and
+/// 0x200000 (0x300000 together) but not 0x80000000.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DescriptionPath {
+    /// `XGCreateTextureComputer` over a D3D11-style description.
+    Classic,
+    /// `XGCreateTextureComputer` over a D3D12-style description.
+    D3d12,
+}
+
+/// Every data plane of a texture (depth, then stencil), placed one after
+/// the other, plus the compression-metadata planes when the description is
+/// one the console gives them to (mips 1, 2-D, one sample, not denied).
+///
+/// The metadata is not part of [`Texture::planes`]; the data arithmetic is
+/// unchanged and `size` grows to the console total when metadata is present
+/// (docs/research/d2-metadata-oracle.md section 2).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Texture {
     pub planes: Vec<Plane>,
+    pub metadata: Vec<MetadataPlane>,
     pub size: u64,
     pub alignment: u64,
 }
@@ -1562,15 +1608,276 @@ impl Texture {
         let alignment = planes.iter().map(|p| p.layout.alignment).max().unwrap_or(1);
         Ok(Texture {
             planes,
+            metadata: Vec::new(),
             size,
             alignment,
         })
+    }
+
+    /// [`Texture::new`] plus the console's compression-metadata planes, from
+    /// a description's bind flags, suppression/misc bits and the API path
+    /// that carried them (`docs/research/d2-metadata-oracle.md` 2.1-2.7).
+    ///
+    /// The measured rules, hardware version 4 (the title's configuration):
+    /// - HTILE (depth/stencil, resolved mips 1, 2-D): one slice is
+    ///   `align(width, 512) * align(Hpad, 512) / 16` bytes (4 bytes per 8x8
+    ///   tile, the grid padded to 64 tiles per axis; Hpad is the data plane's
+    ///   mip-0 padded height), every array slice counted, the whole aligned to
+    ///   16,384 and placed first; the data planes start at the next multiple
+    ///   of the data alignment (65,536).
+    /// - CMASK (colour render target, uncompressed, resolved mips 1, 2-D): one
+    ///   slice is `align(width, 1024) * align(Hpad, 512) / 128` bytes (2 bytes
+    ///   per 16x16 tile, padded to 64 x 32 tiles), aligned 4,096, placed last
+    ///   at the next multiple of 4,096 after the data.
+    /// - One-sample 16-byte colour targets get no CMASK (oracle q rows);
+    ///   multisampled colour targets are outside this model (their resolve
+    ///   plane is not modelled) and get none, so their size stays the data
+    ///   size - recorded UNKNOWN in the doc.
+    pub fn new_described(
+        desc: &TextureDesc,
+        bind: u32,
+        misc: u32,
+        path: DescriptionPath,
+    ) -> Result<Texture, Error> {
+        let mut texture = Texture::new(desc)?;
+        let f = format(desc.format).ok_or(Error::Invalid)?;
+        let depth_3d = if desc.dimension == Dimension::Tex3d {
+            desc.depth_or_array
+        } else {
+            1
+        };
+        let resolved = match desc.mips {
+            0 => 32 - desc.width.max(desc.height).max(depth_3d).max(1).leading_zeros(),
+            n => n,
+        };
+        // Both official metadata planes are a resolved-chain, 2-D, single-
+        // sample feature (oracle 2.5/2.6).
+        if resolved != 1 || desc.dimension != Dimension::Tex2d || desc.samples > 1 {
+            return Ok(texture);
+        }
+        let slices = u64::from(desc.depth_or_array.max(1));
+        let hpad = u64::from(texture.planes[0].layout.mips[0].rows);
+        let align = |value: u64, to: u64| value.next_multiple_of(to);
+        let depth = matches!(desc.format, 19 | 20 | 39 | 40 | 44 | 45 | 53 | 55);
+        // The oracle's both-bind row (h078: a depth format with the render-target and
+        // depth/stencil bits) takes the colour class: a CMASK plane and the data plane labelled
+        // with the colour usage word - the render-target bit wins over the depth bit. Only a
+        // description without the render-target bit takes the HTILE class.
+        let render_target = bind & ALLOW_RENDER_TARGET != 0;
+        if !render_target && depth && bind & ALLOW_DEPTH_STENCIL != 0 {
+            let denied = match path {
+                DescriptionPath::Classic => misc & 0x0010_0000 != 0,
+                DescriptionPath::D3d12 => misc & 0x8000_0000 != 0,
+            };
+            if !denied {
+                let slice = align(u64::from(desc.width), 512) * align(hpad, 512) / 16;
+                let size = align(slice * slices, 16_384);
+                let shift = align(size, texture.alignment);
+                for plane in &mut texture.planes {
+                    plane.offset += shift;
+                }
+                if let Some(last) = texture.planes.last() {
+                    texture.size = last.offset + last.layout.size;
+                }
+                texture.metadata.push(MetadataPlane {
+                    usage: 4,
+                    size,
+                    offset: 0,
+                    alignment: 16_384,
+                    slice_size: 0,
+                });
+                // The whole resource's alignment is the largest plane's (the oracle rows show a
+                // 4,096 CMASK/HTILE alignment lifting a linear layout's 256, and the 16,384 HTILE
+                // lifting nothing where the data alignment is already 65,536).
+                texture.alignment = texture.alignment.max(16_384);
+            }
+        } else if render_target && f.block == 1 && f.bytes < 16 {
+            let denied = match path {
+                DescriptionPath::Classic => misc & 0x0008_0000 != 0,
+                // D3D12 also denies through either of its two colour bits; the
+                // DCC allow bit (0x400000) replaces CMASK with an unmodelled
+                // DCC plane, so it is treated as a denial here.
+                DescriptionPath::D3d12 => misc & 0x0030_0000 != 0 || misc & 0x0040_0000 != 0,
+            };
+            if !denied {
+                let slice = align(u64::from(desc.width), 1024) * align(hpad, 512) / 128;
+                let size = align(slice * slices, 4_096);
+                let offset = texture.size.next_multiple_of(4_096);
+                texture.metadata.push(MetadataPlane {
+                    usage: 2,
+                    size,
+                    offset,
+                    alignment: 4_096,
+                    slice_size: slice,
+                });
+                texture.alignment = texture.alignment.max(4_096);
+                texture.size = offset + size;
+            }
+        }
+        Ok(texture)
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+
+    /// The D2 oracle round's two model fixes (design 197): a linear-mode render
+    /// target's CMASK lifts the whole resource's alignment from the data
+    /// planes' 256 to the metadata's 4,096, and the reserved 64 KiB layout
+    /// with a depth bind is accepted as the Z-order 64 KiB mode (case n012).
+    #[test]
+    fn metadata_alignment_and_reserved_depth_layouts_match_the_oracle() {
+        let rt = Texture::new_described(
+            &TextureDesc {
+                dimension: Dimension::Tex2d,
+                width: 1024,
+                height: 1024,
+                depth_or_array: 1,
+                mips: 1,
+                format: 28,
+                samples: 1,
+                swizzle: Swizzle::LINEAR,
+            },
+            ALLOW_RENDER_TARGET,
+            0,
+            DescriptionPath::D3d12,
+        )
+        .unwrap();
+        assert_eq!(rt.metadata.len(), 1, "a linear-mode render target keeps its CMASK");
+        assert_eq!(rt.metadata[0].alignment, 4_096);
+        assert_eq!(rt.alignment, 4_096, "the CMASK alignment lifts the 256-byte data alignment");
+        // The oracle's both-bind row (h078): a depth format with render-target and depth/stencil
+        // bits takes the colour class - CMASK, data plane 4,194,304, total 4,202,496.
+        let both = Texture::new_described(
+            &TextureDesc {
+                dimension: Dimension::Tex2d,
+                width: 1024,
+                height: 1024,
+                depth_or_array: 1,
+                mips: 1,
+                format: 40,
+                samples: 1,
+                swizzle: Swizzle::SW_64KB_Z_X,
+            },
+            ALLOW_RENDER_TARGET | ALLOW_DEPTH_STENCIL,
+            0,
+            DescriptionPath::D3d12,
+        )
+        .unwrap();
+        assert_eq!((both.size, both.alignment), (4_202_496, 65_536));
+        assert_eq!(both.metadata.len(), 1);
+        assert_eq!((both.metadata[0].usage, both.metadata[0].size, both.metadata[0].offset), (2, 8_192, 4_194_304));
+        assert_eq!(layout_swizzle(Dimension::Tex2d, LAYOUT_64KB_UNDEFINED, ALLOW_DEPTH_STENCIL), Some(Swizzle::SW_64KB_Z_X));
+        assert_eq!(layout_swizzle(Dimension::Tex2d, LAYOUT_64KB_STANDARD, ALLOW_DEPTH_STENCIL), None, "unmeasured, still refused");
+        assert_eq!(layout_swizzle(Dimension::Tex2d, LAYOUT_64KB_UNDEFINED, 0), Some(Swizzle::SW_64KB_S));
+    }
+
+    /// The console's compression-metadata planes (HTILE and CMASK), from
+    /// docs/research/d2-metadata-oracle.md sections 2.1-2.7: the four
+    /// measured anchors with their exact totals, offsets and plane records,
+    /// a neighbour table for the size rules, arrays, and the negative and
+    /// suppression rows. Sizes in bytes.
+    #[test]
+    fn metadata_planes_match_the_official_rows() {
+        let texture = |width: u32, height: u32, format: u32, mips: u32, array: u32, swizzle: Swizzle, bind: u32, misc: u32, path: DescriptionPath| {
+            Texture::new_described(
+                &TextureDesc {
+                    dimension: Dimension::Tex2d,
+                    width,
+                    height,
+                    depth_or_array: array,
+                    mips,
+                    format,
+                    samples: 1,
+                    swizzle,
+                },
+                bind,
+                misc,
+                path,
+            )
+            .unwrap()
+        };
+        let d3d12 = DescriptionPath::D3d12;
+        // D32 1024^2 depth, 1 mip, 64 KiB Z-order mode: HTILE 65,536 first, data at 65,536.
+        let d32 = texture(1024, 1024, 40, 1, 1, Swizzle::SW_64KB_Z_X, ALLOW_DEPTH_STENCIL, 0, d3d12);
+        assert_eq!((d32.size, d32.alignment), (4_259_840, 65_536));
+        assert_eq!(d32.metadata.len(), 1);
+        assert_eq!((d32.metadata[0].usage, d32.metadata[0].size, d32.metadata[0].offset, d32.metadata[0].alignment), (4, 65_536, 0, 16_384));
+        assert_eq!(d32.planes[0].offset, 65_536, "the data follows the HTILE");
+        assert_eq!(texture(1024, 1024, 40, 2, 1, Swizzle::SW_64KB_Z_X, ALLOW_DEPTH_STENCIL, 0, d3d12).metadata.len(), 0, "mips 2");
+        assert_eq!(texture(1024, 1024, 40, 1, 1, Swizzle::SW_64KB_Z_X, 0, 0, d3d12).metadata.len(), 0, "no bind");
+        // D24S8 1024^2: HTILE then the depth and stencil planes.
+        let d24 = texture(1024, 1024, 45, 1, 1, Swizzle::SW_64KB_Z_X, ALLOW_DEPTH_STENCIL, 0, d3d12);
+        assert_eq!((d24.size, d24.metadata[0].usage), (5_308_416, 4));
+        assert_eq!(d24.planes[0].offset, 65_536);
+        // D16 512^2: the HTILE is 16,384 and the data starts at 65,536.
+        let d16 = texture(512, 512, 55, 1, 1, Swizzle::SW_64KB_Z_X, ALLOW_DEPTH_STENCIL, 0, d3d12);
+        assert_eq!((d16.size, d16.metadata[0].size), (589_824, 16_384));
+        assert_eq!(d16.planes[0].offset, 65_536);
+        // The HTILE size rule at the measured neighbours (D32, 1 mip, 1 sample).
+        for (width, height, htile) in [
+            (640u32, 360u32, 32_768u64),
+            (768, 768, 65_536),
+            (1280, 720, 98_304),
+            (1366, 768, 98_304),
+            (1600, 900, 131_072),
+            (1920, 540, 131_072),
+            (1920, 1080, 196_608),
+            (2560, 1440, 245_760),
+            (3840, 2160, 655_360),
+            (4096, 4096, 1_048_576),
+            (1024, 513, 65_536),
+            (1024, 1153, 98_304),
+            (1025, 512, 49_152),
+            (1537, 512, 65_536),
+        ] {
+            let t = texture(width, height, 40, 1, 1, Swizzle::SW_64KB_Z_X, ALLOW_DEPTH_STENCIL, 0, d3d12);
+            assert_eq!(t.metadata[0].size, htile, "{width}x{height}");
+        }
+        // Arrays scale per slice (D32 1024^2 array 2 -> 131,072, total 8,519,680).
+        let array = texture(1024, 1024, 40, 1, 2, Swizzle::SW_64KB_Z_X, ALLOW_DEPTH_STENCIL, 0, d3d12);
+        assert_eq!((array.metadata[0].size, array.size), (131_072, 8_519_680));
+        // RGBA8 1024^2 render target, 1 mip, 64 KiB R-order mode: data then CMASK.
+        let rt = texture(1024, 1024, 28, 1, 1, Swizzle::SW_64KB_R_X, ALLOW_RENDER_TARGET, 0, d3d12);
+        assert_eq!((rt.size, rt.alignment), (4_202_496, 65_536));
+        assert_eq!((rt.metadata[0].usage, rt.metadata[0].size, rt.metadata[0].offset, rt.metadata[0].alignment, rt.metadata[0].slice_size), (2, 8_192, 4_194_304, 4_096, 8_192));
+        // The CMASK size rule at the measured neighbours.
+        for (width, height, cmask) in [
+            (640u32, 360u32, 4_096u64),
+            (1024, 1024, 8_192),
+            (1280, 720, 16_384),
+            (1920, 1080, 24_576),
+            (2560, 1440, 36_864),
+            (3840, 2160, 81_920),
+            (4096, 4096, 131_072),
+            (1025, 512, 8_192),
+            (2049, 512, 12_288),
+        ] {
+            let t = texture(width, height, 28, 1, 1, Swizzle::SW_64KB_R_X, ALLOW_RENDER_TARGET, 0, d3d12);
+            assert_eq!(t.metadata[0].size, cmask, "{width}x{height}");
+        }
+        // Colour targets outside the class: BC7, a 16-byte format at one sample, the
+        // suppression rows (classic and D3D12 truth tables differ).
+        assert_eq!(
+            texture(1024, 1024, 98, 1, 1, Swizzle::SW_64KB_R_X, ALLOW_RENDER_TARGET, 0, d3d12).metadata.len(),
+            0,
+            "block-compressed"
+        );
+        assert_eq!(
+            texture(1024, 1024, 2, 1, 1, Swizzle::SW_64KB_R_X, ALLOW_RENDER_TARGET, 0, d3d12).metadata.len(),
+            0,
+            "16-byte target at one sample"
+        );
+        let classic = DescriptionPath::Classic;
+        assert_eq!(texture(1024, 1024, 40, 1, 1, Swizzle::SW_64KB_Z_X, ALLOW_DEPTH_STENCIL, 0x0010_0000, classic).metadata.len(), 0, "classic HTILE denial");
+        assert_eq!(texture(1024, 1024, 40, 1, 1, Swizzle::SW_64KB_Z_X, ALLOW_DEPTH_STENCIL, 0x8000_0000, classic).metadata[0].usage, 4, "classic does not deny on the D3D12 bit");
+        assert_eq!(texture(1024, 1024, 40, 1, 1, Swizzle::SW_64KB_Z_X, ALLOW_DEPTH_STENCIL, 0x8000_0000, d3d12).metadata.len(), 0, "D3D12 HTILE denial");
+        assert_eq!(texture(1024, 1024, 28, 1, 1, Swizzle::SW_64KB_R_X, ALLOW_RENDER_TARGET, 0x0008_0000, classic).metadata.len(), 0, "classic CMASK denial");
+        assert_eq!(texture(1024, 1024, 28, 1, 1, Swizzle::SW_64KB_R_X, ALLOW_RENDER_TARGET, 0x0010_0000, d3d12).metadata.len(), 0, "D3D12 CMASK denial");
+        assert_eq!(texture(1024, 1024, 28, 1, 1, Swizzle::SW_64KB_R_X, ALLOW_RENDER_TARGET, 0x8000_0000, d3d12).metadata[0].usage, 2, "D3D12 CMASK is not denied by the top bit");
+    }
 
     /// Every XOR mode, on both consoles: elements tiled by `tile` sit where
     /// `offset` says, and `detile` gives the rows back, for arrays, thick
@@ -1708,29 +2015,41 @@ mod tests {
         }
     }
 
+    /// `XGSuggestSwizzleMode`'s rules: the GDK analysis document's section 5.2
+    /// official table plus the G4a grid rows f01-f18, values in layout
+    /// encoding (`0x100 | mode`). The last rows are the measured D7 gaps
+    /// (docs/research/xg-oracle-grid-results.md §2.10).
     #[test]
-    /// `XGSuggestSwizzleMode`'s rules, as the GDK's own `xg_xs.dll` returned them for the cases
-/// recorded in the analysis document's section 5.2 table (values in layout encoding).
-#[test]
-fn suggested_swizzles_match_the_official_table() {
-    use Dimension::*;
-    let s = |d, l, f, m| suggest_swizzle(d, l, f, m).map(|x| 0x100 | x.0);
-    assert_eq!(s(Tex2d, 0, 0, false), Some(0x105), "plain 2D");
-    assert_eq!(s(Tex2d, 0, ALLOW_RENDER_TARGET, false), Some(0x11b), "render target");
-    assert_eq!(s(Tex2d, 0, ALLOW_RENDER_TARGET, true), Some(0x105), "render target, footprint");
-    assert_eq!(s(Tex2d, 0, ALLOW_DEPTH_STENCIL, false), Some(0x118), "depth");
-    assert_eq!(s(Tex2d, 0, ALLOW_DEPTH_STENCIL, true), Some(0x118), "depth, footprint");
-    assert_eq!(s(Tex2d, 0, ALLOW_UNORDERED_ACCESS, false), Some(0x11b), "UAV");
-    assert_eq!(s(Tex2d, 0, ALLOW_UNORDERED_ACCESS, true), Some(0x105), "UAV, footprint");
-    assert_eq!(s(Tex1d, 0, 0, false), Some(0x100), "1D");
-    assert_eq!(s(Tex3d, 0, 0, false), Some(0x105), "3D");
-    assert_eq!(s(Tex2d, LAYOUT_64KB_UNDEFINED, 0, false), Some(0x10a), "reserved");
-    assert_eq!(s(Tex2d, LAYOUT_64KB_UNDEFINED, ALLOW_RENDER_TARGET, true), Some(0x10a), "reserved RT");
-    assert_eq!(s(Tex2d, LAYOUT_64KB_STANDARD, 0, false), Some(0x109), "standard 64 KiB");
-    // A depth texture with the reserved layout has no documented suggestion.
-    assert_eq!(s(Tex2d, LAYOUT_64KB_UNDEFINED, ALLOW_DEPTH_STENCIL, false), None);
-}
-fn layout_fields_name_their_modes() {
+    fn suggested_swizzles_match_the_official_table() {
+        use Dimension::*;
+        let s = |d, l, f, m| suggest_swizzle(d, l, f, m).map(|x| 0x100 | x.0);
+        assert_eq!(s(Tex2d, 0, 0, false), Some(0x105), "plain 2D");
+        assert_eq!(s(Tex2d, 0, ALLOW_RENDER_TARGET, false), Some(0x11b), "render target");
+        assert_eq!(s(Tex2d, 0, ALLOW_RENDER_TARGET, true), Some(0x105), "render target, footprint");
+        assert_eq!(s(Tex2d, 0, ALLOW_DEPTH_STENCIL, false), Some(0x118), "depth");
+        assert_eq!(s(Tex2d, 0, ALLOW_DEPTH_STENCIL, true), Some(0x118), "depth, footprint");
+        assert_eq!(s(Tex2d, 0, ALLOW_UNORDERED_ACCESS, false), Some(0x11b), "UAV");
+        assert_eq!(s(Tex2d, 0, ALLOW_UNORDERED_ACCESS, true), Some(0x105), "UAV, footprint");
+        assert_eq!(s(Tex1d, 0, 0, false), Some(0x100), "1D");
+        assert_eq!(s(Tex3d, 0, 0, false), Some(0x105), "3D");
+        assert_eq!(s(Tex2d, LAYOUT_64KB_UNDEFINED, 0, false), Some(0x10a), "reserved");
+        assert_eq!(s(Tex2d, LAYOUT_64KB_UNDEFINED, ALLOW_RENDER_TARGET, true), Some(0x10a), "reserved RT");
+        // The standard 64 KiB layout is suggested as the standard 4 KiB mode (f12/f18).
+        assert_eq!(s(Tex2d, LAYOUT_64KB_STANDARD, 0, false), Some(0x105), "standard 64 KiB");
+        assert_eq!(s(Tex2d, LAYOUT_64KB_STANDARD, 0, true), Some(0x105), "standard 64 KiB, footprint");
+        // A depth/stencil texture with the reserved layout takes the Z-order mode (f16/f17).
+        assert_eq!(s(Tex2d, LAYOUT_64KB_UNDEFINED, ALLOW_DEPTH_STENCIL, false), Some(0x118), "reserved depth");
+        assert_eq!(s(Tex2d, LAYOUT_64KB_UNDEFINED, ALLOW_DEPTH_STENCIL, true), Some(0x118), "reserved depth, footprint");
+        // The two combinations the grid did not measure stay refused.
+        assert_eq!(s(Tex2d, LAYOUT_64KB_STANDARD, ALLOW_DEPTH_STENCIL, false), None);
+        assert_eq!(s(Tex1d, LAYOUT_64KB_UNDEFINED, 0, false), None);
+    }
+
+    /// The layout field's own rules (`XG_RESOURCE_DESC.layout`): reserved and
+    /// standard 64 KiB resources are laid out in the standard 64 KiB mode; a
+    /// layout holding a mode names that mode.
+    #[test]
+    fn layout_fields_name_their_modes() {
         let s = |d, l, f| layout_swizzle(d, l, f);
         assert_eq!(s(Dimension::Tex2d, 0, 0), Some(Swizzle::SW_4KB_S));
         assert_eq!(s(Dimension::Tex2d, 0, ALLOW_RENDER_TARGET), Some(Swizzle::SW_64KB_R_X));
@@ -1740,9 +2059,12 @@ fn layout_fields_name_their_modes() {
         for layout in [LAYOUT_64KB_UNDEFINED, LAYOUT_64KB_STANDARD] {
             assert_eq!(s(Dimension::Tex2d, layout, 0), Some(Swizzle::SW_64KB_S));
             assert_eq!(s(Dimension::Tex3d, layout, ALLOW_RENDER_TARGET), Some(Swizzle::SW_64KB_S));
-            assert_eq!(s(Dimension::Tex2d, layout, ALLOW_DEPTH_STENCIL), None);
             assert_eq!(s(Dimension::Tex1d, layout, 0), None);
         }
+        // The D2 oracle's n012 case measures a reserved 64 KiB layout with a depth bind laid
+        // out in the Z-order 64 KiB mode; the standard layout with a depth bind is unmeasured.
+        assert_eq!(s(Dimension::Tex2d, LAYOUT_64KB_UNDEFINED, ALLOW_DEPTH_STENCIL), Some(Swizzle::SW_64KB_Z_X));
+        assert_eq!(s(Dimension::Tex2d, LAYOUT_64KB_STANDARD, ALLOW_DEPTH_STENCIL), None);
         assert_eq!(s(Dimension::Tex2d, 0x11a, 0), Some(Swizzle::SW_64KB_D_X));
         assert_eq!(s(Dimension::Tex2d, 4, 0), None);
     }
@@ -2648,5 +2970,256 @@ fn layout_fields_name_their_modes() {
         }
         let xor = Layout::new(&desc(64, 64, 1, 4, Swizzle::SW_64KB_S_X)).unwrap();
         assert_eq!(xor.detile_params(0, 0), None);
+    }
+
+    /// The official size/alignment rows (the GDK analysis document's section
+    /// 5.2, reproduced 12/12 by the G4a oracle run: docs/research/
+    /// xg-oracle-grid-results.md §2.1), re-derived from the layout arithmetic
+    /// rather than quoted from a dump. Derivation: bytes per element and the
+    /// 4x4 block from the format; a tiled mip pads to whole 64 KiB / 4 KiB
+    /// blocks (e.g. RGBA8 in 64 KiB blocks: 128x128 elements), mip sizes follow
+    /// the block grid, the mip tail sits first in one block, then the larger
+    /// mips; the totals are the sums of those mip sizes.
+    #[test]
+    fn layouts_match_the_official_rows() {
+        let texture = |width: u32, height: u32, array: u32, mips: u32, format: u32, swizzle: u32| {
+            Texture::new(&TextureDesc {
+                dimension: Dimension::Tex2d,
+                width,
+                height,
+                depth_or_array: array,
+                mips,
+                format,
+                samples: 1,
+                swizzle: Swizzle(swizzle),
+            })
+            .unwrap()
+        };
+        // (format, width, height, array, mips, swizzle, size, alignment)
+        let cases = [
+            // 1080 rows pad to 1152; RGBA8 64 KiB tiled: 193 blocks.
+            (28, 1920, 1080, 1, 11, 25, 12_648_448, 65_536), // a01
+            // The same texture in 4 KiB blocks: 2743 of them.
+            (28, 1920, 1080, 1, 11, 5, 11_235_328, 4_096), // a02
+            (98, 1920, 1080, 1, 11, 25, 3_801_088, 65_536), // a03
+            (98, 1920, 1080, 1, 11, 5, 2_879_488, 4_096), // a04
+            (71, 1920, 1080, 1, 11, 25, 1_900_544, 65_536), // a05
+            (71, 1920, 1080, 1, 11, 5, 1_458_176, 4_096), // a06
+            (40, 1920, 1080, 1, 11, 25, 12_648_448, 65_536), // a07
+            (40, 1920, 1080, 1, 11, 5, 11_235_328, 4_096), // a08
+            // 512x512, 10 mips, six array slices: 22 blocks per slice.
+            (28, 512, 512, 6, 10, 25, 8_650_752, 65_536), // a09
+            // BC7 1024x1024: 16 + 4 + 1 + 1 (the tail) blocks.
+            (98, 1024, 1024, 1, 11, 25, 1_441_792, 65_536), // a10
+            (98, 1024, 1024, 1, 11, 5, 1_400_832, 4_096), // a11
+            (28, 64, 64, 1, 1, 27, 65_536, 65_536), // a12
+        ];
+        for (format, width, height, array, mips, swizzle, size, alignment) in cases {
+            let t = texture(width, height, array, mips, format, swizzle);
+            assert_eq!(
+                (t.size, t.alignment),
+                (size, alignment),
+                "format {format} {width}x{height} array {array} mips {mips} mode {swizzle:#x}"
+            );
+        }
+    }
+
+    /// The per-mip tables the G4a oracle run reproduced for the two recorded
+    /// 64 KiB tiled cases (docs/research/xg-oracle-grid-results.md §2.2), from
+    /// `Layout::tiled`'s own rules: block dimensions, the mip-tail threshold
+    /// (GetMipTailDim / GetMaxNumMipsInTail), the tail offset ladder (16 << m
+    /// for m > 6, else m << 8) and the tail position's x/y bits.
+    ///
+    /// Expected rows are (offset, size, pitch in elements, rows, tail x, tail y);
+    /// a tail mip's offset is its offset inside the tail block.
+    #[test]
+    fn tiled_mip_offsets_match_the_official_arithmetic() {
+        let check = |desc: Desc, rows: [(u64, u64, u32, u32, u32, u32); 11], size: u64, first_tail: u32| {
+            let l = Layout::new(&desc).unwrap();
+            assert_eq!((l.size, l.alignment, l.first_tail_mip), (size, 65_536, first_tail));
+            for (mip, &(offset, bytes, pitch, row, tx, ty)) in rows.iter().enumerate() {
+                let m = l.mips[mip];
+                let at = m.tail.map_or(m.offset, |t| u64::from(t.offset));
+                let (x, y) = m.tail.map_or((0, 0), |t| (t.x, t.y));
+                assert_eq!(
+                    (at, u64::from(m.pitch) * u64::from(m.rows) * u64::from(desc.element_bytes)),
+                    (offset, bytes),
+                    "mip {mip}: offset/size"
+                );
+                assert_eq!((m.pitch, m.rows, x, y), (pitch, row, tx, ty), "mip {mip}: pitch/rows/tail");
+            }
+        };
+        // BC7 1024x1024, 11 mips, 64KB_S_X: 64x64-element blocks, 3 standard mips.
+        check(
+            Desc {
+                dimension: Dimension::Tex2d,
+                width: 1024,
+                height: 1024,
+                depth: 1,
+                mips: 11,
+                element_bytes: 16,
+                block: 4,
+                samples: 1,
+                swizzle: Swizzle::SW_64KB_S_X,
+            },
+            [
+                (393_216, 1_048_576, 256, 256, 0, 0),
+                (131_072, 262_144, 128, 128, 0, 0),
+                (65_536, 65_536, 64, 64, 0, 0),
+                (32_768, 32_768, 32, 64, 32, 0),
+                (16_384, 8_192, 16, 32, 0, 32),
+                (8_192, 2_048, 8, 16, 16, 0),
+                (4_096, 512, 4, 8, 0, 16),
+                (2_048, 256, 4, 4, 8, 0),
+                (1_536, 256, 4, 4, 4, 8),
+                (1_280, 256, 4, 4, 0, 12),
+                (1_024, 256, 4, 4, 0, 8),
+            ],
+            1_441_792,
+            3,
+        );
+        // RGBA8 1920x1080, 11 mips, 64KB_S_X: 128x128-element blocks, 5 standard mips.
+        check(
+            Desc {
+                dimension: Dimension::Tex2d,
+                width: 1920,
+                height: 1080,
+                depth: 1,
+                mips: 11,
+                element_bytes: 4,
+                block: 1,
+                samples: 1,
+                swizzle: Swizzle::SW_64KB_S_X,
+            },
+            [
+                (3_801_088, 8_847_360, 1920, 1152, 0, 0),
+                (1_179_648, 2_621_440, 1024, 640, 0, 0),
+                (393_216, 786_432, 512, 384, 0, 0),
+                (131_072, 262_144, 256, 256, 0, 0),
+                (65_536, 65_536, 128, 128, 0, 0),
+                (32_768, 32_768, 64, 128, 64, 0),
+                (16_384, 8_192, 32, 64, 0, 64),
+                (8_192, 2_048, 16, 32, 32, 0),
+                (4_096, 512, 8, 16, 0, 32),
+                (2_048, 256, 8, 8, 16, 0),
+                (1_536, 256, 8, 8, 8, 16),
+            ],
+            12_648_448,
+            5,
+        );
+    }
+
+    /// The linear mip ladder the G4a oracle run reproduced (record §2.2): the
+    /// smallest mip first, rows packed to 256 bytes, padded dimensions as
+    /// `Layout::linear` computes them. Case e19 is the explicit LINEAR
+    /// 1024x1024 layout and e21 the ROW_MAJOR 1920x1080 one; both reach
+    /// `Layout::linear`.
+    #[test]
+    fn linear_layout_mip_order() {
+        let check = |desc: Desc, rows: [(u64, u64, u32, u32); 11], size: u64| {
+            let l = Layout::new(&desc).unwrap();
+            assert_eq!((l.size, l.alignment, l.first_tail_mip), (size, 256, 11));
+            for (mip, &(offset, bytes, pitch, row)) in rows.iter().enumerate() {
+                let m = l.mips[mip];
+                assert_eq!(m.offset, offset, "mip {mip}: offset");
+                assert_eq!(
+                    u64::from(m.pitch) * u64::from(m.rows) * u64::from(desc.element_bytes),
+                    bytes,
+                    "mip {mip}: size"
+                );
+                assert_eq!((m.pitch, m.rows), (pitch, row), "mip {mip}: pitch/rows");
+            }
+        };
+        check(
+            Desc {
+                dimension: Dimension::Tex2d,
+                width: 1024,
+                height: 1024,
+                depth: 1,
+                mips: 11,
+                element_bytes: 4,
+                block: 1,
+                samples: 1,
+                swizzle: Swizzle::LINEAR,
+            },
+            [
+                (1_408_768, 4_194_304, 1024, 1024),
+                (360_192, 1_048_576, 512, 512),
+                (98_048, 262_144, 256, 256),
+                (32_512, 65_536, 128, 128),
+                (16_128, 16_384, 64, 64),
+                (7_936, 8_192, 64, 32),
+                (3_840, 4_096, 64, 16),
+                (1_792, 2_048, 64, 8),
+                (768, 1_024, 64, 4),
+                (256, 512, 64, 2),
+                (0, 256, 64, 1),
+            ],
+            5_603_072,
+        );
+        check(
+            Desc {
+                dimension: Dimension::Tex2d,
+                width: 1920,
+                height: 1080,
+                depth: 1,
+                mips: 11,
+                element_bytes: 4,
+                block: 1,
+                samples: 1,
+                swizzle: Swizzle::LINEAR,
+            },
+            [
+                (2_817_536, 8_294_400, 1920, 1080),
+                (743_936, 2_073_600, 960, 540),
+                (190_976, 552_960, 512, 270),
+                (52_736, 138_240, 256, 135),
+                (17_920, 34_816, 128, 68),
+                (9_216, 8_704, 64, 34),
+                (4_864, 4_352, 64, 17),
+                (2_560, 2_304, 64, 9),
+                (1_280, 1_280, 64, 5),
+                (512, 768, 64, 3),
+                (0, 512, 64, 2),
+            ],
+            11_111_936,
+        );
+    }
+
+    /// The two XOR address lists the oracle measured for one texture under
+    /// hardware versions 4 and 5 (record §2.8): version 4 uses the 8 pipes /
+    /// 4 packers table, version 5 the 32 / 8 one. The expected addresses come
+    /// from the repository's own pattern tables, so this pins the measured
+    /// version mapping; the library reads the version per call, while the
+    /// layer still picks the pipe configuration from the user-selected console
+    /// (D12, deliberately not fixed here).
+    #[test]
+    fn xor_addressing_matches_the_measured_version_lists() {
+        let coordinates =
+            [(0, 0), (1, 0), (0, 1), (4, 0), (0, 4), (8, 8), (16, 0), (0, 16), (32, 32), (64, 64)];
+        let version_4: [u64; 10] = [0, 4, 16, 128, 64, 768, 3_072, 1_024, 13_056, 49_152];
+        let version_5: [u64; 10] = [0, 4, 16, 128, 64, 768, 2_048, 1_024, 8_192, 52_224];
+        let desc = Desc {
+            dimension: Dimension::Tex2d,
+            width: 1024,
+            height: 1024,
+            depth: 1,
+            mips: 1,
+            element_bytes: 4,
+            block: 1,
+            samples: 1,
+            swizzle: Swizzle::SW_64KB_S_X,
+        };
+        for (config, expected) in
+            [(PipeConfig::Pipes8Packers4, version_4), (PipeConfig::Pipes32Packers8, version_5)]
+        {
+            let mut layout = Layout::new(&desc).unwrap();
+            layout.configure_xor(config);
+            let addresses: Vec<u64> = coordinates
+                .iter()
+                .map(|&(x, y)| layout.offset(0, x, y, 0).unwrap())
+                .collect();
+            assert_eq!(addresses, expected, "{config:?}");
+        }
     }
 }

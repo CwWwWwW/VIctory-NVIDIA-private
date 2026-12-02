@@ -1794,8 +1794,12 @@ extern "system" fn desc(this: This, out: *mut QueueDesc) {
 }
 
 /// The queue methods by their slot in older titles' queues (the 2020-era
-/// layout): IUnknown 3, object 4, device child 1, queue 26 (12 as on PC,
-/// then console ones).
+/// layout): IUnknown 3, object 4, device child 1, queue 26 (10 as on PC,
+/// then console ones). The 2026 console queue has 30 queue methods; minus
+/// the two GPU markers that is 28, so the 26 here is INFERRED to mean the
+/// 2020-era runtime also lacks the two last methods (`EnableLiveDebuggingX`
+/// 0x120 and `WaitX` 0x128). Record only (D6): verify from a 2020-era
+/// header before changing an older offset.
 const METHODS: [(usize, *const ()); 18] = [
     (17, clock_calibration as *const ()), // 0x88 (newer 0x98)
     (21, suspend_x as *const ()),         // 0xa8 (newer 0xb8)
@@ -1889,32 +1893,92 @@ mod tests {
         assert_eq!(std::mem::offset_of!(RetailPlane, color_space), 0x28);
     }
 
+    /// The console's `ID3D12CommandQueue` methods by slot, from the
+    /// d3d12_xs.h function-table flattening (docs/research/d3d12x-abi-calibration.md
+    /// section 2.3): test-only data, names and order only.
+    #[rustfmt::skip]
+    const CONSOLE_QUEUE_METHODS: [&str; 38] = [
+        "QueryInterface", "AddRef", "Release", "GetPrivateData",
+        "SetPrivateData", "SetPrivateDataInterface", "SetName", "GetDevice",
+        "UpdateTileMappings", "CopyTileMappings", "ExecuteCommandLists",
+        "SetMarker", "BeginEvent", "EndEvent", "InsertGpuMarker",
+        "InsertTimingMarker", "Signal", "Wait", "GetTimestampFrequency",
+        "GetClockCalibration", "PIXGpuCaptureNextFrame", "PIXGpuBeginCapture",
+        "PIXGpuEndCapture", "SuspendX", "ResumeX", "SignalX",
+        "InvalidateGraphicsTLBX", "KickoffX", "GetDesc", "CopyPageMappingsX",
+        "ClearPageMappingsX", "CopyPageMappingsBatchX", "PresentX",
+        "SetHDRToneMapperX", "Signal2X", "ExecuteCommandLists2X",
+        "EnableLiveDebuggingX", "WaitX",
+    ];
+
     /// Both queue tables reach the console's last slot: `EnableLiveDebuggingX`
     /// 0x120 and `WaitX` 0x128 fail as unwritten slots do instead of
     /// jumping through what follows the table. The methods we answer sit
-    /// where the console's `ID3D12CommandQueue` puts them in the
-    /// newer layout.
+    /// where the console's `ID3D12CommandQueue` puts them in the newer
+    /// layout (38 slots); each is named here by the console's name for it.
     #[test]
     fn queue_tables_cover_every_console_slot() {
-        // The newer table answers `WaitX` at 0x128 (`wait_x`).
-        for (table, offsets) in [(&FUNCTIONS, &[0x120, 0x128][..]), (&NEWER_FUNCTIONS, &[0x120][..])] {
-            for &offset in offsets {
-                // SAFETY: an unwritten slot holds `object::missing`, which
-                // takes no arguments.
-                let f: extern "system" fn() -> HRESULT =
-                    unsafe { std::mem::transmute(table.0[offset / 8]) };
-                assert_eq!(f(), object::E_NOTIMPL, "{offset:#x}");
-            }
-        }
+        assert_eq!(CONSOLE_QUEUE_METHODS.len(), object::console_slots::QUEUE);
         let at = |offset: usize| NEWER_FUNCTIONS.0[offset / 8];
+        // The 15 slots the console has and the newer table leaves
+        // unanswered: each fails as an unwritten slot does.
+        #[rustfmt::skip]
+        let unanswered = [
+            (0x28, "SetPrivateDataInterface"),
+            (0x40, "UpdateTileMappings"),
+            (0x48, "CopyTileMappings"),
+            (0x70, "InsertGpuMarker"),
+            (0x78, "InsertTimingMarker"),
+            (0xa0, "PIXGpuCaptureNextFrame"),
+            (0xa8, "PIXGpuBeginCapture"),
+            (0xb0, "PIXGpuEndCapture"),
+            (0xc8, "SignalX"),
+            (0xd0, "InvalidateGraphicsTLBX"),
+            (0xd8, "KickoffX"),
+            (0xe8, "CopyPageMappingsX"),
+            (0xf0, "ClearPageMappingsX"),
+            (0x108, "SetHDRToneMapperX"),
+            (0x120, "EnableLiveDebuggingX"),
+        ];
+        for (offset, name) in unanswered {
+            assert_eq!(CONSOLE_QUEUE_METHODS[offset / 8], name, "{name} at {offset:#x}");
+            // SAFETY: an unwritten slot holds `object::missing`, which
+            // takes no arguments.
+            let f: extern "system" fn() -> HRESULT =
+                unsafe { std::mem::transmute(at(offset)) };
+            assert_eq!(f(), object::E_NOTIMPL, "{name} at {offset:#x}");
+        }
+        // The older layout has 34 slots (the 2020-era inference): both
+        // 0x120 and 0x128 are beyond it and fail the same way.
+        for &offset in &[0x120, 0x128] {
+            // SAFETY: an unwritten slot holds `object::missing`.
+            let f: extern "system" fn() -> HRESULT =
+                unsafe { std::mem::transmute(FUNCTIONS.0[offset / 8]) };
+            assert_eq!(f(), object::E_NOTIMPL, "{offset:#x}");
+        }
+        // All 23 slots the newer table answers: the object methods every
+        // D3D12 table shares and the queue methods it fills; the pointer at
+        // each console offset is the method the console puts there, by name.
+        let base = object::d3d12_object(object::missing_table::<QUEUE, 46>());
         #[rustfmt::skip]
         let slots = [
+            (0x00, query as *const (), "QueryInterface"),
             (0x08, object::add_ref as *const (), "AddRef"),
             (0x10, release as *const (), "Release"),
+            (0x18, base[3], "GetPrivateData"),
+            (0x20, base[4], "SetPrivateData"),
+            (0x30, base[6], "SetName"),
+            (0x38, object::parent_device as *const (), "GetDevice"),
             (0x50, execute as *const (), "ExecuteCommandLists"),
+            (0x58, marker as *const (), "SetMarker"),
+            (0x60, marker as *const (), "BeginEvent"),
+            (0x68, marker as *const (), "EndEvent"),
             (0x80, signal as *const (), "Signal"),
             (0x88, wait as *const (), "Wait"),
             (0x90, timestamp_frequency as *const (), "GetTimestampFrequency"),
+            (0x98, clock_calibration as *const (), "GetClockCalibration"),
+            (0xb8, suspend_x as *const (), "SuspendX"),
+            (0xc0, resume_x as *const (), "ResumeX"),
             (0xe0, desc as *const (), "GetDesc"),
             (0xf8, copy_page_mappings as *const (), "CopyPageMappingsBatchX"),
             (0x100, present as *const (), "PresentX"),
@@ -1924,6 +1988,41 @@ mod tests {
         ];
         for (offset, method, name) in slots {
             assert_eq!(at(offset), method, "{name} at {offset:#x}");
+            assert_eq!(CONSOLE_QUEUE_METHODS[offset / 8], name, "{name} at {offset:#x}");
+        }
+        // Signal moved from 0x70 to 0x80 when the two GPU markers were put
+        // in front of it; the two markers are the slots left unanswered
+        // there.
+        assert_eq!(CONSOLE_QUEUE_METHODS[0x70 / 8], "InsertGpuMarker");
+        assert_eq!(CONSOLE_QUEUE_METHODS[0x78 / 8], "InsertTimingMarker");
+        assert_eq!(CONSOLE_QUEUE_METHODS[0x80 / 8], "Signal");
+    }
+
+    /// The older queue layout is the newer one with the two GPU-marker
+    /// methods removed: every older fill up to 13 keeps its slot, and
+    /// every one from 14 (Signal) on sits two slots earlier.
+    #[test]
+    fn older_queue_layout_is_the_newer_layout_minus_two_gpu_markers() {
+        for &(old, method) in &METHODS {
+            let new = if old >= 14 { old + 2 } else { old };
+            assert_eq!(newer_slot(old), new, "slot {old}");
+            assert_eq!(FUNCTIONS.0[old], method, "older slot {old}");
+            assert_eq!(NEWER_FUNCTIONS.0[new], method, "newer slot {new}");
+        }
+        // The two inserted methods are InsertGpuMarker 0x70 and
+        // InsertTimingMarker 0x78, unanswered, so the older table answers
+        // Signal at 0x70 and Wait at 0x78 where the newer one does not.
+        assert_eq!(FUNCTIONS.0[0x70 / 8], signal as *const ());
+        assert_eq!(FUNCTIONS.0[0x78 / 8], wait as *const ());
+        assert_eq!(NEWER_FUNCTIONS.0[0x80 / 8], signal as *const ());
+        assert_eq!(NEWER_FUNCTIONS.0[0x88 / 8], wait as *const ());
+        for &offset in &[0x70, 0x78] {
+            assert_ne!(NEWER_FUNCTIONS.0[offset / 8], signal as *const ());
+            assert_ne!(NEWER_FUNCTIONS.0[offset / 8], wait as *const ());
+            // SAFETY: both newer slots are the unanswered GPU markers.
+            let f: extern "system" fn() -> HRESULT =
+                unsafe { std::mem::transmute(NEWER_FUNCTIONS.0[offset / 8]) };
+            assert_eq!(f(), object::E_NOTIMPL, "{offset:#x}");
         }
     }
 

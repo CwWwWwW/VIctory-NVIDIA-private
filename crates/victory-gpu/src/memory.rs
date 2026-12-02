@@ -182,6 +182,9 @@ struct Memory {
     faults: (ID3D12Resource, *mut u32, u64),
     /// Copy `n` is `copies[n - 1]`.
     copies: Vec<Arc<Shadow>>,
+    /// Whether the arenas keep one host-visible buffer each (`VICTORY_ARENA_ONE`, stage S4.1):
+    /// the CPU side is the buffer's mapping, with no low reservation and no send.
+    one: bool,
     /// Places of title buffers' copies among `copies`.
     numbers: HashMap<usize, usize>,
     /// Arenas: place in `copies`, address.
@@ -393,12 +396,22 @@ pub(crate) struct Ready {
 impl Memory {
     fn new() -> Option<Memory> {
         let host = host()?;
+        let one = crate::shadow::arena_one();
         let bytes = u64::from(MEMORY_PAGES) * 8;
-        // Zeroed, and watched for writes as the title's memory is.
-        let entries = crate::upload::reserve(bytes as usize)?;
-        let directory = crate::shadow::by_address(entries as u64, bytes)?;
-        // Ours alone to write ([`fill`]): its writes are told, not asked for.
-        crate::watch::own(entries, bytes as usize);
+        // The directory is an arena of its own: in the one-buffer path one host-visible buffer
+        // whose mapping the CPU writes ([`fill`]); on the two-sided path the low reservation the
+        // CPU writes beside a dense CPU side and a card side.
+        let (entries, directory) = if one {
+            let directory = crate::shadow::by_address(0, bytes)?;
+            (directory.data().cast::<u32>(), directory)
+        } else {
+            // Zeroed, and watched for writes as the title's memory is.
+            let entries = crate::upload::reserve(bytes as usize)?;
+            let directory = crate::shadow::by_address(entries as u64, bytes)?;
+            // Ours alone to write ([`fill`]): its writes are told, not asked for.
+            crate::watch::own(entries, bytes as usize);
+            (entries as *mut u32, directory)
+        };
         crate::host::name(&directory.buffer, || "title memory by address: directory".into());
         let (faults, data) = host.shared_buffer(u64::from(MEMORY_FAULTS) * 4)?;
         crate::host::name(&faults, || "title memory by address: faults".into());
@@ -411,6 +424,7 @@ impl Memory {
             directory: (entries as *mut u32, directory),
             faults: (faults, data.cast::<u32>(), gpu),
             copies: Vec::new(),
+            one,
             numbers: HashMap::new(),
             arenas: Vec::new(),
             pages: HashMap::new(),
@@ -531,9 +545,18 @@ impl Memory {
             return true;
         }
         // Small title buffers in it: what the builder stores in them comes
-        // back, so title memory itself.
+        // back, so title memory itself. A title page window keeps its title
+        // addresses whichever arena mode holds the arenas: the one-buffer
+        // arena's copy has no card side, no send and no fetch, so building
+        // the window through it dropped the refreshes and the write
+        // declarations (round-152 F1 of `docs/research/s4-residual-audit.md`).
         if self.windows < WINDOWS && crate::shadow::small_buffer_in(start, PAGE, BACK) {
-            if let Some(shadow) = crate::shadow::by_address(start, PAGE)
+            let made = if crate::shadow::arena_one() {
+                crate::shadow::window_page(start, PAGE)
+            } else {
+                crate::shadow::by_address(start, PAGE)
+            };
+            if let Some(shadow) = made
                 && let Some(n) = self.number(shadow)
             {
                 self.windows += 1;
@@ -593,21 +616,46 @@ impl Memory {
                 );
             }
         };
-        let Some(at) = crate::upload::reserve(ARENA as usize) else {
-            failed(0);
-            return false;
-        };
-        // Written here alone ([`Memory::bring`], [`Memory::take`]), and every
-        // write told: the kernel is not asked about 64 MiB for each list
-        // that brings the arenas up to date.
-        crate::watch::own(at, ARENA as usize);
-        let Some(n) = crate::shadow::by_address(at as u64, ARENA).and_then(|s| self.number(s)) else {
-            failed(1);
-            crate::watch::disown(at);
-            // SAFETY: the reservation just made, which nothing else knows of.
-            unsafe {
-                windows_sys::Win32::System::Memory::VirtualFree(at as *mut _, 0, windows_sys::Win32::System::Memory::MEM_RELEASE)
+        // One host-visible buffer per arena in the one-buffer path: the low reservation, the
+        // write watching and the disowning below are the two-sided path's. The arena's `at` is
+        // where its CPU side is written either way: the reserved range's first byte, or the
+        // buffer's mapping.
+        let (at, shadow) = if self.one {
+            let Some(shadow) = crate::shadow::by_address(0, ARENA) else {
+                failed(1);
+                return false;
             };
+            (shadow.data() as usize, shadow)
+        } else {
+            let Some(at) = crate::upload::reserve(ARENA as usize) else {
+                failed(0);
+                return false;
+            };
+            // Written here alone ([`Memory::bring`], [`Memory::take`]), and every
+            // write told: the kernel is not asked about 64 MiB for each list
+            // that brings the arenas up to date.
+            crate::watch::own(at, ARENA as usize);
+            let Some(shadow) = crate::shadow::by_address(at as u64, ARENA) else {
+                failed(1);
+                crate::watch::disown(at);
+                // SAFETY: the reservation just made, which nothing else knows of.
+                unsafe {
+                    windows_sys::Win32::System::Memory::VirtualFree(at as *mut _, 0, windows_sys::Win32::System::Memory::MEM_RELEASE)
+                };
+                return false;
+            };
+            (at, shadow)
+        };
+        let Some(n) = self.number(shadow) else {
+            if !self.one {
+                // The reserved range goes back as before; the one buffer goes with its shadow.
+                crate::watch::disown(at);
+                // SAFETY: the reservation made above, which nothing else knows of.
+                unsafe {
+                    windows_sys::Win32::System::Memory::VirtualFree(at as *mut _, 0, windows_sys::Win32::System::Memory::MEM_RELEASE)
+                };
+            }
+            failed(1);
             return false;
         };
         self.arenas.push((n, at));
@@ -620,7 +668,16 @@ impl Memory {
     fn hold(&mut self, page: u64, at: usize, copy: usize) {
         self.pages.insert(page, Held { at, copy, taken: 0, looked: u64::MAX, born: self.frame, owners: 0, theirs: false });
         self.order.push(page);
-        fill(self.entry(page), copy, at as u64 - self.copies[copy].span().0);
+        let base = self.arena_base(copy);
+        fill(self.entry(page), copy, (at - base) as u64);
+    }
+
+    /// The first byte of the CPU's side of arena `copy`: the two-sided path's low reservation, or
+    /// the one buffer's mapping. A page's directory offset is its place in the arena minus this
+    /// (the arena's shadow `span().0` is that first byte on the two-sided path, and the buffer's
+    /// GPU virtual address in the one-buffer path).
+    fn arena_base(&self, copy: usize) -> usize {
+        self.arenas.iter().find_map(|&(c, base)| (c == copy).then_some(base)).expect("an arena's copy has a base")
     }
 
     /// Give `page`'s arena place back and clear its directory entry.
@@ -641,7 +698,9 @@ impl Memory {
             held.owners = held.owners.saturating_sub(1);
             if held.owners == 0 && held.theirs {
                 self.release(page);
-                crate::watch::owner_wrote(self.entry(page) as usize, 8);
+                if !self.one {
+                    crate::watch::owner_wrote(self.entry(page) as usize, 8);
+                }
             }
         }
         self.stats.gone += 1;
@@ -737,6 +796,11 @@ impl Memory {
             return;
         }
         // (Its pages hold what the CPU writes beside the builder's scratch.)
+        // F3 history (docs/research/s4-residual-audit.md, design 165): `keep_stores` used to make
+        // this copy's send go dwords-only. Since S4.2 a title-send copy returns through the title
+        // branch of `Shadow::take` first, so the marker has no send-side effect any more. It is kept
+        // because `host::place::owned`'s off-by-default `VICTORY_BVH_SIZE_COPY` control still reads
+        // `stores_kept`; retire the marker and that control together.
         self.copies[n].keep_stores();
         let (first, len) = self.copies[n].span();
         tracing::info!(
@@ -801,8 +865,6 @@ impl Memory {
                 continue;
             }
             let never = std::mem::replace(&mut held.taken, now.max(1)) == 0;
-            let shadow = &self.copies[held.copy];
-            let base = held.at - shadow.span().0 as usize;
             let mut title = [0u8; PIECE];
             // The pieces that took something: from the first to past the last.
             let mut wrote = (usize::MAX, 0);
@@ -811,6 +873,9 @@ impl Memory {
                 // (Pages that are not there read as zeros.)
                 crate::host::copy_mapped(title.as_mut_ptr(), from as *const u8, PIECE, false);
                 // SAFETY: a page of an arena of ours, under the mutex.
+                // (In the one-buffer path this is a CPU read of the arena's mapped VRAM on a BAR
+                // host, some 0.04 GB/s: the report line's "pages looked at, KB changed, ms in
+                // bring-ups" is the S4.1 A/B's figure for it.)
                 let ours = unsafe { std::slice::from_raw_parts_mut((held.at + piece) as *mut u8, PIECE) };
                 let changed = merge(&title, ours, never);
                 if changed != 0 {
@@ -818,10 +883,16 @@ impl Memory {
                 }
                 self.stats.changed += changed as u64 * 4;
             }
-            if wrote.0 < wrote.1 {
+            // On the two-sided path the CPU side is a low reserved range whose writes are told
+            // to the write watch and sent up to the card side; in the one-buffer path it is the
+            // buffer's mapping, which the shaders read themselves, so there is nothing to tell
+            // and nothing to send.
+            if wrote.0 < wrote.1 && !self.one {
                 crate::watch::owner_wrote(held.at + wrote.0, wrote.1 - wrote.0);
             }
-            if never {
+            if never && !self.one {
+                let shadow = &self.copies[held.copy];
+                let base = held.at - shadow.span().0 as usize;
                 shadow.resend(base, base + PAGE as usize);
             }
         }
@@ -917,8 +988,6 @@ impl Memory {
     /// or not.
     fn take(&mut self, page: u64, from: usize, to: usize, whole: bool) {
         let Some(held) = self.pages.get(&page) else { return };
-        let shadow = &self.copies[held.copy];
-        let base = held.at - shadow.span().0 as usize;
         let mut title = [0u8; PIECE];
         let mut at = from;
         while at < to {
@@ -928,11 +997,15 @@ impl Memory {
             let ours = unsafe { std::slice::from_raw_parts_mut((held.at + at) as *mut u8, n) };
             if *ours != title[..n] {
                 ours.copy_from_slice(&title[..n]);
-                crate::watch::owner_wrote(held.at + at, n);
+                if !self.one {
+                    crate::watch::owner_wrote(held.at + at, n);
+                }
             }
             at += n;
         }
-        if whole {
+        if whole && !self.one {
+            let shadow = &self.copies[held.copy];
+            let base = held.at - shadow.span().0 as usize;
             shadow.resend(base + from, base + to);
         }
     }
@@ -1041,9 +1114,16 @@ impl Memory {
     /// it deferred so far (once until a copy of the title's intervenes).
     fn bring_up(&self, list: &HostList) {
         let _timed = timing::Timed::new(&timing::BRING_UP);
-        let (start, len) = self.directory.1.span();
-        self.directory.1.refresh(list, start, len);
+        // In the one-buffer path the arena's CPU side is the mapping of the buffer the shaders
+        // use: there is nothing to copy up to it, and its start is not a title address.
+        if !self.one {
+            let (start, len) = self.directory.1.span();
+            self.directory.1.refresh(list, start, len);
+        }
         for shadow in &self.copies {
+            if self.one && shadow.one_buffer_arena() {
+                continue;
+            }
             let (start, len) = shadow.span();
             shadow.refresh(list, start, len);
         }
@@ -1195,6 +1275,18 @@ fn close(entry: *mut u32, n: usize, offset: u64) {
 
 /// The offset first: a shader that sees the number sees it too.
 fn fill(entry: *mut u32, n: usize, offset: u64) {
+    if crate::shadow::arena_one() {
+        // The directory is the mapping of a buffer the shaders read, and a shader may read an
+        // entry while the CPU writes it: one 8-byte store gives it the old pair or the new one,
+        // never a number with the offset of another entry. (What the CPU writes there needs no
+        // tell of the write watch.)
+        // (An entry is the number dword first, then the offset dword.)
+        let packed = u64::from(n as u32 + 1) | (u64::from(offset as u32) << 32);
+        // SAFETY: an entry of the directory (two dwords), under the mutex; the directory's first
+        // byte is page-aligned, so every entry is 8-byte aligned.
+        unsafe { entry.cast::<u64>().write_volatile(packed) };
+        return;
+    }
     // SAFETY: an entry of the directory, under the mutex.
     unsafe {
         entry.add(1).write_volatile(offset as u32);

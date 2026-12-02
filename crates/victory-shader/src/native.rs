@@ -1725,4 +1725,744 @@ mod tests {
         assert!(loose_compute(&packet([0x49ef, 0, 1], 0), &code, &loose_v3()).is_err());
         assert!(loose_compute(&packet([64, 32, 1], 0x8c), &code, &loose_v3()).is_err());
     }
+
+    // -----------------------------------------------------------------------
+    // G2: the title-shaped container builder and the section-6 vectors
+    // (`docs/research/fssm-field-calibration.md`: the V1-V14 plan in section
+    // 6, with the field facts of its sections 2-4 and the format documentation
+    // at the top of this module). Every byte is a hand-written literal: no GDK
+    // file, corpus, title container or environment variable is read, and no
+    // test spawns a process. The builder extends the helpers above: it reuses
+    // `xbch` and the FSSM layout `fssm` builds, and adds the DXIL-part parts
+    // the title carries around them.
+    // -----------------------------------------------------------------------
+
+    /// The native code bytes the vectors compare: a hand-written pattern.
+    /// Nothing decodes them on these paths (the parser stores them as-is).
+    const TITLE_CODE: [u8; 8] = [0x10, 0x11, 0x12, 0x13, 0x14, 0x15, 0x16, 0x17];
+
+    /// XDAT kind of the 16-byte hash-like blob the title carries but the layer
+    /// skips (record section 4).
+    const XDAT_KIND_HASH16: u32 = 0x12;
+
+    /// The 0x12 blob's 16 unread bytes: hand-written zeros; V4 replaces them.
+    static TITLE_HASH16: [u8; 16] = [0; 16];
+
+    /// XDAT kind of the truncated program header kept after the bitcode strip
+    /// (record sections 2.2 and 4); the layer skips it.
+    const XDAT_KIND_HEADER: u32 = 0x07;
+
+    /// The 0x07 blob's +0x04 field: bit 31 set and the program size in dwords
+    /// before the strip (record section 2.2). The low bits are a hand-written
+    /// literal larger than the 7 dwords the stripped 0x1C-byte blob holds; the
+    /// field is never read.
+    const TITLE_PROGRAM_SIZE_FLAGGED: u32 = 0x8000_0000 | 0x40;
+
+    /// The 4-byte stripped-bitcode sentinel the header's bitcode offset names:
+    /// hand-written and never read (V12 changes it).
+    const TITLE_SENTINEL: [u8; 4] = [0xDE, 0xAD, 0xBE, 0xEF];
+
+    /// Record +0x50's VGPR field, hand-written inside the observed range.
+    const TITLE_VGPRS: u16 = 32;
+
+    /// Record +0x50's SGPR field, hand-written inside the observed range.
+    const TITLE_SGPRS: u16 = 40;
+
+    /// The compute stage data's hand-written COMPUTE_PGM_RSRC2. Its LDS
+    /// granule (bits 15-23) is 0, which is V9's compute side.
+    const TITLE_CS_RSRC2: u32 = 0x9C;
+
+    /// The compute stage data's hand-written thread-group size.
+    const TITLE_CS_THREADS: [u32; 3] = [8, 8, 1];
+
+    /// `at` rounded up to 4 bytes (the XDAT entries store part-relative
+    /// offsets of 4-byte aligned blobs; record section 2.2).
+    fn align4(at: usize) -> usize {
+        at.next_multiple_of(4)
+    }
+
+    /// The program-version word the DXIL part header carries: kind<<16 | 0x66
+    /// (record section 2.1: PS 0, VS 1, CS 5, MS 13). A merged stage has no
+    /// observed kind; the field is never read on the native path (V12), so
+    /// V14's GS-only container takes this hand-written placeholder.
+    fn title_program_version(stage: HwStage) -> u32 {
+        const UNOBSERVED_MERGED_KIND: u32 = 0xF;
+        let kind: u32 = match stage {
+            HwStage::Ps => 0,
+            HwStage::Vs => 1,
+            HwStage::Cs => 5,
+            HwStage::Ms => 13,
+            _ => UNOBSERVED_MERGED_KIND,
+        };
+        (kind << 16) | 0x66
+    }
+
+    /// Record +0x40's per-program-kind constant (record section 3: VS
+    /// 0x00020004, PS 0x00020105, MS 0x00020607, CS 0x00020306); merged stages
+    /// are unobserved and the field is never read.
+    fn title_kind_constant(stage: HwStage) -> u32 {
+        match stage {
+            HwStage::Vs => 0x0002_0004,
+            HwStage::Ps => 0x0002_0105,
+            HwStage::Ms => 0x0002_0607,
+            HwStage::Cs => 0x0002_0306,
+            _ => 0,
+        }
+    }
+
+    /// The flags word at record +0x14 in the calibrated decomposition (record
+    /// section 3.1): `user_sgprs << 16 | wave32 | VS-variant bits`. The
+    /// user-SGPR counts are hand-written inside the observed per-stage ranges
+    /// (CS 5-12, MS 13-17, PS 9-20, VS 8-20; a merged stage reads 8 system
+    /// SGPRs first). The wave32 and VS-variant bits start clear; the parser
+    /// reads only bit 5 (V8).
+    fn title_flags(stage: HwStage) -> u32 {
+        let user_sgprs: u32 = match stage {
+            HwStage::Cs => 10,
+            HwStage::Ps => 12,
+            HwStage::Ms => 15,
+            HwStage::Vs => 14,
+            _ => 8,
+        };
+        user_sgprs << 16
+    }
+
+    /// The stage-data bytes after the record, at the title's fixed per-stage
+    /// sizes (record section 2.4: CS 0x3C, VS 0x1F4, MS 0x45C, PS 0xDF4).
+    /// Merged stages keep their stage data in an unread layout (module doc
+    /// line 64) and no title container in the sample carries one, so they get
+    /// none.
+    fn title_stage_data_size(stage: HwStage) -> usize {
+        match stage {
+            HwStage::Cs => 0x3C,
+            HwStage::Vs => 0x1F4,
+            HwStage::Ms => 0x45C,
+            HwStage::Ps => 0xDF4,
+            _ => 0,
+        }
+    }
+
+    /// The stage data of a title-like record: the fields the parser reads (CS
+    /// `COMPUTE_PGM_RSRC2` and the thread group; PS export patches marked
+    /// absent), zero elsewhere, which the parser's bounds checks accept.
+    fn title_stage_data(stage: HwStage) -> Vec<u8> {
+        let mut data = vec![0u8; title_stage_data_size(stage)];
+        match stage {
+            HwStage::Cs => {
+                data[CS_RSRC2..CS_RSRC2 + 4].copy_from_slice(&TITLE_CS_RSRC2.to_le_bytes());
+                for (i, threads) in TITLE_CS_THREADS.iter().enumerate() {
+                    let at = CS_THREADS + 4 * i;
+                    data[at..at + 4].copy_from_slice(&threads.to_le_bytes());
+                }
+            }
+            HwStage::Ps => {
+                // Every MRT's export patch is absent (`u32::MAX`).
+                for mrt in 0..MRTS {
+                    let at = PS_PATCHES + mrt * PATCH_BYTES;
+                    data[at..at + 4].copy_from_slice(&u32::MAX.to_le_bytes());
+                }
+            }
+            _ => {}
+        }
+        data
+    }
+
+    /// A 0x54-byte stage record in the title's shape (record section 3): code
+    /// offset/size at +0x00/+0x08, flags at +0x14, the table offsets at
+    /// +0x28/+0x30 with count 0, so both are the sentinel (section 2.4), the
+    /// per-kind constant at +0x40, float mode 0xC0 at +0x44 and the register
+    /// word at +0x50. +0x10, +0x18..+0x27, +0x48 and +0x4C stay zero: the
+    /// parser never reads them (V6, V8, V9).
+    fn title_record(stage: HwStage, code_at: u64, code_size: u64) -> Vec<u8> {
+        let mut record = vec![0u8; RECORD_SIZE as usize];
+        record[0..8].copy_from_slice(&code_at.to_le_bytes());
+        record[8..16].copy_from_slice(&code_size.to_le_bytes());
+        record[RECORD_FLAGS..RECORD_FLAGS + 4].copy_from_slice(&title_flags(stage).to_le_bytes());
+        record[RECORD_LAYOUT..RECORD_LAYOUT + 8].copy_from_slice(&ABSENT.to_le_bytes());
+        record[RECORD_USED..RECORD_USED + 8].copy_from_slice(&ABSENT.to_le_bytes());
+        record[0x40..0x44].copy_from_slice(&title_kind_constant(stage).to_le_bytes());
+        record[0x44..0x48].copy_from_slice(&0xC0u32.to_le_bytes());
+        let regs = u32::from(TITLE_VGPRS) | (u32::from(TITLE_SGPRS) << 20);
+        record[RECORD_REGS..RECORD_REGS + 4].copy_from_slice(&regs.to_le_bytes());
+        record
+    }
+
+    /// An FSSM blob in the title's payload shape (record section 2.4): the
+    /// 0xB0-byte payload header with the twelve stage-slot pointers (sentinel
+    /// for every absent stage; the present ones point at 0xB0), the calibrated
+    /// +0x68/+0x70 per-stage constants and the +0xA8 sentinel; then one
+    /// 0x54-byte record per program, its fixed stage data and its code, with
+    /// the empty root tables left as sentinel offsets. The title carries one
+    /// program per container, so the payload-header constants come from the
+    /// first; more programs are only chained for the parser's benefit.
+    fn title_like_fssm(programs: &[(HwStage, &[u8])]) -> Vec<u8> {
+        let mut payload = vec![0u8; 0xB0];
+        payload[0..8].copy_from_slice(&GRAPHICS_SLOT_COUNT.to_le_bytes());
+        for at in (0x08..0x68).step_by(8) {
+            payload[at..at + 8].copy_from_slice(&ABSENT.to_le_bytes());
+        }
+        let (pipeline, stage_flow) = match programs.first().map(|program| program.0) {
+            Some(HwStage::Ms) => (0x0002_0002u32, 0x45u32),
+            Some(HwStage::Cs) => (0x0003_0002, 0x44),
+            Some(HwStage::Vs | HwStage::Ps) => (2, 0x44),
+            _ => (0, 0),
+        };
+        payload[0x68..0x6C].copy_from_slice(&pipeline.to_le_bytes());
+        payload[0x70..0x74].copy_from_slice(&stage_flow.to_le_bytes());
+        payload[0xA8..0xB0].copy_from_slice(&ABSENT.to_le_bytes());
+        for &(stage, code) in programs {
+            let at = payload.len();
+            payload[slot(stage)..slot(stage) + 8].copy_from_slice(&(at as u64).to_le_bytes());
+            let code_at = (at + RECORD_SIZE as usize + title_stage_data_size(stage)) as u64;
+            payload.extend_from_slice(&title_record(stage, code_at, code.len() as u64));
+            payload.extend_from_slice(&title_stage_data(stage));
+            payload.extend_from_slice(code);
+        }
+        let mut out = b"FSSM".to_vec();
+        out.extend_from_slice(&FSSM_VERSION.to_le_bytes());
+        out.extend_from_slice(&(payload.len() as u64).to_le_bytes());
+        out.extend_from_slice(&payload);
+        out
+    }
+
+    /// The 0x18-byte program header copy plus the 4-byte sentinel the title
+    /// keeps as its 0x07 blob after the bitcode strip (record section 2.2):
+    /// the version word, the flagged size in dwords, `DXIL`, the DXIL version
+    /// 0x106, the bitcode offset 0x10 and size 4 (relative to the blob's own
+    /// magic at +0x08, so the offset names the sentinel at +0x18), then the
+    /// sentinel.
+    fn title_07_header(version: u32) -> Vec<u8> {
+        let mut header = vec![0u8; 0x1C];
+        header[0..4].copy_from_slice(&version.to_le_bytes());
+        header[4..8].copy_from_slice(&TITLE_PROGRAM_SIZE_FLAGGED.to_le_bytes());
+        header[8..12].copy_from_slice(b"DXIL");
+        header[12..16].copy_from_slice(&0x106u32.to_le_bytes());
+        header[16..20].copy_from_slice(&0x10u32.to_le_bytes());
+        header[20..24].copy_from_slice(&4u32.to_le_bytes());
+        header[24..28].copy_from_slice(&TITLE_SENTINEL);
+        header
+    }
+
+    /// A `DXIL` part in the title's shape (record sections 2.1/2.2): the
+    /// 0x18-byte program header, the XDAT index at +0x18 with its entries at
+    /// +0x24, and `entries`' blobs 4-byte aligned after the entry table; the
+    /// part ends on the 4-byte boundary after the last blob. `bitcode_offset`
+    /// fills the header's +0x10, the part-relative field naming the stripped
+    /// bitcode sentinel; the parser never reads the header (V12).
+    fn title_like_part_entries(
+        program_version: u32,
+        bitcode_offset: u32,
+        entries: &[(u32, &[u8])],
+    ) -> Vec<u8> {
+        let mut offsets = Vec::with_capacity(entries.len());
+        let mut at = XDAT_OFFSET + 12 + 12 * entries.len();
+        for (_, blob) in entries {
+            at = align4(at);
+            offsets.push(at);
+            at += blob.len();
+        }
+        let total = align4(at);
+        let mut part = vec![0u8; total];
+        part[0..4].copy_from_slice(&program_version.to_le_bytes());
+        part[4..8].copy_from_slice(&((total / 4) as u32).to_le_bytes());
+        part[8..12].copy_from_slice(b"DXIL");
+        part[12..16].copy_from_slice(&0x106u32.to_le_bytes());
+        part[16..20].copy_from_slice(&bitcode_offset.to_le_bytes());
+        part[20..24].copy_from_slice(&4u32.to_le_bytes());
+        part[XDAT_OFFSET..XDAT_OFFSET + 4].copy_from_slice(b"XDAT");
+        part[XDAT_OFFSET + 4..XDAT_OFFSET + 8]
+            .copy_from_slice(&(entries.len() as u32).to_le_bytes());
+        part[XDAT_OFFSET + 8..XDAT_OFFSET + 12].copy_from_slice(&0x24u32.to_le_bytes());
+        for (index, (kind, blob)) in entries.iter().enumerate() {
+            let entry = XDAT_OFFSET + 12 + 12 * index;
+            part[entry..entry + 4].copy_from_slice(&kind.to_le_bytes());
+            part[entry + 4..entry + 8].copy_from_slice(&(offsets[index] as u32).to_le_bytes());
+            part[entry + 8..entry + 12].copy_from_slice(&(blob.len() as u32).to_le_bytes());
+            part[offsets[index]..offsets[index] + blob.len()].copy_from_slice(blob);
+        }
+        part
+    }
+
+    /// The title's three-entry XDAT set (record section 2.2) around `fssm`:
+    /// the 0x12 blob at +0x48, the 0x0D blob (the XBCH-wrapped FSSM) at +0x58,
+    /// and the 0x07 truncated program header at the next 4-byte boundary. The
+    /// program header's +0x10 names the 0x07 sentinel (its own magic +0x10).
+    fn title_like_part_from_fssm(stage: HwStage, fssm: &[u8]) -> Vec<u8> {
+        let native = xbch(fssm);
+        let version = title_program_version(stage);
+        // With three entries the 0x12 blob lands at 0x48 and the 0x0D at
+        // 0x58; the 0x07 blob follows at the next 4-byte boundary.
+        let seven_at = align4(0x58 + native.len());
+        let header = title_07_header(version);
+        let entries = [
+            (XDAT_KIND_HASH16, &TITLE_HASH16[..]),
+            (KIND_NATIVE, &native[..]),
+            (XDAT_KIND_HEADER, &header[..]),
+        ];
+        title_like_part_entries(version, (seven_at + 0x10) as u32, &entries)
+    }
+
+    /// The title-shaped `DXIL` part for `programs`: the section-6 builder.
+    fn title_like_part(programs: &[(HwStage, &[u8])]) -> Vec<u8> {
+        let stage = programs
+            .first()
+            .expect("a title container carries a program")
+            .0;
+        title_like_part_from_fssm(stage, &title_like_fssm(programs))
+    }
+
+    /// The FSSM offset of `stage`'s record in a `title_like_fssm` blob.
+    fn title_record_at(fssm: &[u8], stage: HwStage) -> usize {
+        FSSM_HEADER + u64_at(fssm, FSSM_HEADER + slot(stage)).unwrap() as usize
+    }
+
+    /// XDAT entry `index` of a title-like part: (kind, part-relative offset,
+    /// size), from the index at +0x18.
+    fn xdat_entry(part: &[u8], index: usize) -> (u32, u32, u32) {
+        let at = XDAT_OFFSET + 12 + 12 * index;
+        (
+            u32_at(part, at).unwrap(),
+            u32_at(part, at + 4).unwrap(),
+            u32_at(part, at + 8).unwrap(),
+        )
+    }
+
+    /// Rewrites an FSSM's payload size after a vector appended bytes.
+    fn set_title_payload_size(fssm: &mut [u8]) {
+        let payload = (fssm.len() - FSSM_HEADER) as u64;
+        fssm[8..FSSM_HEADER].copy_from_slice(&payload.to_le_bytes());
+    }
+
+    // -----------------------------------------------------------------------
+    // The section-6 vectors V1-V14. Each test is named after the field or rule
+    // it pins; an "unread" claim is pinned by patching the bytes and requiring
+    // the parsed program to stay equal to the title-shaped baseline.
+    // -----------------------------------------------------------------------
+
+    /// V1: the whole title shape (program header, XDAT 0x12/0x0D/0x07, the
+    /// 0xB0 payload header, one CS record at 0xB0 and its stage data) parses to
+    /// the expected compute program.
+    #[test]
+    fn v1_title_shaped_container_parses() {
+        let part = title_like_part(&[(HwStage::Cs, &TITLE_CODE)]);
+        assert_eq!(
+            native_programs(&part).unwrap(),
+            [NativeProgram {
+                stage: HwStage::Cs,
+                wave64: true,
+                vgprs: TITLE_VGPRS,
+                layout: vec![],
+                used: vec![],
+                io: StageIo::Cs(ComputeIo {
+                    rsrc2: TITLE_CS_RSRC2,
+                    threads: TITLE_CS_THREADS,
+                }),
+                code: TITLE_CODE.to_vec(),
+            }]
+        );
+
+        // The same bytes are a well-formed DXBC container with the DXIL part.
+        let container = crate::dxbc::build(&[(crate::FourCC::DXIL, &part)]);
+        let parsed = crate::Container::parse(&container).unwrap();
+        assert_eq!(
+            parsed.part(crate::FourCC::DXIL).unwrap().data,
+            part.as_slice()
+        );
+    }
+
+    /// V2: the XDAT entry-table-offset field at part+0x20 is ignored today:
+    /// the parser hardcodes +0x24 (`native_programs`). If it is later
+    /// hardened to check the field, this vector changes with the change.
+    #[test]
+    fn v2_xdat_entry_table_offset_field_is_ignored() {
+        let baseline = title_like_part(&[(HwStage::Cs, &TITLE_CODE)]);
+        let mut part = baseline.clone();
+        part[XDAT_OFFSET + 8..XDAT_OFFSET + 12].copy_from_slice(&0x2Cu32.to_le_bytes());
+        assert_eq!(
+            native_programs(&part).unwrap(),
+            native_programs(&baseline).unwrap()
+        );
+    }
+
+    /// V3: 0x0D before 0x12, with an unknown 0xEE kind between them: only the
+    /// native kind is consumed, in table order, and an unknown kind's entry is
+    /// skipped before its offset or size is read.
+    #[test]
+    fn v3_xdat_kinds_are_filtered_in_order() {
+        let native_blob = xbch(&title_like_fssm(&[(HwStage::Cs, &TITLE_CODE)]));
+        let native: &[u8] = &native_blob;
+        let unknown: &[u8] = &[0xEE, 0xEE, 0xEE, 0xEE];
+        let entries = [
+            (KIND_NATIVE, native),
+            (0xEE, unknown),
+            (XDAT_KIND_HASH16, &TITLE_HASH16[..]),
+        ];
+        let mut part = title_like_part_entries(title_program_version(HwStage::Cs), 0, &entries);
+        let entry = XDAT_OFFSET + 12 + 12 + 4;
+        part[entry..entry + 4].copy_from_slice(&u32::MAX.to_le_bytes());
+        let found = native_programs(&part).unwrap();
+        assert_eq!(found.len(), 1);
+        assert_eq!(found[0].stage, HwStage::Cs);
+        assert_eq!(found[0].code, TITLE_CODE);
+    }
+
+    /// V4: the 16-byte 0x12 blob is irrelevant: 16 arbitrary nonzero bytes
+    /// parse to the same program as the zeroed ones.
+    #[test]
+    fn v4_xdat_hash_blob_is_irrelevant() {
+        let baseline = title_like_part(&[(HwStage::Cs, &TITLE_CODE)]);
+        let mut part = baseline.clone();
+        let (kind, offset, size) = xdat_entry(&part, 0);
+        assert_eq!((kind, size), (XDAT_KIND_HASH16, 16));
+        let at = offset as usize;
+        part[at..at + size as usize].copy_from_slice(&[0xA5; 16]);
+        assert_eq!(
+            native_programs(&part).unwrap(),
+            native_programs(&baseline).unwrap()
+        );
+    }
+
+    /// V5: the 0x07 program-header blob is never read: every one of its header
+    /// fields can be wrong (version 0, size 0, magic and sentinel overwritten)
+    /// and a part without a 0x07 entry parses identically.
+    #[test]
+    fn v5_xdat_program_header_blob_is_unread() {
+        let baseline = title_like_part(&[(HwStage::Cs, &TITLE_CODE)]);
+        let mut part = baseline.clone();
+        let (kind, offset, size) = xdat_entry(&part, 2);
+        assert_eq!((kind, size), (XDAT_KIND_HEADER, 0x1C));
+        let at = offset as usize;
+        part[at..at + 4].copy_from_slice(&0u32.to_le_bytes());
+        part[at + 4..at + 8].copy_from_slice(&0u32.to_le_bytes());
+        part[at + 8..at + 0x1C].copy_from_slice(&[0x77; 0x14]);
+        assert_eq!(
+            native_programs(&part).unwrap(),
+            native_programs(&baseline).unwrap()
+        );
+
+        let native_blob = xbch(&title_like_fssm(&[(HwStage::Cs, &TITLE_CODE)]));
+        let without = title_like_part_entries(
+            title_program_version(HwStage::Cs),
+            0,
+            &[
+                (XDAT_KIND_HASH16, &TITLE_HASH16[..]),
+                (KIND_NATIVE, &native_blob[..]),
+            ],
+        );
+        assert_eq!(
+            native_programs(&without).unwrap(),
+            native_programs(&baseline).unwrap()
+        );
+    }
+
+    /// V6: the record's +0x10, +0x18..+0x27, +0x40 and +0x48 are not read:
+    /// arbitrary values there do not change the parsed program.
+    #[test]
+    fn v6_unread_record_fields_are_ignored() {
+        let baseline = title_like_part(&[(HwStage::Cs, &TITLE_CODE)]);
+        let mut fssm = title_like_fssm(&[(HwStage::Cs, &TITLE_CODE)]);
+        let record = title_record_at(&fssm, HwStage::Cs);
+        fssm[record + 0x10..record + 0x14].copy_from_slice(&u32::MAX.to_le_bytes());
+        let pattern: Vec<u8> = (0..16u8).map(|i| 0xA0 + i).collect();
+        fssm[record + 0x18..record + 0x28].copy_from_slice(&pattern);
+        fssm[record + 0x40..record + 0x44].copy_from_slice(&0xDEAD_5A5Au32.to_le_bytes());
+        fssm[record + 0x48..record + 0x4C].copy_from_slice(&7u32.to_le_bytes());
+        let patched = title_like_part_from_fssm(HwStage::Cs, &fssm);
+        assert_eq!(
+            native_programs(&patched).unwrap(),
+            native_programs(&baseline).unwrap()
+        );
+    }
+
+    /// V7: the payload header's +0x68/+0x70 constants and +0xA8 sentinel are
+    /// not read: arbitrary values there do not change the parsed program.
+    #[test]
+    fn v7_unread_payload_header_fields_are_ignored() {
+        let baseline = title_like_part(&[(HwStage::Cs, &TITLE_CODE)]);
+        let mut fssm = title_like_fssm(&[(HwStage::Cs, &TITLE_CODE)]);
+        let payload = FSSM_HEADER;
+        fssm[payload + 0x68..payload + 0x6C].copy_from_slice(&u32::MAX.to_le_bytes());
+        fssm[payload + 0x70..payload + 0x74].copy_from_slice(&0u32.to_le_bytes());
+        fssm[payload + 0xA8..payload + 0xB0]
+            .copy_from_slice(&0x0123_4567_89AB_CDEFu64.to_le_bytes());
+        let patched = title_like_part_from_fssm(HwStage::Cs, &fssm);
+        assert_eq!(
+            native_programs(&patched).unwrap(),
+            native_programs(&baseline).unwrap()
+        );
+    }
+
+    /// V8: the flags word's bit 5 alone is read (wave32 vs wave64; the user
+    /// SGPR field and the VS-variant bits are not), and +0x50's VGPR field is
+    /// bits 0-9 only.
+    #[test]
+    fn v8_record_flags_reads_only_wave32_and_the_vgpr_mask() {
+        let program = |flags: u32, regs: u32| {
+            let mut fssm = title_like_fssm(&[(HwStage::Cs, &TITLE_CODE)]);
+            let record = title_record_at(&fssm, HwStage::Cs);
+            fssm[record + RECORD_FLAGS..record + RECORD_FLAGS + 4]
+                .copy_from_slice(&flags.to_le_bytes());
+            fssm[record + RECORD_REGS..record + RECORD_REGS + 4]
+                .copy_from_slice(&regs.to_le_bytes());
+            let part = title_like_part_from_fssm(HwStage::Cs, &fssm);
+            native_programs(&part).unwrap().remove(0)
+        };
+
+        // Bit 5 alone: wave32.
+        assert!(!program(1 << 5, 0).wave64);
+        // Bits 16-25 (user SGPRs), 2 and 26 (the VS variant) with bit 5
+        // clear: still wave64, so only bit 5 is read.
+        assert!(program(0x07FF_0004, 0).wave64);
+        // The whole mask with bit 5 set: wave32.
+        assert!(!program(0x07FF_0024, 0).wave64);
+
+        // +0x50: 43 in bits 0-9; bits 10-19, 20-27 (SGPRs) and 28-31 are not
+        // part of the VGPR field.
+        let regs = 43 | (0x3FF << 10) | (0xFF << 20) | (0xF << 28);
+        assert_eq!(program(0, regs).vgprs, 43);
+    }
+
+    /// V9: the LDS byte source differs by stage: compute takes the stage
+    /// data's RSRC2 granule (the record's +0x4C word is ignored), mesh takes
+    /// the record's +0x4C word.
+    #[test]
+    fn v9_lds_bytes_source_differs_for_compute_and_mesh() {
+        let mut fssm = title_like_fssm(&[(HwStage::Cs, &TITLE_CODE)]);
+        let record = title_record_at(&fssm, HwStage::Cs);
+        fssm[record + RECORD_LDS..record + RECORD_LDS + 4]
+            .copy_from_slice(&0x1000u32.to_le_bytes());
+        let part = title_like_part_from_fssm(HwStage::Cs, &fssm);
+        let cs = native_programs(&part).unwrap().remove(0);
+        let StageIo::Cs(io) = &cs.io else {
+            panic!("{:?}", cs.io)
+        };
+        assert_eq!(io.lds_bytes(), 0);
+
+        let mut fssm = title_like_fssm(&[(HwStage::Ms, &TITLE_CODE)]);
+        let record = title_record_at(&fssm, HwStage::Ms);
+        fssm[record + RECORD_LDS..record + RECORD_LDS + 4].copy_from_slice(&0x800u32.to_le_bytes());
+        let part = title_like_part_from_fssm(HwStage::Ms, &fssm);
+        let ms = native_programs(&part).unwrap().remove(0);
+        let StageIo::Ms(io) = &ms.io else {
+            panic!("{:?}", ms.io)
+        };
+        assert_eq!(io.lds_bytes, 0x800);
+    }
+
+    /// V10: a table count of 0 with the sentinel offset is empty and tolerated
+    /// (the title's shape); a count of 1 makes the 20-byte table read run off
+    /// the payload and is the named "FSSM root table out of bounds" error, for
+    /// both tables.
+    #[test]
+    fn v10_table_counts_and_sentinels() {
+        let baseline = title_like_part(&[(HwStage::Cs, &TITLE_CODE)]);
+        let program = native_programs(&baseline).unwrap().remove(0);
+        assert!(program.layout.is_empty() && program.used.is_empty());
+
+        for count_at in [RECORD_COUNTS, RECORD_COUNTS + 4] {
+            let mut fssm = title_like_fssm(&[(HwStage::Cs, &TITLE_CODE)]);
+            let record = title_record_at(&fssm, HwStage::Cs);
+            fssm[record + count_at..record + count_at + 4].copy_from_slice(&1u32.to_le_bytes());
+            let part = title_like_part_from_fssm(HwStage::Cs, &fssm);
+            assert!(matches!(
+                native_programs(&part),
+                Err(Malformed("FSSM root table out of bounds"))
+            ));
+        }
+    }
+
+    /// V11: the XBCH header relations: entry size = 0x18 + packed size, the
+    /// unpacked size is the whole FSSM blob, and both stated sizes are exact.
+    #[test]
+    fn v11_xbch_header_relations() {
+        let fssm = title_like_fssm(&[(HwStage::Cs, &TITLE_CODE)]);
+        let part = title_like_part(&[(HwStage::Cs, &TITLE_CODE)]);
+        let (kind, offset, size) = xdat_entry(&part, 1);
+        assert_eq!(kind, KIND_NATIVE);
+        let blob = &part[offset as usize..(offset + size) as usize];
+        assert_eq!(blob.get(0..4), Some(&b"XBCH"[..]));
+        assert_eq!(u32_at(blob, 4).unwrap(), XBCH_VERSION);
+        assert_eq!(u64_at(blob, 8).unwrap(), u64::from(size) - 0x18);
+        assert_eq!(u64_at(blob, 16).unwrap(), fssm.len() as u64);
+        assert_eq!(unpack(blob).unwrap(), fssm);
+
+        // One byte too small in the packed size: the stream is cut short.
+        let mut small = blob.to_vec();
+        small[8..16].copy_from_slice(&(u64::from(size) - 0x18 - 1).to_le_bytes());
+        assert!(unpack(&small).is_err());
+        // The stated unpacked size must be exact, one less or one more.
+        for delta in [-1i64, 1] {
+            let stated = (fssm.len() as i64 + delta) as u64;
+            let mut wrong = blob.to_vec();
+            wrong[16..24].copy_from_slice(&stated.to_le_bytes());
+            assert!(unpack(&wrong).is_err());
+        }
+    }
+
+    /// V12: the native path does not depend on the program header: bitcode
+    /// offset 0, size 0 and a changed 0x07 sentinel leave the parsed program
+    /// (and the container) unchanged.
+    #[test]
+    fn v12_program_header_is_not_read_on_the_native_path() {
+        let baseline = title_like_part(&[(HwStage::Cs, &TITLE_CODE)]);
+        let mut part = baseline.clone();
+        part[0x10..0x14].copy_from_slice(&0u32.to_le_bytes());
+        part[0x14..0x18].copy_from_slice(&0u32.to_le_bytes());
+        let (_, offset, _) = xdat_entry(&part, 2);
+        part[offset as usize + 0x18] ^= 0xFF;
+        assert_eq!(
+            native_programs(&part).unwrap(),
+            native_programs(&baseline).unwrap()
+        );
+        let container = crate::dxbc::build(&[(crate::FourCC::DXIL, &part)]);
+        assert!(crate::Container::parse(&container).is_ok());
+    }
+
+    /// V13: the trailing section after the used table is arbitrary and not
+    /// exposed: 64 hand-written bytes parse to the same program, and
+    /// `NativeProgram` has no field for them.
+    #[test]
+    fn v13_payload_trailing_section_is_not_exposed() {
+        let baseline = title_like_part(&[(HwStage::Cs, &TITLE_CODE)]);
+        let mut fssm = title_like_fssm(&[(HwStage::Cs, &TITLE_CODE)]);
+        let trailing: Vec<u8> = (0..64u8).map(|i| 0x40 + i).collect();
+        fssm.extend_from_slice(&trailing);
+        set_title_payload_size(&mut fssm);
+        let part = title_like_part_from_fssm(HwStage::Cs, &fssm);
+        assert_eq!(
+            native_programs(&part).unwrap(),
+            native_programs(&baseline).unwrap()
+        );
+    }
+
+    /// V14: the merged-stage boundary: a GS record parses (code read, stage
+    /// data unread, `StageIo::None`), and `emit::translate` refuses the
+    /// container with its VS/PS/CS/MS selection error.
+    #[test]
+    fn v14_merged_stage_record_parses_but_translate_refuses() {
+        let gs_code: [u8; 4] = [0x42, 0x00, 0x00, 0x00];
+        let part = title_like_part(&[(HwStage::Gs, &gs_code)]);
+        let found = native_programs(&part).unwrap();
+        assert_eq!(found.len(), 1);
+        assert_eq!(found[0].stage, HwStage::Gs);
+        assert_eq!(found[0].io, StageIo::None);
+        assert_eq!(found[0].code, gs_code);
+
+        let container = crate::dxbc::build(&[(crate::FourCC::DXIL, &part)]);
+        let refused = crate::emit::translate(&container).unwrap_err();
+        assert!(matches!(
+            refused,
+            crate::ShaderError::Unsupported {
+                what: "a container without a vertex, pixel, compute or mesh program",
+                ..
+            }
+        ));
+    }
+
+    // -----------------------------------------------------------------------
+    // G5d: the merged-stage and library refusal boundary
+    // (`docs/research/translation-gap-audit.md` section 4). The parser reads
+    // all eight stage slots (`SLOTS`): a GS/HS/DS container parses with the
+    // record's code and `StageIo::None` (the merged stage data layout is
+    // explicitly unread, module doc line 64), and the translator -- which
+    // selects only VS/PS/CS/MS -- refuses it with the recorded 225-class
+    // reason. A lib_6_x-style program carries no native FSSM/XDAT blob at
+    // all, so the native path finds no program and the same refusal stands.
+    // Hand-written bytes only: no GDK file, no corpus, no environment.
+    // -----------------------------------------------------------------------
+
+    /// The translator's selection error, verbatim: one of the recorded
+    /// reasons of the 225 class (translation-gap-audit sections 0 and 4).
+    const NO_TRANSLATABLE_PROGRAM: &str =
+        "a container without a vertex, pixel, compute or mesh program";
+
+    /// G5d: GS/HS/DS containers in the title's shape parse through
+    /// `native_programs` but `emit::translate` refuses them with the
+    /// recorded reason. The audit's GS/HS/DS set all land in the parser's
+    /// eight slots (`SLOTS`, module doc lines 86-95 and fssm-field-calibration
+    /// section 2.4); a domain shader has no separate `HwStage` variant -- the
+    /// console runs it as an export shader, so the domain-side slot the format
+    /// names is ES at payload +0x18 (INFERRED; the refusal does not depend on
+    /// which merged stage carries the record).
+    #[test]
+    fn g5d_merged_stage_containers_parse_then_refuse() {
+        let code: [u8; 4] = [0x42, 0x00, 0x00, 0x00];
+        for stage in [HwStage::Hs, HwStage::Es, HwStage::Gs] {
+            let part = title_like_part(&[(stage, &code)]);
+            let found = native_programs(&part).unwrap();
+            assert_eq!(found.len(), 1, "{stage:?}");
+            assert_eq!(found[0].stage, stage);
+            assert_eq!(found[0].io, StageIo::None, "{stage:?}");
+            assert_eq!(found[0].code, code, "{stage:?}");
+
+            let container = crate::dxbc::build(&[(crate::FourCC::DXIL, &part)]);
+            assert!(crate::Container::parse(&container).is_ok(), "{stage:?}");
+            let refused = crate::emit::translate(&container).unwrap_err();
+            assert_eq!(
+                refused,
+                crate::ShaderError::Unsupported {
+                    offset: 0,
+                    what: NO_TRANSLATABLE_PROGRAM
+                },
+                "{stage:?}"
+            );
+        }
+    }
+
+    /// G5d: the merged stage data layout is unread. The generic `fssm` builder
+    /// gives every program the pixel-shaped stage data, so a GS/HS/DS record
+    /// followed by merged-layout bytes still parses to its code with
+    /// `StageIo::None` and is still refused (parse stage data only for
+    /// PS/VS/CS/MS, native.rs:840-853).
+    #[test]
+    fn g5d_merged_stage_data_layout_is_unread() {
+        let code: [u8; 4] = [0x42, 0x00, 0x00, 0x00];
+        for stage in [HwStage::Hs, HwStage::Es, HwStage::Gs] {
+            let part = part(&[(KIND_NATIVE, &xbch(&fssm(&[(stage, &code)])))]);
+            let found = native_programs(&part).unwrap();
+            assert_eq!(found.len(), 1, "{stage:?}");
+            assert_eq!(found[0].stage, stage);
+            assert_eq!(found[0].io, StageIo::None, "{stage:?}");
+            assert_eq!(found[0].code, code, "{stage:?}");
+
+            let container = crate::dxbc::build(&[(crate::FourCC::DXIL, &part)]);
+            assert_eq!(
+                crate::emit::translate(&container).unwrap_err(),
+                crate::ShaderError::Unsupported {
+                    offset: 0,
+                    what: NO_TRANSLATABLE_PROGRAM
+                },
+                "{stage:?}"
+            );
+        }
+    }
+
+    /// G5d: a lib_6_x-style program (standard PC DXIL layout: program header
+    /// plus bitcode, no XDAT/FSSM native blob) is a valid DXBC container and
+    /// reads back as `ShaderKind::Library`, but the native path finds no
+    /// program, so it falls in the same recorded class as a merged-stage
+    /// container. The audit could not build a real one (the Scarlett compiler
+    /// refuses every lib_6_3..6_6 attempt), so the vector is hand-written.
+    #[test]
+    fn g5d_lib_6_x_program_classifies_without_a_native_program() {
+        let mut bitcode = vec![0x42u8, 0x43, 0xC0, 0xDE];
+        bitcode.extend_from_slice(&[0xAA; 12]);
+        // lib_6_3 (kind 6, model 6.3) and DXIL version 0x106, standard layout.
+        let part = crate::dxil::build_standard(6, (6, 3), 0x106, &bitcode);
+        assert_eq!(
+            crate::dxil::DxilProgram::parse(&part).unwrap().kind,
+            crate::dxil::ShaderKind::Library
+        );
+        assert!(native_programs(&part).unwrap().is_empty());
+
+        let container = crate::dxbc::build(&[(crate::FourCC::DXIL, &part)]);
+        assert!(crate::Container::parse(&container).is_ok());
+        assert_eq!(
+            crate::emit::translate(&container).unwrap_err(),
+            crate::ShaderError::Unsupported {
+                offset: 0,
+                what: NO_TRANSLATABLE_PROGRAM
+            }
+        );
+    }
 }

@@ -176,16 +176,27 @@ pub(crate) fn texture_layout(desc: &ResourceDesc) -> Option<texture::Texture> {
         _ => return None,
     };
     let swizzle = texture::layout_swizzle(dimension, desc.layout, desc.flags)?;
-    texture::Texture::new(&TextureDesc {
-        dimension,
-        width: u32::try_from(desc.width).ok()?,
-        height: desc.height,
-        depth_or_array: u32::from(desc.depth_or_array_size),
-        mips: u32::from(desc.mip_levels),
-        format: desc.format,
-        samples: desc.sample_count.max(1),
-        swizzle,
-    })
+    // The description's flags carry the console's D3D12 allow/deny bits, so the shared
+    // metadata arithmetic (docs/research/d2-metadata-oracle.md) also decides the host
+    // footprint: a one-mip depth/stencil or colour render target grows by its HTILE/CMASK
+    // plane, exactly as the console lays it out.
+    let bind = desc.flags
+        & (texture::ALLOW_RENDER_TARGET | texture::ALLOW_DEPTH_STENCIL | texture::ALLOW_UNORDERED_ACCESS);
+    texture::Texture::new_described(
+        &TextureDesc {
+            dimension,
+            width: u32::try_from(desc.width).ok()?,
+            height: desc.height,
+            depth_or_array: u32::from(desc.depth_or_array_size),
+            mips: u32::from(desc.mip_levels),
+            format: desc.format,
+            samples: desc.sample_count.max(1),
+            swizzle,
+        },
+        bind,
+        desc.flags,
+        texture::DescriptionPath::D3d12,
+    )
     .ok()
 }
 
@@ -3801,10 +3812,15 @@ pub(crate) fn unmapped_holders() -> [u64; 16] {
 /// first frame to 3,075 MB 150 s later in run 197 and never shrank, while
 /// 26,517 copies of filled textures were let go to stay under the card's
 /// line; on an 8 GB card they grew by 1.4 GB over a session (#791).
+/// The last pair, [16]/[17], is the round-156 1 s candidate probe for the 156.2 eviction design:
+/// target copies that are superseded, were used at all, were not used for 1 s AND 4 frames
+/// ([`IDLE_FRAMES`]), are held by no list and no slot, and the title has not written since the host
+/// copied into them - the design's full predicate at a 1 s threshold, counted without releasing.
+/// (The 30 s pair [4]/[5] is the same with the 30 s threshold.)
 #[cfg(all(windows, feature = "diagnostics"))]
-pub(crate) fn targets_census() -> [u64; 16] {
+pub(crate) fn targets_census() -> [u64; 18] {
     use std::sync::atomic::Ordering::Relaxed;
-    let mut c = [0u64; 16];
+    let mut c = [0u64; 18];
     // The newest target at each address, copied before the textures' lock is
     // taken, so that the two are never held together.
     let newest = TARGETS_AT.lock().unwrap_or_else(|e| e.into_inner()).clone();
@@ -3848,8 +3864,27 @@ pub(crate) fn targets_census() -> [u64; 16] {
         if placed {
             add(10);
         }
-        if superseded(&newest, at, r.data() as u64) {
+        let superseded_now = superseded(&newest, at, r.data() as u64);
+        if superseded_now {
             add(12);
+        }
+        // Round-154 census for design 156.2: the 1 s candidate probe. The eviction design's 30 s
+        // starting point found no candidates in the saved diagnostics runs; this counts what a 1 s
+        // idle threshold would see, without releasing anything (the release path is only built if
+        // this finds a population). 4 frames as the frame part, like the 30 s census's 60.
+        // The full design predicate (docs/research/superseded-eviction-design.md C1-C9): the two
+        // terms a release would also require are here so the census cannot report a copy the
+        // release path would refuse for a different reason: no title write since the host copied
+        // into it (`!host_wrote`, C8; the shipped guard is `release_superseded_copy`), and a used
+        // stamp at all (`used != 0`, C5 - an un-used copy is not idle, it was never taken).
+        if superseded_now
+            && crate::host::long_ago(r.host.used.load(Relaxed), 1_000, 4)
+            && r.host.used.load(Relaxed) != 0
+            && !crate::texture::host_wrote(at)
+            && std::sync::Arc::strong_count(host) == 1
+            && crate::host::references(&host.texture) == 1
+        {
+            add(16);
         }
         if !crate::texture::committed(r.data().cast_const(), 1) {
             add(14);
@@ -5297,7 +5332,9 @@ extern "system" fn heap_properties(
     S_OK
 }
 
-/// IUnknown 3, object 4, device child 1, heap 1.
+/// IUnknown 3, object 4, device child 1, heap 3: `GetDesc` 0x40, then
+/// `GetProtectedResourceSession` 0x48 and `GetGpuAddressX` 0x50, both left
+/// unanswered.
 static HEAP_FUNCTIONS: Table<24> = {
     let mut f = object::d3d12_object(object::missing_table::<HEAP, 24>());
     f[0] = heap_query as *const ();
@@ -5308,8 +5345,9 @@ static HEAP_FUNCTIONS: Table<24> = {
 };
 const _: () = assert!(object::slots(&HEAP_FUNCTIONS) >= object::console_slots::HEAP);
 
-/// IUnknown 3, object 4, device child 1, resource 10 (7 as on PC, then 3
-/// console ones).
+/// IUnknown 3, object 4, device child 1, resource 12 (the same 7 as on PC,
+/// then 3 console ones at 0x78-0x88, then `GetProtectedResourceSession`
+/// 0x90 and `GetDesc1` 0x98, both left unanswered).
 static RESOURCE_FUNCTIONS: Table<32> = {
     let mut f = object::d3d12_object(object::missing_table::<RESOURCE, 32>());
     f[0] = resource_query as *const ();
@@ -5374,6 +5412,46 @@ mod tests {
         TEXTURE_OOM_THREAD.with(|oom| oom.set(true));
         assert!(take_texture_oom());
         assert!(!take_texture_oom(), "taken once");
+    }
+
+
+    /// The console metadata planes are part of the host footprint now (docs/research/
+    /// d2-metadata-oracle.md; design 189): a one-mip depth/stencil or colour render target
+    /// grows by its HTILE/CMASK plane, and a denied, two-mip or out-of-class description keeps
+    /// the data-only size.
+    #[test]
+    fn metadata_planes_are_part_of_the_device_footprint() {
+        let desc = |dimension: u32, width: u64, height: u32, format: u32, layout: u32, flags: u32| ResourceDesc {
+            dimension,
+            alignment: 0,
+            width,
+            height,
+            depth_or_array_size: 1,
+            mip_levels: 1,
+            format,
+            sample_count: 1,
+            sample_quality: 0,
+            layout,
+            flags,
+        };
+        let footprint = |d: ResourceDesc| footprint(&d).unwrap();
+        // D32 1024^2 depth, one mip in the 64 KiB Z-order mode: +65,536 over the data-only size.
+        let d32 = desc(3, 1024, 1024, 40, 0x118, texture::ALLOW_DEPTH_STENCIL);
+        assert_eq!(footprint(d32).size, 4_259_840);
+        // D16 512^2: +65,536 over 524,288.
+        let d16 = desc(3, 512, 512, 55, 0x118, texture::ALLOW_DEPTH_STENCIL);
+        assert_eq!(footprint(d16).size, 589_824);
+        // RGBA8 1024^2 render target: the CMASK rounds the footprint up by 65,536.
+        let rt = desc(3, 1024, 1024, 28, 0x11b, texture::ALLOW_RENDER_TARGET);
+        assert_eq!(footprint(rt).size, 4_259_840);
+        // The D3D12 HTILE-denial bit removes the metadata; the data-only size stays.
+        let suppressed = desc(3, 1024, 1024, 40, 0x118, texture::ALLOW_DEPTH_STENCIL | 0x8000_0000);
+        assert_eq!(footprint(suppressed).size, 4_194_304);
+        // Two mips carry no metadata at all (the model's class is a resolved chain of one).
+        let mut two = desc(3, 1024, 1024, 40, 0x118, texture::ALLOW_DEPTH_STENCIL);
+        two.mip_levels = 2;
+        assert!(texture_layout(&two).unwrap().metadata.is_empty());
+        assert!(texture_layout(&suppressed).unwrap().metadata.is_empty());
     }
 
     #[test]

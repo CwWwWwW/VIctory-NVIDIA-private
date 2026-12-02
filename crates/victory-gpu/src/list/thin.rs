@@ -787,7 +787,7 @@ extern "system" fn allocate_upload(this: This, size: u64, alignment: u64) -> *mu
     front.put(UPLOAD, &[Box::into_raw(Box::new(block)) as u64]);
     place
 }
-extern "system" fn barrier(this: This, count: u32, barriers: *const Barrier) -> u32 {
+extern "system" fn barrier(this: This, count: u32, barriers: *const Barrier) -> u64 {
     if !barriers.is_null() {
         front(this).put_with(BARRIER, &[u64::from(count)], &[bytes_of(barriers, count as usize)]);
     }

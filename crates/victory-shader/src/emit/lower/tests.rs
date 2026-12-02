@@ -1141,3 +1141,402 @@ fn divergent_broadcast_quad_read_is_guarded() {
     l.quad_read(x, [0, 1, 2, 3]);
     assert_eq!(l.s.m.call_args(ballot).count(), 1, "the identity path added a guard");
 }
+
+// ---------------------------------------------------------------------------
+// G5e shortcut pins (docs/research/shortcut-sites-audit.md sections 3 and 5).
+//
+// Each test pins a deliberate `shortcut:` site: what the translator does
+// today, so a silent change to the shortcut trips a pin. Where the shortcut is
+// deliberate, its boundary is pinned rather than a fix demanded. Evidence
+// labels follow the audit: R: is a repo record/source, DOCUMENT-SUPPORTED a
+// public hardware rule the record cites. Test-only code: no production change.
+// ---------------------------------------------------------------------------
+
+/// [`Lower::loop_cap`] of a program of `stage` with `stage_io`, on the default
+/// loop limit. The program itself has no loop: the stage alone decides the cap.
+fn loop_cap_of(stage: HwStage, stage_io: StageIo) -> u32 {
+    let native = NativeProgram {
+        stage,
+        wave64: false,
+        vgprs: 16,
+        layout: Vec::new(),
+        used: Vec::new(),
+        io: stage_io,
+        // s_nop 0, s_endpgm: no loop for the limit to act on.
+        code: [0xBF80_0000u32, 0xBF81_0000]
+            .iter()
+            .flat_map(|w| w.to_le_bytes())
+            .collect(),
+    };
+    let p = ir::build(&native.code, false, native.vgprs).expect("the empty program");
+    let st = structure::structure(&p).expect("the empty program");
+    // `Lower::new` reads only the parts' exports/interps and resource lists:
+    // empty ones are enough to ask the stage's cap.
+    let empty_io = io::Io::default();
+    let empty_res = resource::Resources::default();
+    let parts = Parts {
+        native: &native,
+        p: &p,
+        st: &st,
+        io: &empty_io,
+        res: &empty_res,
+        inputs: Vec::new(),
+        outputs: Vec::new(),
+        prims: Vec::new(),
+        mesh_stride: 0,
+    };
+    let bad = std::collections::HashMap::new();
+    super::Lower::new(&parts, &bad).loop_cap()
+}
+
+/// R: docs/research/shortcut-sites-audit.md section 5 item 2 and the marker at
+/// `emit/lower.rs:13855-13874`; R: the recorded GPU hang the caps stop
+/// (PS_Textured_Eight, 2026-11-24 run 12). The caps are per-stage literals a
+/// future change could raise silently (the comment's own condition), and the
+/// audit records that no test hook covers them, so they are pinned here.
+#[test]
+fn per_stage_loop_caps_are_pinned() {
+    assert_eq!(super::LOOP_LIMIT, 1 << 20, "the switchless default iteration limit");
+    assert_eq!(super::super::DEFAULT_LOOP_LIMIT, 1 << 20, "the public default limit");
+    // A diagnostics build may name one limit for every stage
+    // (`VICTORY_SHADER_LOOP_LIMIT`): then that value stands for every stage and
+    // the stage literals below are pinned only without it (bare CI).
+    let named = super::super::loop_limit();
+    let cap = |default: u32| if named == super::LOOP_LIMIT { default } else { named };
+    let cases: [(&str, HwStage, StageIo, u32); 4] = [
+        (
+            "pixel",
+            HwStage::Ps,
+            StageIo::Ps {
+                inputs: Vec::new(),
+                input_addr: 0,
+                db_shader_control: 0,
+                patches: Vec::new(),
+            },
+            1 << 7,
+        ),
+        (
+            "vertex",
+            HwStage::Vs,
+            StageIo::Vs {
+                inputs: Vec::new(),
+                outputs: Vec::new(),
+            },
+            1 << 8,
+        ),
+        (
+            "mesh",
+            HwStage::Ms,
+            StageIo::Ms(crate::native::MeshIo {
+                outputs: Vec::new(),
+                clip_cntl: 0,
+                threads: 128,
+                max_vertices: 128,
+                max_primitives: 128,
+                topology: 2,
+                lds_bytes: 0,
+            }),
+            1 << 8,
+        ),
+        (
+            "compute",
+            HwStage::Cs,
+            StageIo::Cs(ComputeIo {
+                rsrc2: 1 << 15,
+                threads: [64, 1, 1],
+            }),
+            1 << 12,
+        ),
+    ];
+    for (name, stage, stage_io, default) in cases {
+        assert_eq!(loop_cap_of(stage, stage_io), cap(default), "{name} loops");
+    }
+}
+
+/// R: docs/research/shortcut-sites-audit.md section 3 item 9, section 5 item 8.
+/// The identity channel order of the GFX10 buffer-format table
+/// (`emit/lower.rs:262-295`) is what the deliberate descriptor channel-swizzle
+/// shortcut at `:7723` relies on: channels are read from the lowest bits up
+/// and no swizzle is applied. Each family's first and last format number are
+/// pinned, so a renumbered or reordered family trips the test.
+#[test]
+fn buffer_format_family_boundaries_are_pinned() {
+    use super::Numeric::*;
+    // (first number, last number, channel widths from the lowest bits, first
+    // conversion, last conversion); 6+7+6+3+7+7+7+6+6+6+3+7+3+3 = 77 formats.
+    let rows: [(u8, u8, &[u32], Numeric, Numeric); 14] = [
+        (1, 6, &[8], Unorm, Sint),
+        (7, 13, &[16], Unorm, Float),
+        (14, 19, &[8, 8], Unorm, Sint),
+        (20, 22, &[32], Uint, Float),
+        (23, 29, &[16, 16], Unorm, Float),
+        (30, 36, &[11, 11, 10], Unorm, Float),
+        (37, 43, &[10, 11, 11], Unorm, Float),
+        (44, 49, &[2, 10, 10, 10], Unorm, Sint),
+        (50, 55, &[10, 10, 10, 2], Unorm, Sint),
+        (56, 61, &[8, 8, 8, 8], Unorm, Sint),
+        (62, 64, &[32, 32], Uint, Float),
+        (65, 71, &[16, 16, 16, 16], Unorm, Float),
+        (72, 74, &[32, 32, 32], Uint, Float),
+        (75, 77, &[32, 32, 32, 32], Uint, Float),
+    ];
+    for &(first, last, bits, first_numeric, last_numeric) in rows.iter() {
+        assert_eq!(buffer_format(first), Some((bits, first_numeric)), "format {first}");
+        assert_eq!(buffer_format(last), Some((bits, last_numeric)), "format {last}");
+        // Every number of the family reads the same channel widths from the
+        // lowest bits: that identity is the contract the descriptor-swizzle
+        // shortcut relies on.
+        for number in first..=last {
+            assert_eq!(buffer_format(number).map(|(b, _)| b), Some(bits), "format {number}");
+        }
+        // A family ends where the next one starts: the neighbouring numbers
+        // carry a different channel list.
+        if first > 1 {
+            assert_ne!(
+                buffer_format(first - 1).map(|(b, _)| b),
+                Some(bits),
+                "format {} joined the family {first}..={last}",
+                first - 1
+            );
+        }
+        if last < 77 {
+            assert_ne!(
+                buffer_format(last + 1).map(|(b, _)| b),
+                Some(bits),
+                "format {} joined the family {first}..={last}",
+                last + 1
+            );
+        }
+    }
+    // Invalid, past the table: 1..=77 all have a family.
+    assert_eq!(buffer_format(0), None);
+    assert_eq!(buffer_format(78), None);
+    assert_eq!(
+        (1u8..=77).filter(|&f| buffer_format(f).is_some()).count(),
+        77
+    );
+}
+
+/// A one-thread compute program for [`lower_view_table_image`]: the view
+/// table in s0 (the texture's descriptor at entry 0, a raw UAV at entry 16),
+/// the image's address VGPRs written by `init`, `image` the two MIMG words,
+/// and the result stored from VGPR `vdata`.
+fn image_view_table_program(init: &[u32], image: [u32; 2], vdata: u32) -> Vec<u32> {
+    let mut words: Vec<u32> = vec![
+        0xBE80_0300 | 2 << 16, // s_mov_b32 s2, s0: the view table base
+        0xBE80_0380 | 3 << 16, // s_mov_b32 s3, 0
+    ];
+    // s_load_dwordx8 s[8:15], s[2:3], 0: the texture's descriptor.
+    words.extend_from_slice(&[0x3D << 26 | 0x03 << 18 | 8 << 6 | (2 >> 1), 125 << 25]);
+    // s_load_dwordx4 s[20:23], s[2:3], 64: the raw UAV's.
+    words.extend_from_slice(&[
+        0x3D << 26 | 0x02 << 18 | 20 << 6 | (2 >> 1),
+        125 << 25 | 64,
+    ]);
+    words.extend_from_slice(init);
+    // A valid immediate sampler descriptor in s[16:19], the test's own words:
+    // the sample uses it; the gather reads it only for its handle.
+    for (k, w) in [0x0000_0092u32, 0x00C0_0000, 0x1850_0000, 0]
+        .into_iter()
+        .enumerate()
+    {
+        words.extend_from_slice(&[0xBE80_03FF | ((16 + k as u32) << 16), w]);
+    }
+    words.extend_from_slice(&image);
+    // buffer_store_dword v<vdata>, off, s[20:23], 0.
+    words.extend_from_slice(&[
+        0x38u32 << 26 | 0x1C << 18,
+        0x80u32 << 24 | (20u32 >> 2) << 16 | vdata << 8,
+    ]);
+    words.push(0xBF81_0000); // s_endpgm
+    words
+}
+
+/// Lowers `words` as the compute program [`image_view_table_program`] builds,
+/// running `inspect` on the emitted DXIL before it is finished.
+fn lower_view_table_image(
+    words: &[u32],
+    inspect: fn(&super::super::bitcode::Module),
+) -> Result<Lowered, crate::ShaderError> {
+    let native = NativeProgram {
+        stage: HwStage::Cs,
+        wave64: false,
+        vgprs: 16,
+        layout: vec![
+            RootParam {
+                root: RootType::Table,
+                table_offset_dwords: 0,
+                sgprs: 1,
+                base_register: 0,
+                user_data: 0,
+                slot: 0,
+            },
+            RootParam {
+                root: RootType::Constants,
+                table_offset_dwords: 0,
+                sgprs: 1,
+                base_register: 0,
+                user_data: 1,
+                slot: 1,
+            },
+        ],
+        used: vec![
+            UsedResource {
+                kind: ResourceType::Srv,
+                root: RootType::Table,
+                table_offset_dwords: 0,
+                lower_bound: 0,
+                stride: 0,
+                dwords: 8,
+                user_data: 0,
+                slot: 0,
+            },
+            UsedResource {
+                kind: ResourceType::Uav,
+                root: RootType::Table,
+                table_offset_dwords: 16,
+                lower_bound: 0,
+                stride: 0,
+                dwords: 4,
+                user_data: 0,
+                slot: 0,
+            },
+        ],
+        io: StageIo::Cs(ComputeIo {
+            // Two user SGPRs: the table at s0, the unused constants at s1.
+            rsrc2: 2 << 1,
+            threads: [1, 1, 1],
+        }),
+        code: words.iter().flat_map(|w| w.to_le_bytes()).collect(),
+    };
+    let p = ir::build(&native.code, false, native.vgprs).expect("ir::build");
+    let st = structure::structure(&p).expect("structure");
+    let res = resource::track(&p, &native.layout, native.stage, Some(&st))?;
+    let raised = io::raise(&p, &native).expect("io::raise");
+    INSPECT_OFFSETS.set(Some(inspect));
+    let lowered = lower(&Parts {
+        native: &native,
+        p: &p,
+        st: &st,
+        io: &raised,
+        res: &res,
+        inputs: Vec::new(),
+        outputs: Vec::new(),
+        prims: Vec::new(),
+        mesh_stride: 0,
+    });
+    INSPECT_OFFSETS.set(None);
+    lowered
+}
+
+/// The pins of the named-level gather shortcut (`emit/lower.rs:12552-12625`;
+/// audit section 3 items 5-6, section 5 item 5): a `gather4_l` is read as four
+/// texel loads of one whole level, the level rounded to nearest and the
+/// coordinates clamped, whatever the sampler says.
+fn check_gather_at_a_level(m: &super::super::bitcode::Module) {
+    // Four textureLoads at the level replace the gather.
+    assert_eq!(m.call_args("dx.op.textureLoad.f32").count(), 4, "four texels");
+    // The level's own dimensions are what the coordinates are clamped to: the
+    // lowering asks for the width, height and depth scalars (three calls).
+    assert_eq!(
+        m.call_args("dx.op.getDimensions").count(),
+        3,
+        "the level's dimensions"
+    );
+    // The level is rounded to a whole one: DXIL unary 26, round to nearest.
+    let rounds = m
+        .call_args("dx.op.unary.f32")
+        .map(|args| m.int_value(args[0]))
+        .filter(|op| *op == Some(26))
+        .count();
+    assert_eq!(rounds, 1, "the level is not rounded to a whole mip");
+    // The coordinates are clamped to the level's texel range: FMax 35, FMin 36.
+    let binary: Vec<i64> = m
+        .call_args("dx.op.binary.f32")
+        .filter_map(|args| m.int_value(args[0]))
+        .collect();
+    assert!(binary.contains(&35), "no lower coordinate clamp: {binary:?}");
+    assert!(binary.contains(&36), "no upper coordinate clamp: {binary:?}");
+    // The host's gather is not used (its implicit level reads level 0).
+    assert_eq!(
+        m.call_args("dx.op.textureGather.f32").count(),
+        0,
+        "the sampler's gather was emitted"
+    );
+}
+
+/// R: docs/research/shortcut-sites-audit.md section 3 items 5-6, section 5
+/// item 5. The fractional-level and sampler-addressing differences are
+/// GPU-observable only; this pins the emitted form the CPU side guarantees.
+#[test]
+fn gathers_at_a_named_level_read_four_whole_level_texels() {
+    // image_gather4_l: v2, v3 the coordinates, v4 the level.
+    let gather_l = [
+        0x3Cu32 << 26 | 0x44 << 18 | 1 << 8 | 1 << 3,
+        (16u32 >> 2) << 21 | (8u32 >> 2) << 16 | 8 << 8 | 2,
+    ];
+    // image_gather4_l_o: v2 the offset word, v3-v4 the coordinates, v5 the
+    // level (the form the title's meshlet culling reads).
+    let gather_l_o = [
+        0x3Cu32 << 26 | 0x54 << 18 | 1 << 8 | 1 << 3,
+        (16u32 >> 2) << 21 | (8u32 >> 2) << 16 | 8 << 8 | 2,
+    ];
+    let init_l = [
+        0x7E00_02F0 | 2 << 17, // v_mov_b32 v2, 0.5
+        0x7E00_02F0 | 3 << 17, // v_mov_b32 v3, 0.5
+        0x7E00_02F2 | 4 << 17, // v_mov_b32 v4, 1.0 (the level)
+    ];
+    let init_l_o = [
+        0x7E00_0280 | 2 << 17, // v_mov_b32 v2, 0 (the offset word)
+        0x7E00_02F0 | 3 << 17, // v_mov_b32 v3, 0.5
+        0x7E00_02F0 | 4 << 17, // v_mov_b32 v4, 0.5
+        0x7E00_02F2 | 5 << 17, // v_mov_b32 v5, 1.0 (the level)
+    ];
+    for (label, image, init) in [
+        ("gather4_l", gather_l, &init_l[..]),
+        ("gather4_l_o", gather_l_o, &init_l_o[..]),
+    ] {
+        let words = image_view_table_program(init, image, 8);
+        let _ = lower_view_table_image(&words, check_gather_at_a_level)
+            .unwrap_or_else(|e| panic!("{label}: {e}"));
+    }
+}
+
+/// R: docs/research/shortcut-sites-audit.md section 3 item 4, section 5 item 4;
+/// the marker at `emit/lower.rs:12333-12347`: outside a pixel program an
+/// `image_sample` becomes `sampleLevel` at level 0 (no screen derivatives
+/// exist). The level's value is a float constant the module test API cannot
+/// read, so the pin is the emitted form, which is what a fallback change
+/// would alter.
+#[test]
+fn non_pixel_samples_pin_level_zero() {
+    let image = [
+        0x3Cu32 << 26 | 0x20 << 18 | 1 << 8 | 1 << 3, // image_sample dmask:0x1, 2D
+        (16u32 >> 2) << 21 | (8u32 >> 2) << 16 | 8 << 8 | 2,
+    ];
+    let init = [
+        0x7E00_02F0 | 2 << 17, // v_mov_b32 v2, 0.5
+        0x7E00_02F0 | 3 << 17, // v_mov_b32 v3, 0.5
+    ];
+    let words = image_view_table_program(&init, image, 8);
+    let _ = lower_view_table_image(&words, |m| {
+        assert_eq!(
+            m.call_args("dx.op.sampleLevel.f32").count(),
+            1,
+            "one sampleLevel"
+        );
+        assert_eq!(
+            m.call_args("dx.op.sample.f32").count(),
+            0,
+            "a derivative sample in compute"
+        );
+        let args = m
+            .call_args("dx.op.sampleLevel.f32")
+            .next()
+            .expect("the sampleLevel call");
+        // opcode, handle, sampler, four coordinates, three offsets, the level.
+        assert_eq!(args.len(), 11, "the level is the last argument");
+    })
+    .unwrap_or_else(|e| panic!("image_sample in a compute program: {e}"));
+}
+

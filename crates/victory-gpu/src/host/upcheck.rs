@@ -600,7 +600,7 @@ fn look(host: &Host) -> Option<u64> {
         let dirty = shadow.card_dirty_now();
         let len = shadow.span().1 as usize & !3;
         // The CPU side is the pieces of a sparse holder, or the whole copy's bytes (a dense holder,
-        // shared or file-backed; the staging a copy has is a GPU buffer only when it is shared).
+        // shared or file-backed; the dense side a copy has is a GPU buffer only when it is shared).
         let spans: Vec<(usize, usize)> = match shadow.sparse_pieces() {
             Some(spans) => {
                 sparse += 1;
@@ -645,8 +645,8 @@ fn look(host: &Host) -> Option<u64> {
     }
     let size = (pieces.len() as u64 * ANSWER).next_multiple_of(256);
     let (found, answers) = host.shared_buffer(size)?;
-    // Sparse copies have no staging: one scratch buffer each holds their CPU side, filled from the
-    // pieces (design section 78).
+    // Sparse copies have no dense side: one scratch buffer each holds their CPU side, filled from
+    // the pieces (design section 78).
     let mut scratches: Vec<(u64, ID3D12Resource, *mut u8)> = Vec::new();
     // Bounds and mapping guards (design section 123): the r115 title crash was an access violation
     // this loop's copies can cause if a scratch is mapped at null or a sparse span lies outside the
@@ -654,7 +654,7 @@ fn look(host: &Host) -> Option<u64> {
     let mut bad_spans = 0u64;
     let mut null_scratch = 0u64;
     for shadow in &copies {
-        if !shadow.card_sides().is_some_and(|(staging, ..)| staging.is_none()) {
+        if !shadow.card_sides().is_some_and(|(dense_side, ..)| dense_side.is_none()) {
             continue;
         }
         let len = (shadow.span().1 as usize).min(u32::MAX as usize);
@@ -716,7 +716,7 @@ fn look(host: &Host) -> Option<u64> {
             let mut bound = 0;
             for (i, (shadow, at, n)) in pieces.iter().enumerate() {
                 let cpu_gpu = match shadow.card_sides() {
-                    Some((Some(staging), ..)) => staging.GetGPUVirtualAddress(),
+                    Some((Some(dense_side), ..)) => dense_side.GetGPUVirtualAddress(),
                     _ => scratches
                         .iter()
                         .find(|(id, ..)| *id == shadow.id())
@@ -1278,7 +1278,8 @@ mod tests {
     #[test]
     #[ignore = "wants VICTORY_RELAY=2 VICTORY_RELAY_COPY=1 and a process of its own"]
     fn each_submission_reads_its_own_copy_in_pc_memory() {
-        each_reads_its_own(256 << 10, 0x8888, std::env::var_os("VICTORY_CARD_ALL").is_some_and(|v| v == "1"));
+        // 256 KiB stays in the PC's memory (below the card-copy size line), so it has one side.
+        each_reads_its_own(256 << 10, 0x8888, false);
     }
 
     /// What a draw of `list` reads at `at`: comes to `out`.
@@ -1435,8 +1436,7 @@ mod tests {
         in_order(0x9100, [LEN, LEN, LEN]);
     }
 
-    /// One in the card's memory, one in the PC's (one side without
-    /// `VICTORY_CARD_ALL`).
+    /// One in the card's memory, one in the PC's (one side: below the card-copy size line).
     #[test]
     #[ignore = "wants VICTORY_RELAY=2 VICTORY_RELAY_COPY=1 and a process of its own"]
     fn copies_stand_where_the_list_has_them_mixed() {
@@ -1708,20 +1708,10 @@ pub(crate) fn patrol_on() -> bool {
     *ON.get_or_init(|| std::env::var_os("VICTORY_UPCOPY_PATROL").is_some_and(|v| v == "1"))
 }
 
-/// `VICTORY_UPCOPY_NO_MIRROR=1`: while the up-copy check runs, let the no-mirror class stand too (the
-/// check's sparse adapter compares a copy without a CPU side against its pieces, design section 78).
-/// Off by default: the check's dense comparison wants the mirror as its reference. Its own switch, so
-/// the class gate can be reviewed apart from the class itself (workstream 2's "class gate as its own
-/// switch").
-pub(crate) fn no_mirror_gate() -> bool {
-    static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| no_mirror_gate_of(std::env::var_os("VICTORY_UPCOPY_NO_MIRROR").as_deref()))
-}
-
-/// The gate's value for an environment setting, kept apart from the environment for the test.
-fn no_mirror_gate_of(setting: Option<&std::ffi::OsStr>) -> bool {
-    setting.is_some_and(|v| v == "1")
-}
+// The no-mirror class gate (`VICTORY_UPCOPY_NO_MIRROR`, with its pure `no_mirror_gate_of` and the
+// `gate_tests` module) was retired in stage S4.3: stage S4.2 deleted the class it gated (every
+// carded copy is holder-less until its first declared shader write), so the gate had no decision
+// left to make. Design sections 110/112 are the superseded record of the failure it was built for.
 
 /// `VICTORY_UPCOPY_PATROL=1`: a layer command writes the target copy's card buffer (design section
 /// 97). Logs once per route, so the run says which of the layer's own writers reaches the target.
@@ -2001,16 +1991,3 @@ pub(crate) fn patrol_frame(host: &Host) {
     *last = Some((frame, first, begun, finished));
 }
 
-#[cfg(test)]
-mod gate_tests {
-    use super::*;
-    use std::ffi::OsStr;
-
-    #[test]
-    fn the_no_mirror_gate_is_its_own_switch_and_off_by_default() {
-        assert!(!no_mirror_gate_of(None));
-        assert!(no_mirror_gate_of(Some(OsStr::new("1"))));
-        assert!(!no_mirror_gate_of(Some(OsStr::new("0"))));
-        assert!(!no_mirror_gate_of(Some(OsStr::new("true"))));
-    }
-}

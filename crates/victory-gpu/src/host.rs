@@ -109,22 +109,189 @@ static IN_FLIGHT_CHECKED: std::sync::atomic::AtomicU64 = std::sync::atomic::Atom
 static IN_FLIGHT_VIOLATIONS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 static IN_FLIGHT_FIRST: Mutex<Option<String>> = Mutex::new(None);
 
-/// Sends a class copy took from title memory rather than from its staging resource
-/// because `VICTORY_SEND_TITLE=1` (the send-source bisect of design section 120):
-/// the forced sends and their bytes, for the memory line.
-pub(crate) static FORCED_TITLE_SENDS: [std::sync::atomic::AtomicU64; 2] = [const { std::sync::atomic::AtomicU64::new(0) }; 2];
+/// The buffer-reuse check ([reuse_check], `VICTORY_REUSE_CHECK=1`, off by
+/// default): pooled batch-argument scratch buffers ([BATCH_SPARES]) and the
+/// send memories of [send] handed out again while the submission that last
+/// used them may still read them. That window - a reset or a give-back that
+/// puts a buffer into a pool before the submission that named it has
+/// finished, and the next recording's clamp writing over bytes an
+/// ExecuteIndirect in the air still reads - is what the scratch-buffer audit
+/// left as the top candidate for the sparse device removals (DXGI
+/// 0x887A0006, no TDR, DRED stopping at EXECUTEINDIRECT over card-side-only
+/// arguments, no page fault: wrong bytes in memory still mapped, not a freed
+/// object). `[batch scratch, send memory]`: hand-outs looked at, those found
+/// early, and those held back by [scratch_keep_in_flight], and the first
+/// finding of each, for the memory line.
+static REUSE_CHECKED: [std::sync::atomic::AtomicU64; 2] = [const { std::sync::atomic::AtomicU64::new(0) }; 2];
+static REUSE_FOUND: [std::sync::atomic::AtomicU64; 2] = [const { std::sync::atomic::AtomicU64::new(0) }; 2];
+static REUSE_KEPT: [std::sync::atomic::AtomicU64; 2] = [const { std::sync::atomic::AtomicU64::new(0) }; 2];
+static REUSE_FIRST: [Mutex<Option<String>>; 2] = [const { Mutex::new(None) }; 2];
 
-/// The send-source bisect's line, for the memory report: what `VICTORY_SEND_TITLE=1`
-/// changed in this run, or none when the switch is off.
-pub(crate) fn send_source_line() -> Option<String> {
-    if !crate::toggled!("VICTORY_SEND_TITLE") {
-        return None;
+/// Batch scratch buffers a reset pooled while the submission that last read
+/// them may still be in the air: the window opening, counted apart from a
+/// hand-out from the pool (REUSE_FOUND[0]), with the first for the line.
+static BATCH_POOLED_IN_FLIGHT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static BATCH_FIRST_POOLED: Mutex<Option<String>> = Mutex::new(None);
+
+/// Sends into a copy in the card's memory that wrote bytes while the copy had
+/// no "before" hash (`Shadow::card_has_before` false): the sync list leaves
+/// such a copy's destination in `COPY_DEST` (or `UNORDERED_ACCESS` for the
+/// packed pairs) while a shader of the same submission may already read it as
+/// an SRV (the indirect clamp reads the title's argument buffer) - the D3D12
+/// copy -> shader-read visibility hazard. Counted always, not behind a switch:
+/// any run says whether the condition occurs. `[sends, bytes]`.
+static SEND_WITHOUT_BEFORE: [std::sync::atomic::AtomicU64; 2] = [const { std::sync::atomic::AtomicU64::new(0) }; 2];
+/// Those sends that got the closing transition
+/// (`COPY_DEST`/`UNORDERED_ACCESS` -> `NON_PIXEL_SHADER_RESOURCE`) after them.
+/// With `VICTORY_SEND_BARRIER=1` every counted send gets one - the engagement
+/// check the first hot-window pair reported (closed == always-counted on every
+/// line) - and with the switch off they stay at 0 (opt-in; the control arm).
+/// The confirmation block's first pair reversed the reported separation (its
+/// control was clean, its barrier run removed), so the barrier is not
+/// confirmed and stays opt-in. `[sends, bytes]`.
+static SEND_CLOSED_AFTER: [std::sync::atomic::AtomicU64; 2] = [const { std::sync::atomic::AtomicU64::new(0) }; 2];
+
+/// The send-transition diagnostic (`VICTORY_SEND_NO_TRANSITION_WHO=1`, off by
+/// default; prepared, not wired to the default path): the copies a send puts
+/// bytes into with no "before" hash - the ones the closing transition is for -
+/// named by copy id and title range, with coarse classes. Whether the title's
+/// shaders of the same submission read such a copy is not known where the send
+/// list is recorded (the bind-side half is the clamp-ring owner's diagnostic),
+/// so the classes here are the cheap ones: pages the title marked GPU-read-only
+/// (its XMem GPU protection, `crate::shadow::overlaps_gpu_readonly`), the
+/// title-sends copies, and the rest. `[candidates, GPU-read-only, title-sends,
+/// bytes]`, and the first [SEND_WHO_MOST] names for the line.
+static SEND_WHO: [std::sync::atomic::AtomicU64; 4] = [const { std::sync::atomic::AtomicU64::new(0) }; 4];
+static SEND_WHO_FIRST: Mutex<Vec<String>> = Mutex::new(Vec::new());
+/// Names [note_send_transition_who] keeps for [send_who_line].
+const SEND_WHO_MOST: usize = 8;
+
+
+/// The cap of the landing hold: `VICTORY_HOLD_LANDING_MS` is clamped to
+/// 0..=2000, so a mistyped value cannot stand the thread that lands flights
+/// for minutes.
+const HOLD_LANDING_CAP_MS: u64 = 2000;
+
+/// The deterministic-reproduction accelerator for the intermittent sparse
+/// device removals (`VICTORY_HOLD_LANDING_MS=<n>`, default 0: off): after a
+/// flight's fence has completed and before its landing merges what the card
+/// ran and frees its ranges, stand the thread that lands flights for `n` more
+/// milliseconds (`n` clamped to 0..=2000). Semantics, values and order are
+/// unchanged; only delivery is later, which widens the window between "the
+/// card wrote" and "the CPU has merged" that the sparse-vs-relay gradient
+/// points at (the removals happen in it, with the relay on), to test the
+/// removals' dose-response. Read once: a knob cannot change mid-run. Off, it
+/// is one `OnceLock` load and nothing else ([hold_landing]).
+fn hold_landing_ms() -> u64 {
+    static MS: OnceLock<u64> = OnceLock::new();
+    *MS.get_or_init(|| {
+        let asked = std::env::var_os("VICTORY_HOLD_LANDING_MS");
+        hold_landing_clamped(asked.as_deref().and_then(|v| v.to_str()))
+    })
+}
+
+/// The switch's value from its text: absent, empty, not a number or `0` is
+/// off; anything else is that many milliseconds, clamped to
+/// [`HOLD_LANDING_CAP_MS`].
+fn hold_landing_clamped(value: Option<&str>) -> u64 {
+    value
+        .and_then(|value| value.trim().parse::<u64>().ok())
+        .map_or(0, |ms| ms.min(HOLD_LANDING_CAP_MS))
+}
+
+/// The landing hold's counts since the start ([hold_landing_line]): the
+/// flights whose landing was held, the milliseconds the holds took in all,
+/// and the longest single hold.
+#[derive(Default)]
+struct HoldLanding {
+    flights: u64,
+    ms: u64,
+    max_ms: u64,
+}
+
+impl HoldLanding {
+    /// A landing held `flights` flights for `ms` milliseconds.
+    fn held(&mut self, flights: u64, ms: u64) {
+        self.flights += flights;
+        self.ms += ms;
+        self.max_ms = self.max_ms.max(ms);
     }
-    let [sends, bytes] = FORCED_TITLE_SENDS.each_ref().map(|c| c.load(Ordering::Relaxed));
-    Some(format!(
-        "title-memory sends forced for class copies with staging (VICTORY_SEND_TITLE): {sends} sends, {} MB",
-        bytes >> 20
-    ))
+
+    /// The line [hold_landing_line] prints.
+    fn line(&self) -> String {
+        format!(
+            "landing hold (VICTORY_HOLD_LANDING_MS): {} flights held, {} ms total, max {} ms",
+            self.flights, self.ms, self.max_ms
+        )
+    }
+}
+
+/// The landing hold's counts: written by the thread that lands flights
+/// ([hold_landing]), read by the memory report.
+static HOLD_LANDING: Mutex<HoldLanding> = Mutex::new(HoldLanding {
+    flights: 0,
+    ms: 0,
+    max_ms: 0,
+});
+
+/// The landing hold's line, for the memory report ([in_flight_line] carries
+/// it to the periodic placement line and to the removal report): always
+/// printed when the switch is on - a run that held nothing says so with
+/// zeros.
+fn hold_landing_line() -> String {
+    HOLD_LANDING.lock().unwrap_or_else(|e| e.into_inner()).line()
+}
+
+/// With [`hold_landing_ms`] on: stands the landing of `items` (the flights
+/// whose fences have completed, and what follows them) for that many
+/// milliseconds before their landing merges and frees their ranges
+/// ([`Host::relay_land`]), and counts it. The thread that lands flights is
+/// the only caller, so everything after is held with them; the wait counted
+/// is the one actually taken (the OS may oversleep), for the dose-response
+/// line.
+fn hold_landing(items: &[Late]) {
+    let ms = hold_landing_ms();
+    if ms == 0 {
+        return;
+    }
+    let flights = items.iter().filter(|item| matches!(item, Late::Run(_))).count() as u64;
+    if flights == 0 {
+        return;
+    }
+    let waiting = Instant::now();
+    std::thread::sleep(Duration::from_millis(ms));
+    HOLD_LANDING.lock().unwrap_or_else(|e| e.into_inner()).held(flights, waiting.elapsed().as_millis() as u64);
+}
+
+#[cfg(test)]
+#[test]
+fn the_landing_hold_reads_a_clamped_millisecond_count() {
+    // Off: unset, empty, not a number, zero.
+    assert_eq!(hold_landing_clamped(None), 0);
+    assert_eq!(hold_landing_clamped(Some("")), 0);
+    assert_eq!(hold_landing_clamped(Some("  ")), 0);
+    assert_eq!(hold_landing_clamped(Some("off")), 0);
+    assert_eq!(hold_landing_clamped(Some("-1")), 0);
+    assert_eq!(hold_landing_clamped(Some("0")), 0);
+    // On: the value asked for, whatever surrounds it.
+    assert_eq!(hold_landing_clamped(Some("1")), 1);
+    assert_eq!(hold_landing_clamped(Some(" 250 ")), 250);
+    assert_eq!(hold_landing_clamped(Some("2000")), HOLD_LANDING_CAP_MS);
+    // The cap: never more.
+    assert_eq!(hold_landing_clamped(Some("2001")), HOLD_LANDING_CAP_MS);
+    assert_eq!(hold_landing_clamped(Some("999999")), HOLD_LANDING_CAP_MS);
+}
+
+#[cfg(test)]
+#[test]
+fn a_landing_hold_counts_its_flights_its_time_and_its_longest_hold() {
+    let mut held = HoldLanding::default();
+    held.held(2, 500);
+    held.held(3, 1000);
+    assert_eq!(
+        held.line(),
+        "landing hold (VICTORY_HOLD_LANDING_MS): 5 flights held, 1500 ms total, max 1000 ms"
+    );
 }
 
 /// Whether a list whose newest submission is `submitted` (0: never submitted)
@@ -134,50 +301,297 @@ fn in_the_air(submitted: u64, finished: u64) -> bool {
     submitted > finished
 }
 
-/// The in-flight reset check's line, for the memory report: the checks made and
-/// the findings, or none when `VICTORY_IN_FLIGHT_CHECK=0`.
+/// The buffer-reuse and send-transition checks' line, for the memory report:
+/// the in-flight reset check's text when `VICTORY_IN_FLIGHT_CHECK` is on, the
+/// buffer-reuse check's when `VICTORY_REUSE_CHECK=1` ([reuse_line]), the
+/// landing hold's when `VICTORY_HOLD_LANDING_MS` is on ([hold_landing_line]),
+/// always the send closing-transition line ([send_barrier_line]), which is
+/// counted in every run, and the named send-transition candidates when
+/// `VICTORY_SEND_NO_TRANSITION_WHO=1` ([send_who_line]). The periodic
+/// placement line and the removal report both print the text
+/// (`crate::residency`), so this one function reaches both.
 pub(crate) fn in_flight_line() -> Option<String> {
-    if !crate::toggled!("VICTORY_IN_FLIGHT_CHECK") {
+    let mut text = String::new();
+    if crate::toggled!("VICTORY_IN_FLIGHT_CHECK") {
+        let checked = IN_FLIGHT_CHECKED.load(Ordering::Relaxed);
+        let violations = IN_FLIGHT_VIOLATIONS.load(Ordering::Relaxed);
+        let first = IN_FLIGHT_FIRST.lock().unwrap_or_else(|e| e.into_inner()).clone();
+        text.push_str(&match first {
+            None => format!(
+                "in-flight resets (VICTORY_IN_FLIGHT_CHECK): {checked} checks, none found a list reset, a prelude given back or a prelude re-recorded while its submission may still be in the air"
+            ),
+            Some(first) => format!(
+                "in-flight resets (VICTORY_IN_FLIGHT_CHECK): {checked} checks, {violations} findings; the first: {first}"
+            ),
+        });
+    }
+    if reuse_check() {
+        if !text.is_empty() {
+            text.push_str("; ");
+        }
+        text.push_str(&reuse_line());
+    }
+    if hold_landing_ms() > 0 {
+        if !text.is_empty() {
+            text.push_str("; ");
+        }
+        text.push_str(&hold_landing_line());
+    }
+    if !text.is_empty() {
+        text.push_str("; ");
+    }
+    text.push_str(&send_barrier_line());
+    if let Some(who) = send_who_line() {
+        text.push_str("; ");
+        text.push_str(&who);
+    }
+    // What the clamp of the indirect executions about to be recorded read: whether its source copy
+    // had a before hash and whether the record's bytes were dirty/pending/from title memory
+    // (`VICTORY_CLAMP_SRC_CHECK=1`; off by default). Aimed at the failing clamp's source.
+    if crate::asked_for!("VICTORY_CLAMP_SRC_CHECK") {
+        let line = crate::draw::clamp_src_line();
+        if !line.is_empty() {
+            text.push_str("; ");
+            text.push_str(&line);
+        }
+    }
+    // The GPU-side capture of the executed clamp records (`VICTORY_INDIRECT_CLAMP_RING=1`; off by
+    // default): reserved/executed/mismatched, what the clamp changed, CPU-side match rate, samples.
+    if crate::indirect::clamp_ring::on() {
+        let line = crate::indirect::clamp_ring::line();
+        if !line.is_empty() {
+            text.push_str("; ");
+            text.push_str(&line);
+        }
+    }
+    Some(text)
+}
+
+/// Whether the buffer-reuse check runs (`VICTORY_REUSE_CHECK=1`; off by
+/// default): pooled batch scratch buffers and send memories handed out before
+/// the submission that last used them finished are counted, warned once, and
+/// printed on the memory line.
+pub(crate) fn reuse_check() -> bool {
+    crate::asked_for!("VICTORY_REUSE_CHECK")
+}
+
+/// Whether a buffer is kept out of its pool until [FINISHED] passes the
+/// submission that last used it (`VICTORY_SCRATCH_KEEP_IN_FLIGHT=1`; off by
+/// default): the review switch for the scratch-buffer reuse window. A batch
+/// buffer a reset would pool early is retired ([retire_resource]); a send
+/// memory is held back until a landing reaches its number ([send::drain_reuse]).
+pub(crate) fn scratch_keep_in_flight() -> bool {
+    crate::asked_for!("VICTORY_SCRATCH_KEEP_IN_FLIGHT")
+}
+
+/// Whether a pool hand-off needs looking at: the check, the fix, or both. Both
+/// off: no stamp is written and no atomic is read, and the pools behave as
+/// before.
+fn reuse_stamp() -> bool {
+    reuse_check() || scratch_keep_in_flight()
+}
+
+/// Whether a pooled buffer whose stamp is `stamp` (the newest submission that
+/// may still read it, [STARTED]'s number; 0: not submitted) may be handed out
+/// when [FINISHED] is `finished`. False only when the last submission that could
+/// read it has not been recorded as finished: the window the check counts.
+fn reuse_too_early(stamp: u64, finished: u64) -> bool {
+    stamp > finished
+}
+
+/// A pool hand-out looked at, `kind` 0 batch scratch, 1 send memory.
+fn note_reuse_check(kind: usize) {
+    if reuse_check() {
+        REUSE_CHECKED[kind].fetch_add(1, Ordering::Relaxed);
+    }
+}
+
+/// A look at `kind` that found the buffer handed out before its previous
+/// submission finished (`found` says which), counted and warned once, the first
+/// kept for [reuse_line].
+fn note_reuse_found(kind: usize, found: String) {
+    if !reuse_check() {
+        return;
+    }
+    REUSE_FOUND[kind].fetch_add(1, Ordering::Relaxed);
+    {
+        let mut first = REUSE_FIRST[kind].lock().unwrap_or_else(|e| e.into_inner());
+        if first.is_none() {
+            *first = Some(found.clone());
+        }
+    }
+    static ONCE: [std::sync::Once; 2] = [std::sync::Once::new(), std::sync::Once::new()];
+    ONCE[kind].call_once(|| tracing::warn!("{found} (VICTORY_REUSE_CHECK)"));
+}
+
+/// `n` buffers of `kind` held back from their pool because their previous
+/// submission had not finished ([scratch_keep_in_flight]).
+fn note_reuse_kept(kind: usize, n: u64) {
+    if reuse_check() {
+        REUSE_KEPT[kind].fetch_add(n, Ordering::Relaxed);
+    }
+}
+
+/// `n` batch scratch buffers a reset would have pooled early (`window` the first
+/// such reset), counted when they are still pooled - with the fix on they are
+/// retired instead ([note_reuse_kept]).
+fn note_batch_pooled_in_flight(n: u64, window: String) {
+    if !reuse_check() || n == 0 {
+        return;
+    }
+    BATCH_POOLED_IN_FLIGHT.fetch_add(n, Ordering::Relaxed);
+    let mut first = BATCH_FIRST_POOLED.lock().unwrap_or_else(|e| e.into_inner());
+    if first.is_none() {
+        *first = Some(window);
+    }
+}
+
+/// The buffer-reuse check's line, for the memory report ([in_flight_line]
+/// carries it to the periodic placement line and to the removal report): the
+/// hand-outs checked and those found early, kind by kind, always printed when
+/// `VICTORY_REUSE_CHECK=1` - a run that finds none says so with zeros.
+fn reuse_line() -> String {
+    let [batch_checked, send_checked] = REUSE_CHECKED.each_ref().map(|c| c.load(Ordering::Relaxed));
+    let [batch_found, send_found] = REUSE_FOUND.each_ref().map(|c| c.load(Ordering::Relaxed));
+    let pooled = BATCH_POOLED_IN_FLIGHT.load(Ordering::Relaxed);
+    let [batch_kept, send_kept] = REUSE_KEPT.each_ref().map(|c| c.load(Ordering::Relaxed));
+    let kept = if scratch_keep_in_flight() {
+        format!("; kept out of the pool until FINISHED advanced (VICTORY_SCRATCH_KEEP_IN_FLIGHT): {batch_kept} batch scratch buffers, {send_kept} send memories")
+    } else {
+        String::new()
+    };
+    // (A send memory given back at a relay landing is pooled before FINISHED
+    // moves to its number - the landing stores that after its plans are given
+    // back - so a take in between is counted though the card had run the
+    // memory's work: a nonzero send count is not proof by itself; a batch one
+    // is, as a reset is only legal once FINISHED covers the list.)
+    let first = REUSE_FIRST
+        .each_ref()
+        .iter()
+        .find_map(|f| f.lock().unwrap_or_else(|e| e.into_inner()).clone());
+    let window = BATCH_FIRST_POOLED.lock().unwrap_or_else(|e| e.into_inner()).clone();
+    let first = match (first, window) {
+        (Some(found), _) => format!("; the first: {found}"),
+        (None, Some(window)) if pooled > 0 => format!("; the first window: {window}"),
+        _ => String::new(),
+    };
+    format!(
+        "buffer reuse (VICTORY_REUSE_CHECK): batch scratch: {batch_checked} checks, {batch_found} found in flight, {pooled} pooled while in flight; send memory: {send_checked} checks, {send_found} found in flight{kept}{first}"
+    )
+}
+
+/// Whether the send path records the closing transition of a copy that has no
+/// "before" hash (`VICTORY_SEND_BARRIER=1`; off by default - missing or `=0`
+/// is the control arm). The missing transition is the D3D12 copy ->
+/// shader-read visibility hazard for such a copy - it is left in
+/// `COPY_DEST` (or `UNORDERED_ACCESS` for the packed pairs) after the sync
+/// list's copies while a shader of the same submission (the indirect clamp
+/// reading the title's argument buffer) may already read it. Round 122's first
+/// hot-window pair read as sparse control (no transition) removed 2/2 vs
+/// sparse plus this transition clean 2/2, but the confirmation block's first
+/// pair reversed it: control clean, barrier removed. The barrier is therefore
+/// NOT confirmed and stays off by default; treat the separation as window
+/// noise until more evidence. The clamp-source diagnostic that names the
+/// reads is being added by the clamp-ring owner.
+pub(crate) fn send_barrier() -> bool {
+    crate::asked_for!("VICTORY_SEND_BARRIER")
+}
+
+/// A send wrote `bytes` into a copy in the card's memory that has no "before"
+/// hash: the sync list would leave it without a closing transition. Counted
+/// always, for [send_barrier_line].
+pub(crate) fn note_send_without_before(bytes: u64) {
+    SEND_WITHOUT_BEFORE[0].fetch_add(1, Ordering::Relaxed);
+    SEND_WITHOUT_BEFORE[1].fetch_add(bytes, Ordering::Relaxed);
+}
+
+/// The same send with `VICTORY_SEND_BARRIER=1`: the closing transition was
+/// added after its copies. Counted always, for [send_barrier_line] - this is
+/// the engagement check (equal to SEND_WITHOUT_BEFORE while the switch is on).
+pub(crate) fn note_send_closed_after(bytes: u64) {
+    SEND_CLOSED_AFTER[0].fetch_add(1, Ordering::Relaxed);
+    SEND_CLOSED_AFTER[1].fetch_add(bytes, Ordering::Relaxed);
+}
+
+/// Whether the send-transition diagnostic runs (`VICTORY_SEND_NO_TRANSITION_WHO=1`;
+/// off by default): the copies a send puts bytes into with no "before" hash are
+/// named and classed for [send_who_line]. Prepared, not part of the default
+/// path.
+pub(crate) fn send_no_transition_who() -> bool {
+    crate::asked_for!("VICTORY_SEND_NO_TRANSITION_WHO")
+}
+
+/// One send into a copy with no "before" hash, named for [send_who_line] when
+/// its switch is on: the copy's id and title range, the bytes sent, and the
+/// coarse classes - pages the title marked GPU-read-only (its XMem GPU
+/// protection, `crate::shadow::overlaps_gpu_readonly`), the title-sends class,
+/// and the rest. Whether the title's shaders of the same submission read the
+/// copy is not known where the send list is recorded (the bind-side half is the
+/// clamp-ring owner's diagnostic), so this is deliberately coarse.
+pub(crate) fn note_send_transition_who(shadow: &crate::shadow::Shadow, bytes: u64) {
+    if !send_no_transition_who() {
+        return;
+    }
+    let (start, len) = shadow.span();
+    let readonly = crate::shadow::overlaps_gpu_readonly(start, len);
+    let title_sends = shadow.title_sends();
+    SEND_WHO[0].fetch_add(1, Ordering::Relaxed);
+    SEND_WHO[3].fetch_add(bytes, Ordering::Relaxed);
+    if readonly {
+        SEND_WHO[1].fetch_add(1, Ordering::Relaxed);
+    }
+    if title_sends {
+        SEND_WHO[2].fetch_add(1, Ordering::Relaxed);
+    }
+    let mut first = SEND_WHO_FIRST.lock().unwrap_or_else(|e| e.into_inner());
+    if first.len() < SEND_WHO_MOST {
+        first.push(format!(
+            "copy {} title {start:#x}+{len:#x} ({} KB{}{})",
+            shadow.id(),
+            bytes >> 10,
+            if readonly { ", GPU-read-only" } else { "" },
+            if title_sends { ", title sends" } else { "" }
+        ));
+    }
+}
+
+/// The send closing-transition line, for the memory report ([in_flight_line]
+/// carries it to the periodic placement line and the removal report): sends of
+/// copies with no "before" hash, always counted, those that got the closing
+/// transition after them - equal to the first count while
+/// `VICTORY_SEND_BARRIER=1`, zero with the switch off (opt-in; the control
+/// arm). Always printed: a run that finds none says so with zeros.
+fn send_barrier_line() -> String {
+    let [sends, bytes] = SEND_WITHOUT_BEFORE.each_ref().map(|c| c.load(Ordering::Relaxed));
+    let [closed, closed_bytes] = SEND_CLOSED_AFTER.each_ref().map(|c| c.load(Ordering::Relaxed));
+    let how = if send_barrier() {
+        "recorded after them (VICTORY_SEND_BARRIER=1)"
+    } else {
+        "left out (opt-in: VICTORY_SEND_BARRIER=1 turns it on; the control arm)"
+    };
+    format!(
+        "send closing transitions (always counted): {sends} sends, {} MB sent into a copy with no before-hash (card_has_before false); closing transition {how}: {closed} sends, {} MB",
+        bytes >> 20,
+        closed_bytes >> 20
+    )
+}
+
+/// The send-transition diagnostic's line for the memory report, or none when
+/// `VICTORY_SEND_NO_TRANSITION_WHO` is off: the named candidates with their
+/// coarse classes (see [note_send_transition_who]) and the first few names.
+fn send_who_line() -> Option<String> {
+    if !send_no_transition_who() {
         return None;
     }
-    let checked = IN_FLIGHT_CHECKED.load(Ordering::Relaxed);
-    let violations = IN_FLIGHT_VIOLATIONS.load(Ordering::Relaxed);
-    let first = IN_FLIGHT_FIRST.lock().unwrap_or_else(|e| e.into_inner()).clone();
-    Some(match first {
-        None => format!(
-            "in-flight resets (VICTORY_IN_FLIGHT_CHECK): {checked} checks, none found a list reset, a prelude given back or a prelude re-recorded while its submission may still be in the air"
-        ),
-        Some(first) => format!(
-            "in-flight resets (VICTORY_IN_FLIGHT_CHECK): {checked} checks, {violations} findings; the first: {first}"
-        ),
-    })
+    let [sends, readonly, title_sends, bytes] = SEND_WHO.each_ref().map(|c| c.load(Ordering::Relaxed));
+    let first = SEND_WHO_FIRST.lock().unwrap_or_else(|e| e.into_inner()).clone();
+    Some(format!(
+        "send transition candidates named (VICTORY_SEND_NO_TRANSITION_WHO): {sends} copies, {} MB; {readonly} in pages the title marked GPU-read-only, {title_sends} title-sends copies; first: {}",
+        bytes >> 20,
+        first.join("; ")
+    ))
 }
 
-/// Whether a carded copy's send reads title memory instead of a staging resource:
-/// a class copy with no staging (a sparse pre-state - the stock path), or any class
-/// copy with `VICTORY_SEND_TITLE=1` (a dense pre-state's sends come from its staging
-/// resource otherwise: the send-source bisect of design section 120). Never for a
-/// copy outside the no-mirror class: its send reads its own CPU side.
-fn send_from_title(class_no_mirror: bool, has_staging: bool, forced: bool) -> bool {
-    class_no_mirror && (!has_staging || forced)
-}
-
-#[cfg(test)]
-#[test]
-fn a_send_reads_title_memory_for_class_copies_with_no_staging_or_when_forced() {
-    // The sparse pre-state's copies have no staging: their sends read title memory.
-    assert!(send_from_title(true, false, false));
-    // A dense promotion gave the copy staging: the stock send is a copy from it.
-    assert!(!send_from_title(true, true, false));
-    // The bisect forces the title-memory source for class copies that have staging too.
-    assert!(send_from_title(true, true, true));
-    assert!(send_from_title(true, false, true));
-    // A copy outside the class never reads title memory for its send, forced or not.
-    assert!(!send_from_title(false, true, false));
-    assert!(!send_from_title(false, false, false));
-    assert!(!send_from_title(false, true, true));
-    assert!(!send_from_title(false, false, true));
-}
 
 #[cfg(test)]
 #[test]
@@ -192,6 +606,20 @@ fn a_list_is_in_the_air_until_a_landing_reaches_its_submission() {
     // Its submission is newer than the newest landing: it may still be in the air.
     assert!(in_the_air(8, 7));
     assert!(in_the_air(1, 0));
+}
+
+#[cfg(test)]
+#[test]
+fn a_pooled_buffer_may_be_handed_out_only_once_its_owner_finished() {
+    // Never used: no submission may read it.
+    assert!(!reuse_too_early(0, 0));
+    assert!(!reuse_too_early(0, 7));
+    // FINISHED has reached its owner (and every submission before it): free.
+    assert!(!reuse_too_early(7, 7));
+    assert!(!reuse_too_early(6, 7));
+    // FINISHED has not reached its owner: the card may still read it.
+    assert!(reuse_too_early(8, 7));
+    assert!(reuse_too_early(1, 0));
 }
 
 /// A retired object, dropped on whatever thread finishes the submission.
@@ -941,6 +1369,12 @@ fn bury_lag() -> u64 {
 /// numbers come in order within each thread's shard.
 fn bury(finished: u64) {
     uav_pool::drain_retired_uavs(finished);
+    // Send memories held back for the buffer-reuse check
+    // (`VICTORY_SCRATCH_KEEP_IN_FLIGHT=1`) go into their pool now that
+    // FINISHED has reached the submissions that used them.
+    if scratch_keep_in_flight() {
+        send::drain_reuse(finished);
+    }
     let finished = finished.saturating_sub(bury_lag());
     let timing = relay_timing().then(Instant::now);
     let mut done: Vec<(u64, Retired)> = Vec::new();
@@ -1096,6 +1530,21 @@ pub(crate) fn log_removal_context() {
         video[3] >> 20
     );
     tracing::error!("at the removal, the layer's memory: {}", crate::residency::placement_at_removal());
+    if crate::asked_for!("VICTORY_CLAMP_SRC_CHECK") {
+        tracing::error!("at the removal, {}", crate::draw::clamp_src_line());
+    }
+    if crate::indirect::clamp_ring::on() {
+        // The fallback faulting list for the clamp ring's report (printed after the device-removed
+        // data below, which feeds it the DRED stopped list when that list is one of the oldest
+        // uncompleted flight's): the flight's first list. Its raw command-list pointer is the
+        // journal's key.
+        let (_, unfinished) = flights_at_removal();
+        if let Some(&(_, raw)) = unfinished.first().and_then(|flight| flight.lists.first()) {
+            if raw != 0 {
+                crate::indirect::clamp_ring::faulting_list(raw);
+            }
+        }
+    }
     // (Design section 146) What the lists alive at the removal's clamps wrote into the memory the
     // CPU maps, when the budget is kept there (`VICTORY_INDIRECT_CARD_BUDGET=0`): the largest group
     // count a dispatch record asked for (word 5), how many the review cap cut (6), the threads
@@ -1113,12 +1562,25 @@ pub(crate) fn log_removal_context() {
             notes.len()
         );
     }
+    // The submissions the card had not run when it went, oldest first: the
+    // layer's own list of what the DRED breadcrumbs' stopped lists belong to.
+    // Each list is printed as its number at its command-list pointer: the N of
+    // its debug name ("victory host list N"), and the address the clamp ring's
+    // journal names the list by. Printed once, always: a failing run has to say
+    // which of its flights the card was stopped in, whether or not breadcrumbs
+    // were kept.
+    tracing::error!("at the removal, {}", removal_flights_line());
     if trail_on() || dred_any() {
         tracing::error!("when the host device went: {}", removal_context());
         if dred_any() {
             let data = host.map(|h| h.removal_data(&[])).unwrap_or_default();
             tracing::error!("device-removed data{}", if data.is_empty() { "; none" } else { &data });
         }
+    }
+    if crate::indirect::clamp_ring::on() {
+        // Printed after the device-removed data so the DRED stopped-list loop can feed the ring
+        // the stopped list's pointer (the oldest flight's first list is the fallback set above).
+        tracing::error!("at the removal, {}", crate::indirect::clamp_ring::at_removal());
     }
 }
 
@@ -1433,12 +1895,9 @@ fn inplace_notes(level: u8, late: bool) -> (bool, bool) {
 fn say_separation_switches() {
     const NAMED: &[&str] = &[
         "VICTORY_CARD_BUFFERS_MIN_KB",
-        "VICTORY_CARD_ALL",
         "VICTORY_CARD_WINDOWS_MB",
-        "VICTORY_WINDOWS_OWN",
         "VICTORY_WINDOWS_BAR_MB",
         "VICTORY_SEND_BAR",
-        "VICTORY_SEND_TITLE",
         "VICTORY_WC_BAR",
         "VICTORY_WC_NO_BACK",
         "VICTORY_INPLACE",
@@ -1475,14 +1934,7 @@ fn say_separation_switches() {
             crate::inplace::level()
         );
     }
-    if one("VICTORY_CARD_ALL") {
-        tracing::warn!(
-            "memory separation: VICTORY_CARD_ALL gives refused copies a second system-memory side, counted with the card copies; it does not make them device-local"
-        );
-    }
-    if one("VICTORY_WINDOWS_OWN") {
-        tracing::warn!("memory separation: VICTORY_WINDOWS_OWN gives windows a second system-memory side");
-    }
+
     if one("VICTORY_SEND_BAR") || one("VICTORY_WC_BAR") || value("VICTORY_WINDOWS_BAR_MB").is_some_and(|v| v.trim().parse::<u64>().is_ok_and(|mb| mb != 0)) {
         tracing::warn!(
             "memory separation: CPU-mapped VRAM in use (VICTORY_SEND_BAR/VICTORY_WINDOWS_BAR_MB/VICTORY_WC_BAR): the CPU writes GPU memory through the bus"
@@ -1787,6 +2239,124 @@ mod tests {
         assert_eq!(retry.attempt(recovered, || Ok::<_, ()>(43)), Some(Ok(43)));
     }
 
+    /// The removal report names the flights the card had not run, oldest
+    /// first, with the numbers of the lists they hold (the N of the DRED name
+    /// "victory host list N"): the oldest is the one a device loss is blamed
+    /// on, and a stopped list has to be one of its lists.
+    #[test]
+    fn the_removal_report_names_the_oldest_flight_the_card_had_not_run() {
+        let flights = [
+            super::Unfinished { number: 5341, fence: 5341, lists: vec![(1361, 0x1bacad5c000), (1362, 0x1bacad5c100)] },
+            super::Unfinished { number: 5342, fence: 5348, lists: vec![(1400, 0x1bacad5d000)] },
+        ];
+        assert_eq!(
+            super::flights_report_line(super::FlightSource::Line, &flights),
+            "the flights the card had not run, oldest first (still in the line; 2 in all, 3 host lists in them; \
+             a list is N@0xaddress: N is the N of its DRED debug name \"victory host list N\", address its \
+             command-list pointer (the clamp ring's journal names it by that)): \
+             the oldest #5341 fence 5341, 2 lists: 1361@0x1bacad5c000, 1362@0x1bacad5c100; \
+             #5342 fence 5348, 1 list: 1400@0x1bacad5d000"
+        );
+        // The rest are counted, lists of a flight and flights after the report's
+        // own few alike.
+        let many: Vec<super::Unfinished> = (0..super::REMOVAL_FLIGHTS_MOST + 1)
+            .map(|i| super::Unfinished {
+                number: i as u64,
+                fence: i as u64,
+                lists: (0..super::REMOVAL_LISTS_MOST + 2).map(|l| (100 + l as u32, 0x1b00 + l)).collect(),
+            })
+            .collect();
+        let line = super::flights_report_line(super::FlightSource::Taken, &many);
+        assert!(
+            line.contains("8 lists: 100@0x1b00, 101@0x1b01, 102@0x1b02, 103@0x1b03, 104@0x1b04, 105@0x1b05 (+2 more)"),
+            "{line}"
+        );
+        assert!(line.ends_with("; 1 more flight"), "{line}");
+    }
+
+    /// A list a DRED breadcrumb stopped in is named back to the layer's own
+    /// numbering: its number is the N of its name, and the flight it is in says
+    /// whether it is the oldest uncompleted one - the one a device loss is
+    /// blamed on - or a later one.
+    #[cfg(feature = "diagnostics")]
+    #[test]
+    fn a_stopped_list_is_matched_to_the_flight_it_was_in() {
+        let flights = [
+            super::Unfinished { number: 5341, fence: 5341, lists: vec![(1361, 0x1bacad5c000), (1362, 0x1bacad5c100)] },
+            super::Unfinished { number: 5342, fence: 5348, lists: vec![(1400, 0x1bacad5d000)] },
+        ];
+        assert_eq!(
+            super::stopped_list_flight(Some(1361), Some(0), Some(0x1bacad5c000), super::FlightSource::Line, &flights),
+            "; our list 1361 at 0x1bacad5c000, oldest flight #5341"
+        );
+        assert_eq!(
+            super::stopped_list_flight(Some(1400), Some(1), Some(0x1bacad5d000), super::FlightSource::Taken, &flights),
+            "; our list 1400 at 0x1bacad5d000, flight #5342 (not the oldest, #5341)"
+        );
+        assert_eq!(
+            super::stopped_list_flight(Some(1038), None, Some(0x1bacad5f000), super::FlightSource::Line, &flights),
+            "; our list 1038 at 0x1bacad5f000, not in flight"
+        );
+        assert_eq!(
+            super::stopped_list_flight(None, None, Some(0x1bacad5f000), super::FlightSource::Line, &flights),
+            "; our list ? at 0x1bacad5f000, not in flight"
+        );
+        assert_eq!(
+            super::stopped_list_flight(None, None, None, super::FlightSource::Line, &flights),
+            "; our list ?, not in flight"
+        );
+        assert_eq!(
+            super::stopped_list_flight(Some(1361), Some(0), Some(0x1bacad5c000), super::FlightSource::Unreadable, &flights),
+            "; our list 1361 at 0x1bacad5c000, the line's lock was held"
+        );
+    }
+
+    /// The commands around a stop are named by the operation names of the
+    /// Windows headers, the SETMARKER entries among them, and the stop and the
+    /// two commands after it carry their marker texts (the root arguments); the
+    /// list's indirect executions are marked with their ordinal, and an
+    /// operation the headers do not name is printed as its number.
+    #[cfg(feature = "diagnostics")]
+    #[test]
+    fn the_commands_around_a_stop_are_named_and_their_root_arguments_shown() {
+        use windows::Win32::Graphics::Direct3D12::{
+            D3D12_AUTO_BREADCRUMB_OP, D3D12_AUTO_BREADCRUMB_OP_BEGIN_COMMAND_LIST, D3D12_AUTO_BREADCRUMB_OP_DISPATCH,
+            D3D12_AUTO_BREADCRUMB_OP_DRAWINSTANCED, D3D12_AUTO_BREADCRUMB_OP_EXECUTEINDIRECT,
+            D3D12_AUTO_BREADCRUMB_OP_RESOURCEBARRIER, D3D12_AUTO_BREADCRUMB_OP_SETMARKER,
+        };
+        // A list's commands: the list's start, a draw's marker and the draw, a
+        // dispatch's marker and the dispatch, its first indirect execution, a
+        // barrier.
+        let history = [
+            D3D12_AUTO_BREADCRUMB_OP_BEGIN_COMMAND_LIST,
+            D3D12_AUTO_BREADCRUMB_OP_SETMARKER,
+            D3D12_AUTO_BREADCRUMB_OP_DRAWINSTANCED,
+            D3D12_AUTO_BREADCRUMB_OP_SETMARKER,
+            D3D12_AUTO_BREADCRUMB_OP_DISPATCH,
+            D3D12_AUTO_BREADCRUMB_OP_EXECUTEINDIRECT,
+            D3D12_AUTO_BREADCRUMB_OP_RESOURCEBARRIER,
+        ];
+        let markers = [
+            (1u32, "draw 3x1 [pipeline a]".to_owned()),
+            (3u32, "dispatch 4x1x1 [compute b] u4=0x1000 [heap 7: a view]".to_owned()),
+        ];
+        assert_eq!(
+            super::commands_around_stop(&history, &markers, 2),
+            "; its commands 0..=6 around the stop (the Windows headers' names; the stop and the two after it in full): \
+             command 0 (op BEGIN_COMMAND_LIST): no marker; \
+             command 1 (op SETMARKER): a marker; \
+             command 2 (op DRAWINSTANCED): draw 3x1 [pipeline a]; \
+             command 3 (op SETMARKER): dispatch 4x1x1 [compute b] u4=0x1000 [heap 7: a view]; \
+             command 4 (op DISPATCH): dispatch 4x1x1 [compute b] u4=0x1000 [heap 7: a view]; \
+             command 5 (op EXECUTEINDIRECT, the list's indirect execution 0): no marker; \
+             command 6 (op RESOURCEBARRIER): no marker"
+        );
+        // An operation the headers do not name is printed as its number.
+        let unknown = [D3D12_AUTO_BREADCRUMB_OP(99)];
+        let line = super::commands_around_stop(&unknown, &[], 0);
+        assert!(line.contains("command 0 (op 99): no marker"), "{line}");
+    }
+
     /// A list of ours is found by its name, with the debug layer's note or not.
     #[cfg(feature = "diagnostics")]
     #[test]
@@ -2012,8 +2582,12 @@ mod tests {
 }
 
 /// Scratch buffers of batched clamps that lists which have run gave back
-/// ([`HostList::reset`]), in the common state, for the next list to batch.
-static BATCH_SPARES: Mutex<Vec<ID3D12Resource>> = Mutex::new(Vec::new());
+/// ([`HostList::reset`]), in the common state, for the next list to batch, each
+/// stamped with the newest submission that may still read it ([`STARTED`]'s
+/// number; 0: not submitted). `take_batch_spare` compares the stamp with
+/// [FINISHED]: the buffer-reuse check counts a hand-out before the card has
+/// finished that submission, the review fix retires it instead.
+static BATCH_SPARES: Mutex<Vec<(ID3D12Resource, u64)>> = Mutex::new(Vec::new());
 /// How many of them are kept (64 KiB each; the system counts 256 KiB).
 const BATCH_SPARES_KEPT: usize = 512;
 
@@ -2127,6 +2701,11 @@ pub(crate) struct HostList {
     /// With `crate::cardmeter::pipelines`: the pair of the pipeline bound
     /// last, open until the next one is bound or the list closes.
     pipeline_meter: AtomicU32,
+    /// The number this list's debug name ends in ("victory host list 7",
+    /// [`next_list_number`]), in every build: the device-removed report prints
+    /// it for the lists of a flight, so the DRED breadcrumbs' stopped list
+    /// ("victory host list N") can be matched to one ([removal_flights_line]).
+    number: u32,
     /// The texts of the markers `note_op` set, in order (for device-removed
     /// data without marker texts), with the host GPU range a copy reads.
     #[cfg(feature = "diagnostics")]
@@ -2832,6 +3411,16 @@ fn list_number(name: &str) -> Option<u32> {
     let rest = name.strip_prefix("victory host list ")?;
     let digits = rest.split(' ').next()?;
     (rest.len() == digits.len() || rest[digits.len()..].starts_with(" (")).then(|| digits.parse().ok()).flatten()
+}
+
+/// The next host list's number: the N of its debug name "victory host list N"
+/// when device-removed data is on ([`list_number`]), and, in every build, what
+/// the device-removed report matches the DRED breadcrumbs' stopped lists to the
+/// flights the card had not run ([`removal_flights_line`]). One relaxed
+/// `fetch_add` at the making of a list.
+fn next_list_number() -> u32 {
+    static NUMBER: AtomicU32 = AtomicU32::new(0);
+    NUMBER.fetch_add(1, Ordering::Relaxed)
 }
 
 /// Indirect mesh dispatches since the last frame line: the largest group
@@ -5008,6 +5597,217 @@ impl Line {
     }
 }
 
+/// A submission of ours the card had not run when the device was removed, as
+/// the report names it: its number and fence value, and its host lists, each
+/// with the number of its debug name ([`HostList::number`], the N of the DRED
+/// name "victory host list N") and its raw address (the pointer a DRED
+/// breadcrumb names the list it stopped in by, and the one the clamp ring's
+/// journal names the list by).
+#[derive(Clone)]
+struct Unfinished {
+    number: u64,
+    fence: u64,
+    lists: Vec<(u32, usize)>,
+}
+
+impl Unfinished {
+    /// The flight's own numbers and the lists it holds.
+    fn of(number: u64, fence: u64, lists: &[crate::list::Detached]) -> Unfinished {
+        Unfinished {
+            number,
+            fence,
+            lists: lists
+                .iter()
+                .map(|list| (list.host().number, list.host().list.as_raw() as usize))
+                .collect(),
+        }
+    }
+}
+
+/// Where [`flights_at_removal`] found the submissions the card had not run.
+#[derive(Clone, Copy)]
+enum FlightSource {
+    /// Still in [`LINE`]: the relay had not taken them to land.
+    Line,
+    /// Taken out of [`LINE`] by the settle or landing whose own check found
+    /// the card gone ([`TAKEN_AT_REMOVAL`]).
+    Taken,
+    /// Neither could be read: the line's lock was held.
+    Unreadable,
+}
+
+/// The flights a settle or a landing had taken out of [`LINE`] when its check
+/// found the device removed: the card's fences all read `u64::MAX` once it is
+/// gone, so the whole line was taken to be landed, and those are exactly the
+/// submissions a DRED report names as stopped (they never finished on the
+/// card). Written only at a removal, so nothing on the ordinary path pays for
+/// it.
+static TAKEN_AT_REMOVAL: Mutex<Option<Vec<Unfinished>>> = Mutex::new(None);
+
+/// [`TAKEN_AT_REMOVAL`], if a removal's settle or landing has written it.
+fn taken_at_removal() -> Option<Vec<Unfinished>> {
+    TAKEN_AT_REMOVAL.lock().unwrap_or_else(|e| e.into_inner()).clone()
+}
+
+/// The flights [`LINE`] holds, oldest first: the relay lands only the flights
+/// whose fence the card has reached, so these are the submissions the card had
+/// not run. `None` if the line's lock stays held (the report may be made by a
+/// thread that holds it: the report says so instead of hanging).
+fn line_flights() -> Option<Vec<Unfinished>> {
+    for _ in 0..8 {
+        if let Ok(line) = LINE.try_lock() {
+            return Some(
+                line.line
+                    .iter()
+                    .filter_map(|item| match item {
+                        Late::Run(flight) => Some(Unfinished::of(flight.number, flight.fence, &flight.lists)),
+                        _ => None,
+                    })
+                    .collect(),
+            );
+        }
+        // Another thread holds it for the moment: give it that moment.
+        std::thread::yield_now();
+    }
+    None
+}
+
+/// The submissions of ours the card had not run when it was removed, oldest
+/// first, and where the report found them.
+///
+/// They are what [`LINE`] still holds, unless a settle or a landing has taken
+/// the line already: a removed device makes every fence read `u64::MAX`, so
+/// the line is taken to be landed whole and noted in [`TAKEN_AT_REMOVAL`]
+/// before the removal is reported. The report may come from another thread a
+/// moment earlier, so an empty line is given a few milliseconds for that note
+/// before it is reported as none.
+fn flights_at_removal() -> (FlightSource, Vec<Unfinished>) {
+    for attempt in 0..4 {
+        if let Some(flights) = taken_at_removal() {
+            return (FlightSource::Taken, flights);
+        }
+        match line_flights() {
+            None => return (FlightSource::Unreadable, Vec::new()),
+            Some(flights) if !flights.is_empty() => return (FlightSource::Line, flights),
+            Some(_) => {}
+        }
+        if attempt < 3 {
+            std::thread::sleep(Duration::from_millis(1));
+        }
+    }
+    (FlightSource::Line, Vec::new())
+}
+
+/// The most flights, and the most lists of one flight, the device-removed
+/// report prints: the rest are counted, as a 57 KB crash report has to stay
+/// readable.
+const REMOVAL_FLIGHTS_MOST: usize = 16;
+const REMOVAL_LISTS_MOST: usize = 6;
+
+/// The device-removed report's line for the submissions the card had not run
+/// ([`flights_at_removal`]), oldest first: each one's number and fence, how
+/// many host lists it holds, and each list as its number (the N of the DRED
+/// debug name "victory host list N") at its command-list pointer (the address
+/// the clamp ring's journal names it by). The oldest is the submission a device
+/// loss is blamed on, so it is named as such, and the lists it holds are what a
+/// DRED stopped list has to be one of.
+fn removal_flights_line() -> String {
+    let (source, flights) = flights_at_removal();
+    if flights.is_empty() {
+        return match source {
+            FlightSource::Unreadable => "the line of flights ahead could not be read (its lock was held)".to_owned(),
+            FlightSource::Line | FlightSource::Taken if !late() => "no submissions were sent ahead (VICTORY_LATE_WAIT is off), so no flight is kept in the line".to_owned(),
+            FlightSource::Line | FlightSource::Taken if !relay() => "no flights were in the line (VICTORY_RELAY=0: the submitting thread takes and settles them itself)".to_owned(),
+            FlightSource::Line | FlightSource::Taken => "the relay had no uncompleted flight in its line when the card went (it had run everything sent to it)".to_owned(),
+        };
+    }
+    flights_report_line(source, &flights)
+}
+
+/// [`removal_flights_line`] for the flights found, as the report writes them.
+fn flights_report_line(source: FlightSource, flights: &[Unfinished]) -> String {
+    let lists: usize = flights.iter().map(|flight| flight.lists.len()).sum();
+    let found = match source {
+        FlightSource::Unreadable => "unreadable",
+        FlightSource::Line => "still in the line",
+        FlightSource::Taken => "taken out of the line to be landed when the card was found gone",
+    };
+    let mut text = format!(
+        "the flights the card had not run, oldest first ({found}; {} in all, {lists} host lists in them; \
+         a list is N@0xaddress: N is the N of its DRED debug name \"victory host list N\", address its \
+         command-list pointer (the clamp ring's journal names it by that)): ",
+        flights.len()
+    );
+    for (at, flight) in flights.iter().take(REMOVAL_FLIGHTS_MOST).enumerate() {
+        if at > 0 {
+            text.push_str("; ");
+        }
+        let shown: Vec<String> = flight
+            .lists
+            .iter()
+            .take(REMOVAL_LISTS_MOST)
+            .map(|&(number, at)| format!("{number}@0x{at:x}"))
+            .collect();
+        let more = flight.lists.len().saturating_sub(shown.len());
+        let mut held = shown.join(", ");
+        if more > 0 {
+            held.push_str(&format!(" (+{more} more)"));
+        }
+        if held.is_empty() {
+            held.push_str("none");
+        }
+        text.push_str(&format!(
+            "{}#{} fence {}, {} list{}: {held}",
+            if at == 0 { "the oldest " } else { "" },
+            flight.number,
+            flight.fence,
+            flight.lists.len(),
+            if flight.lists.len() == 1 { "" } else { "s" }
+        ));
+    }
+    let rest = flights.len().saturating_sub(REMOVAL_FLIGHTS_MOST);
+    if rest > 0 {
+        text.push_str(&format!("; {rest} more flight{}", if rest == 1 { "" } else { "s" }));
+    }
+    text
+}
+
+/// (diagnostics) The device-removed report's words for the list a DRED
+/// breadcrumb stopped in: the layer's own number for it ([`list_number`] of the
+/// name, or the caller's list it matched), the pointer of its command list (what
+/// the clamp ring's journal names the list by), and which of the flights the
+/// card had not run holds it (`place`, the position in `flights`, whose first
+/// is the oldest - the one a device loss is blamed on). The pointer is printed
+/// even when the number is unknown or the list is not one of ours: it is what
+/// joins the DRED stopped list to the ring's records.
+#[cfg(feature = "diagnostics")]
+fn stopped_list_flight(
+    ours: Option<u32>,
+    place: Option<usize>,
+    pointer: Option<usize>,
+    source: FlightSource,
+    flights: &[Unfinished],
+) -> String {
+    let at = pointer.map(|at| format!(" at 0x{at:x}")).unwrap_or_default();
+    let Some(number) = ours else {
+        return match source {
+            FlightSource::Unreadable => format!("; our list ?{at}, the line's lock was held"),
+            FlightSource::Line | FlightSource::Taken => format!("; our list ?{at}, not in flight"),
+        };
+    };
+    match source {
+        FlightSource::Unreadable => format!("; our list {number}{at}, the line's lock was held"),
+        FlightSource::Line | FlightSource::Taken => match place {
+            Some(0) => format!("; our list {number}{at}, oldest flight #{}", flights[0].number),
+            Some(flight) => format!(
+                "; our list {number}{at}, flight #{} (not the oldest, #{})",
+                flights[flight].number, flights[0].number
+            ),
+            None => format!("; our list {number}{at}, not in flight"),
+        },
+    }
+}
+
 /// Why flights were settled ([`LATE_STATS`]' places from 2 on).
 pub(crate) const WHY_SYNC: usize = 2;
 const WHY_CARD_DONE: usize = 3;
@@ -6309,7 +7109,15 @@ fn relay_worker() {
             }
         };
         match next {
-            Ok(items) => host.relay_land(items, &mut fetch),
+            Ok(items) => {
+                // `VICTORY_HOLD_LANDING_MS`: the card has run these flights and
+                // their landing is about to merge and free their ranges; stood
+                // first for the switch's milliseconds, which widens the window
+                // between the card's writes and their merge ([hold_landing]; one
+                // `OnceLock` load when off).
+                hold_landing(&items);
+                host.relay_land(items, &mut fetch)
+            }
             Err(target) => {
                 let waiting = std::time::Instant::now();
                 #[cfg(feature = "diagnostics")]
@@ -6532,7 +7340,7 @@ fn late_line(frames: f64) {
         if send::own() {
             let private_mib = crate::shadow::PRIVATE_CPU_BYTES.load(Ordering::Relaxed) >> 20;
             if private_mib != 0 {
-                tracing::info!(private_mib, "CPU mirrors in pageable process memory");
+                tracing::info!(private_mib, "dense pre-state sides in pageable process memory");
             }
             let t: Vec<f64> = send::STATS.iter().map(|r| r.swap(0, Ordering::Relaxed) as f64 / frames).collect();
             tracing::info!(
@@ -7037,6 +7845,10 @@ impl Host {
             if !lazy_prelude() {
                 *prelude.lock().unwrap_or_else(|e| e.into_inner()) = self.make_prelude().map(|p| (p, now_ms()));
             }
+            // The number its debug name ends in, named or not: the
+            // device-removed report matches the DRED breadcrumbs' stopped lists
+            // ("victory host list N") to the flights of ours by it.
+            let number = next_list_number();
             #[cfg(feature = "diagnostics")]
             let notes = std::sync::Arc::<Mutex<Vec<Note>>>::default();
             let pipelines = std::sync::Arc::<Mutex<std::collections::BTreeSet<String>>>::default();
@@ -7044,8 +7856,6 @@ impl Host {
             let indirects = indirects::Shared::default();
             #[cfg(feature = "diagnostics")]
             if dred_on() || dred_light() {
-                static NUMBER: AtomicU32 = AtomicU32::new(0);
-                let number = NUMBER.fetch_add(1, Ordering::Relaxed);
                 name(&list, || format!("victory host list {number}"));
                 let mut all = LIST_NOTES.lock().unwrap_or_else(|e| e.into_inner());
                 if number.is_multiple_of(256) {
@@ -7096,6 +7906,7 @@ impl Host {
                 _alive: Counted::new(),
                 meter: AtomicU32::new(meter),
                 pipeline_meter: AtomicU32::new(u32::MAX),
+                number,
                 #[cfg(feature = "diagnostics")]
                 notes,
                 #[cfg(feature = "diagnostics")]
@@ -7266,13 +8077,13 @@ impl Host {
         // The ranges this submission's shaders may write, per copy.
         let declared: Vec<Declared> = declared.iter().filter(|(shadow, _)| shadow.carded()).cloned().collect();
         let declared = if crate::picked::lands() { crate::picked::with(declared, &picked.written) } else { declared };
-        // A copy with no CPU side yet whose shader writes are declared for the first time
-        // (VICTORY_NO_MIRROR): make the mirror now, filled from title memory for the declared
-        // ranges and for what the send is about to take; the send, the merge and the landings
-        // then find the copy as if it had been made with one.
+        // A copy with no pre-state yet whose shader writes are declared for the first time: make it
+        // now, filled from title memory for the declared ranges - the sparse 64 KiB pieces, or (the
+        // rare refused copy) the lazy dense stock fallback. The send, the merge and the landings
+        // then find the copy with its reference.
         for (shadow, ranges) in &declared {
-            if shadow.class_no_mirror() && !shadow.declare_pre_state(ranges) {
-                fail(format_args!("the CPU side of a copy with no mirror could not be made at its first declared shader write"));
+            if shadow.title_sends() && !shadow.declare_pre_state(ranges) {
+                fail(format_args!("the pre-state of a copy in the card's memory could not be made at its first declared shader write"));
             }
         }
         // (Of a copy with a declared range here, that says it.)
@@ -7389,7 +8200,7 @@ impl Host {
                             upload_slot.as_ref().and_then(upq::Slot::bounce));
                     }
                     for (shadow, ranges) in &dirty {
-                        let Some((staging, before, _)) = shadow.card_sides() else {
+                        let Some((_, before, _)) = shadow.card_sides() else {
                             continue;
                         };
                         if upcheck::patrol_on() && crate::shadow::history_target(shadow) {
@@ -7400,47 +8211,58 @@ impl Host {
                             );
                         }
                         if own.is_none() && !ranges.is_empty() {
-                            // Where the bytes come from: the copy's staging resource (a dense pre-state
-                            // promotion) or title memory (a sparse pre-state; and with
-                            // `VICTORY_SEND_TITLE=1` a dense one too - the send-source bisect of design
-                            // section 120).
-                            let forced = send_from_title(
-                                shadow.class_no_mirror(),
-                                staging.is_some(),
-                                crate::toggled!("VICTORY_SEND_TITLE"),
-                            );
-                            if forced && staging.is_some() {
-                                FORCED_TITLE_SENDS[0].fetch_add(1, Ordering::Relaxed);
-                                FORCED_TITLE_SENDS[1].fetch_add(ranges.iter().map(|&(a, b)| (b - a) as u64).sum(), Ordering::Relaxed);
-                            }
-                            let staging = if forced { None } else { staging };
-                            if let Some(staging) = staging {
-                                for &(a, b) in ranges.iter() {
-                                    upcheck::note_writer("staging live", &shadow.buffer, format!("{a:#x}+{:#x}", b - a));
-                                    list.CopyBufferRegion(&shadow.buffer, a as u64, staging, a as u64, (b - a) as u64);
-                                }
-                            } else if shadow.class_no_mirror() {
-                                let upload = self.snapshot_title_ranges(list, &shadow.buffer, shadow, ranges);
-                                fallback_uploads.push(upload);
+                            // The send source, stage S4.2: title memory for every title-address copy,
+                            // whatever its pre-state holder is; a two-sided by-address arena
+                            // (`VICTORY_ARENA_ONE=0`) is the only carded copy that sends its own CPU
+                            // side's bytes. Nothing is ever copied from a staging resource any more.
+                            let upload = if shadow.title_sends() {
+                                self.snapshot_title_ranges(list, &shadow.buffer, shadow, ranges)
                             } else {
-                                let upload = self.snapshot_private_ranges(list, &shadow.buffer, shadow.card_data(), ranges);
-                                fallback_uploads.push(upload);
-                            }
+                                self.snapshot_private_ranges(list, &shadow.buffer, shadow.card_data(), ranges)
+                            };
+                            fallback_uploads.push(upload);
                         }
                         let bytes: u64 = ranges.iter().map(|&(a, b)| (b - a) as u64).sum();
                         crate::shadow::CARD_STATS[0].fetch_add(bytes, Ordering::Relaxed);
                         crate::shadow::CARD_STATS[1].fetch_add(ranges.len() as u64, Ordering::Relaxed);
                         #[cfg(feature = "diagnostics")]
                         traffic::moved(traffic::UP, shadow.span(), ranges.iter().copied());
-                        if own.is_none() && before.is_some() && !ranges.is_empty() {
-                            let raw = shadow.buffer.as_raw();
-                            if !transitioned.contains(&raw) {
-                                transitioned.push(raw);
-                                sent.push(transition(
-                                    &shadow.buffer,
-                                    D3D12_RESOURCE_STATE_COPY_DEST,
-                                    D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,
-                                ));
+                        if own.is_none() && !ranges.is_empty() {
+                            let bytes: u64 = ranges.iter().map(|&(a, b)| (b - a) as u64).sum();
+                            if before.is_some() {
+                                let raw = shadow.buffer.as_raw();
+                                if !transitioned.contains(&raw) {
+                                    transitioned.push(raw);
+                                    sent.push(transition(
+                                        &shadow.buffer,
+                                        D3D12_RESOURCE_STATE_COPY_DEST,
+                                        D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,
+                                    ));
+                                }
+                            } else {
+                                // The same closing-transition gap as in
+                                // `send::Own::record` (this is the send path with
+                                // `VICTORY_SEND_OWN=0`): a copy with no
+                                // before-hash is left in COPY_DEST where a shader
+                                // of the same submission may already read it.
+                                // Counted always; the transition is recorded only
+                                // with `VICTORY_SEND_BARRIER=1` (opt-in - the
+                                // confirmation block's first pair reversed the
+                                // hot-window separation).
+                                note_send_without_before(bytes);
+                                note_send_transition_who(shadow, bytes);
+                                if send_barrier() {
+                                    let raw = shadow.buffer.as_raw();
+                                    if !transitioned.contains(&raw) {
+                                        transitioned.push(raw);
+                                        sent.push(transition(
+                                            &shadow.buffer,
+                                            D3D12_RESOURCE_STATE_COPY_DEST,
+                                            D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,
+                                        ));
+                                    }
+                                    note_send_closed_after(bytes);
+                                }
                             }
                         }
                     }
@@ -7824,11 +8646,11 @@ impl Host {
         source: *const u8, ranges: &[(usize, usize)]) -> ID3D12Resource {
         let bytes = ranges.iter().map(|&(a, b)| b - a).sum::<usize>();
         let (upload, mapped) = self.upload_buffer(bytes as u64).unwrap_or_else(|| {
-            fail(format_args!("could not snapshot {bytes} dirty bytes from a private CPU mirror"))
+            fail(format_args!("could not snapshot {bytes} dirty bytes from the copy's CPU side"))
         });
         let mut offset = 0;
         for &(a, b) in ranges {
-            // SAFETY: the ranges are inside the mirror and the new mapping fits their sum.
+            // SAFETY: the ranges are inside the copy's CPU side and the new mapping fits their sum.
             upcheck::note_writer("snapshot private", destination, format!("{a:#x}+{:#x}", b - a));
             unsafe {
                 std::ptr::copy_nonoverlapping(source.add(a), mapped.add(offset), b - a);
@@ -7839,9 +8661,18 @@ impl Host {
         upload
     }
 
-    /// [`snapshot_private_ranges`] for a copy with no CPU side yet (`VICTORY_NO_MIRROR`): the bytes
-    /// are read from title memory itself, fault-safe as the refresh reads them, at the copy's
-    /// address.
+    /// [`snapshot_private_ranges`] for a copy whose sends read title memory (every title-address
+    /// copy in the card's memory, stage S4.2): the bytes are read from title memory itself,
+    /// fault-safe as the refresh reads them, at the copy's address.
+    ///
+    /// A source page the runtime has unmapped since the range was recorded is NOT read as zeros:
+    /// each range is split at 64 KiB and a chunk whose source page is not there is left out of the
+    /// card's copy, so the card keeps its own bytes for it. That is the property the dense
+    /// pre-state side had before S4.2 - its last valid bytes - and the bytes are unreachable now
+    /// because the title's own mapping of them is gone. The skipped chunks and bytes are counted
+    /// for [`log_send_unmapped`] (design section 155's round-136 hypothesis). With
+    /// `VICTORY_SEND_UNMAPPED=0` every range is read as before, zeros over the card's bytes: the
+    /// A/B control arm.
     ///
     /// # Safety
     /// The list is open, ranges are nonempty and within the copy's buffer, and the caller keeps
@@ -7854,15 +8685,41 @@ impl Host {
             fail(format_args!("could not snapshot {bytes} dirty bytes from title memory"))
         });
         let mut offset = 0;
+        let checked = send_unmapped();
+        let mut skipped = (0u64, 0u64);
         for &(a, b) in ranges {
-            // SAFETY: the ranges are inside the copy's buffer, so title memory has them, and the
-            // new mapping fits their sum.
             upcheck::note_writer("snapshot title", destination, format!("{a:#x}+{:#x}", b - a));
-            unsafe {
-                copy_mapped(mapped.add(offset), (start as usize + a) as *const u8, b - a, false);
-                list.CopyBufferRegion(destination, a as u64, &upload, offset as u64, (b - a) as u64);
+            if !checked {
+                // The old send: the range's bytes read from title memory, zeros where a page of it
+                // is not mapped, over the card's bytes.
+                // SAFETY: the ranges are inside the copy's buffer, so title memory has them, and the
+                // new mapping fits their sum.
+                unsafe {
+                    copy_mapped(mapped.add(offset), (start as usize + a) as *const u8, b - a, false);
+                    list.CopyBufferRegion(destination, a as u64, &upload, offset as u64, (b - a) as u64);
+                }
+                offset += b - a;
+                continue;
             }
-            offset += b - a;
+            for (from, to) in chunks(a, b) {
+                let len = to - from;
+                // SAFETY: the range is inside the copy's buffer (so title memory has its address
+                // range) and the upload mapping holds the ranges' sum; a chunk that was not read
+                // leaves the mapping as it was, and the next chunk writes over it.
+                unsafe {
+                    if copy_mapped_checked(mapped.add(offset), (start as usize + from) as *const u8, len) {
+                        list.CopyBufferRegion(destination, from as u64, &upload, offset as u64, len as u64);
+                        offset += len;
+                    } else {
+                        skipped.0 += len as u64;
+                        skipped.1 += 1;
+                    }
+                }
+            }
+        }
+        if skipped.1 != 0 {
+            SEND_UNMAPPED_BYTES.fetch_add(skipped.0, Ordering::Relaxed);
+            SEND_UNMAPPED_CHUNKS.fetch_add(skipped.1, Ordering::Relaxed);
         }
         upload
     }
@@ -7881,11 +8738,12 @@ impl Host {
             .is_some_and(|work| u64::from(work.taken) * 8 > shared.differs.2)
     }
 
-    /// The plan's submission has run and its results were read
-    /// ([`Host::card_back`]): its lists are free for the next plan. Called
-    /// when nothing of ours is on the card, so the compare's results start
-    /// from the beginning again.
-    fn card_done(&self, plan: CardPlan) {
+    /// The plan's submission, number `number` ([STARTED]'s), has run and its
+    /// results were read ([`Host::card_back`]): its lists are free for the next
+    /// plan. Called when nothing of ours is on the card, so the compare's
+    /// results start from the beginning again. `number` stamps the send memory
+    /// given back here ([send::Memory::number]) for the buffer-reuse check.
+    fn card_done(&self, plan: CardPlan, number: u64) {
         if let Some(slot) = plan.upload_slot {
             upq::give_back(slot);
         }
@@ -7893,7 +8751,7 @@ impl Host {
             looks.read();
         }
         if let Some(memory) = plan.sends {
-            send::give_back(memory);
+            send::give_back(memory, number);
         }
         let mut work = CARD_WORK.lock().unwrap_or_else(|e| e.into_inner());
         let Some(work) = work.as_mut() else {
@@ -8282,6 +9140,11 @@ impl Host {
             if !flights.is_empty() {
                 // SAFETY: a plain query.
                 if unsafe { self.device.GetDeviceRemovedReason() }.is_err() {
+                    // The line was taken out above: the flights here are the
+                    // submissions the card had not run, and every one of them
+                    // is what the report must name ([TAKEN_AT_REMOVAL]).
+                    *TAKEN_AT_REMOVAL.lock().unwrap_or_else(|e| e.into_inner()) =
+                        Some(flights.iter().map(|f| Unfinished::of(f.number, f.fence, &f.lists)).collect());
                     let runs: Vec<&HostList> = flights.iter().flat_map(|f| f.order.iter().map(|&i| f.lists[i].host())).collect();
                     fail(format_args!(
                         "host GPU device removed after {} submissions sent ahead (VICTORY_RELAY=1) of {} lists{}{}",
@@ -8354,7 +9217,7 @@ impl Host {
                         read_backs(flight.lists[i].host());
                     }
                     if let Some(card) = flight.card {
-                        self.card_done(card);
+                        self.card_done(card, flight.number);
                     }
                     if let Some(own) = flight.own {
                         own.landed();
@@ -8962,6 +9825,17 @@ impl Host {
                 });
                 // SAFETY: a plain query.
                 if unsafe { self.device.GetDeviceRemovedReason() }.is_err() {
+                    // Taken out of the line above: these are the submissions
+                    // the card had not run, for the report ([TAKEN_AT_REMOVAL]).
+                    *TAKEN_AT_REMOVAL.lock().unwrap_or_else(|e| e.into_inner()) = Some(
+                        items
+                            .iter()
+                            .filter_map(|i| match i {
+                                Late::Run(f) => Some(Unfinished::of(f.number, f.fence, &f.lists)),
+                                _ => None,
+                            })
+                            .collect(),
+                    );
                     let runs: Vec<&HostList> = items
                         .iter()
                         .filter_map(|i| match i {
@@ -9015,7 +9889,7 @@ impl Host {
                             read_backs(flight.lists[i].host());
                         }
                         if let Some(card) = flight.card {
-                            self.card_done(card);
+                            self.card_done(card, flight.number);
                         }
                         for detached in &mut flight.lists {
                             detached.release_tables();
@@ -9682,7 +10556,7 @@ impl Host {
         let back = crate::picked::with(declared, &picked.written);
         hand_back(&back);
         if let Some(card) = card {
-            self.card_done(card);
+            self.card_done(card, this_submission);
         }
         #[cfg(feature = "diagnostics")]
         if !back.is_empty() {
@@ -9725,7 +10599,10 @@ impl Host {
     /// it lies in (by the names we give them) or the title memory copy just
     /// below it; for each list that did not finish, the command it stopped
     /// at and what the draws and dispatches in flight there run (or, in
-    /// lists that never started, the pipelines they bind).
+    /// lists that never started, the pipelines they bind); and, for a list of
+    /// the oldest submission the card had not run, its commands around the stop
+    /// with the root arguments their markers carry and its indirect executions
+    /// ([`commands_around_stop`], a capped amount of it).
     fn removal_data(&self, runs: &[&HostList]) -> String {
         // (Design section 146) The in-flight lists' budget words, read from the memory the CPU
         // maps: with `VICTORY_INDIRECT_CARD_BUDGET=0` the clamp writes them there itself, so they
@@ -9807,6 +10684,20 @@ impl Host {
                 node = p.pNext;
             }
             text.push_str(&format!("; breadcrumbs (done/count, list) {progress:?}"));
+            // (diagnostics) The flights of ours the card had not run, for
+            // matching every stopped list to the flight it was in, and the most
+            // text the commands around a stop may add to this report: the lists
+            // of the oldest submission the card had not run are the ones
+            // described.
+            #[cfg(feature = "diagnostics")]
+            let (flight_source, flights) = flights_at_removal();
+            #[cfg(feature = "diagnostics")]
+            let mut detail_left = STOP_DETAIL_MOST;
+            // The most-progressed stopped list of the oldest uncompleted flight: the card was
+            // executing that one, while its siblings in the flight may be "stopped" with only
+            // their begin marker completed. It becomes the clamp ring's faulting list.
+            #[cfg(feature = "diagnostics")]
+            let mut best_stopped: (u32, Option<usize>) = (0, None);
             let mut plain = crumbs.pHeadAutoBreadcrumbNode;
             while let Some(p) = plain.as_ref() {
                 let done = p.pLastBreadcrumbValue.as_ref().copied().unwrap_or(0);
@@ -9830,6 +10721,52 @@ impl Host {
                     .next()
                     .unwrap_or_default();
                     text.push_str(&format!(" of \"{named}\""));
+                    // (diagnostics) The layer's own numbering: the list's
+                    // number is the N of its debug name ("victory host list
+                    // N"), the pointer its command list's, and the flight of
+                    // ours it was in says whether the card stopped in the
+                    // oldest uncompleted one - the one a device loss is blamed
+                    // on - or in a later one.
+                    #[cfg(feature = "diagnostics")]
+                    let pointer = list.map(|l| l as usize);
+                    #[cfg(feature = "diagnostics")]
+                    let ours = list_number(&named)
+                        .or_else(|| run.map(|run| run.number))
+                        .or_else(|| {
+                            flights
+                                .iter()
+                                .flat_map(|flight| flight.lists.iter())
+                                .find(|&&(_, raw)| Some(raw) == pointer)
+                                .map(|&(number, _)| number)
+                        });
+                    // The pointer printed: the DRED node's own, else the one our
+                    // flights hold for the matched number.
+                    #[cfg(feature = "diagnostics")]
+                    let at = pointer.or_else(|| {
+                        let number = ours?;
+                        flights
+                            .iter()
+                            .flat_map(|flight| flight.lists.iter())
+                            .find(|&&(list, _)| list == number)
+                            .map(|&(_, raw)| raw)
+                    });
+                    #[cfg(feature = "diagnostics")]
+                    let place = ours.and_then(|number| {
+                        flights.iter().position(|flight| flight.lists.iter().any(|&(list, _)| list == number))
+                    });
+                    #[cfg(feature = "diagnostics")]
+                    if place == Some(0) && done > best_stopped.0 {
+                        // The ring's report names the records the clamps wrote for the list the
+                        // card was stopped in (the clamp ring's journal keys by command-list
+                        // pointer). Several lists of the oldest flight can report "stopped"
+                        // (those queued behind it never started), so keep the most-progressed
+                        // one - the one the card was executing.
+                        if let Some(at) = at {
+                            best_stopped = (done, Some(at));
+                        }
+                    }
+                    #[cfg(feature = "diagnostics")]
+                    text.push_str(&stopped_list_flight(ours, place, at, flight_source, &flights));
                     // Not one of the caller's: by the name.
                     #[cfg(feature = "diagnostics")]
                     let by_name = list_number(&named).and_then(|n| {
@@ -9870,8 +10807,21 @@ impl Host {
                         text.push_str(&in_flight(history, &markers, done as usize));
                     }
                     #[cfg(feature = "diagnostics")]
-                    if let Some(indirects) = indirects {
-                        text.push_str(&indirects_around(history, done as usize, &indirects));
+                    if let Some(indirects) = &indirects {
+                        text.push_str(&indirects_around(history, done as usize, indirects));
+                    }
+                    // (diagnostics) A list of the oldest submission the card
+                    // had not run: its commands around the stop, with the root
+                    // arguments their markers carry (the stop and the two after
+                    // it in full), which of them are its indirect executions -
+                    // the line that says what the card was at when it went. The
+                    // report prints a capped amount of this fine detail.
+                    #[cfg(feature = "diagnostics")]
+                    if place == Some(0) && detail_left > 0 {
+                        let detail = commands_around_stop(history, &markers, done as usize);
+                        let detail = clipped(&detail, detail_left);
+                        detail_left = detail_left.saturating_sub(detail.len());
+                        text.push_str(&detail);
                     }
                     // (Without markers a list that stopped midway says what
                     // it may have been at only by what it binds.)
@@ -9883,6 +10833,10 @@ impl Host {
                     }
                 }
                 plain = p.pNext;
+            }
+            #[cfg(feature = "diagnostics")]
+            if let Some(raw) = best_stopped.1 {
+                crate::indirect::clamp_ring::faulting_list(raw);
             }
         }
         text
@@ -10416,12 +11370,42 @@ impl HostList {
             args.1 = 0;
             let mut given = std::mem::take(&mut args.0);
             drop(args);
-            let mut spares = BATCH_SPARES.lock().unwrap_or_else(|e| e.into_inner());
-            let room = BATCH_SPARES_KEPT.saturating_sub(spares.len());
-            let gone = given.split_off(room.min(given.len()));
-            spares.append(&mut given);
-            drop(spares);
-            gone.into_iter().for_each(retire_resource);
+            // The newest submission that may still read these buffers is the
+            // list's last one to join a flight: `submitted_upto`, the number
+            // `mark_submitted` stored. A reset is only legal after FINISHED
+            // has reached it ([HostList::check_in_flight] counts a reset that
+            // is not), so with both switches off nothing is read and the
+            // stamp is 0.
+            let stamp = if reuse_stamp() { self.submitted_upto.load(Ordering::Acquire) } else { 0 };
+            let finished = if reuse_stamp() { FINISHED.load(Ordering::Acquire) } else { 0 };
+            let early = reuse_too_early(stamp, finished);
+            // The clamp of a recording that takes one of these buffers writes
+            // the same memory an ExecuteIndirect of that submission may still
+            // read: DRED's removals stop exactly there, on wrong bytes in
+            // memory still mapped (no page fault) - so a buffer that may still
+            // be read is retired rather than pooled
+            // (`VICTORY_SCRATCH_KEEP_IN_FLIGHT=1`).
+            if early && scratch_keep_in_flight() {
+                note_reuse_kept(0, given.len() as u64);
+                given.into_iter().for_each(retire_resource);
+            } else {
+                if early {
+                    note_batch_pooled_in_flight(
+                        given.len() as u64,
+                        format!(
+                            "host list {:#x} gave back {} batch scratch buffers of submission {stamp} while FINISHED was {finished}",
+                            std::ptr::from_ref(self) as usize,
+                            given.len()
+                        ),
+                    );
+                }
+                let mut spares = BATCH_SPARES.lock().unwrap_or_else(|e| e.into_inner());
+                let room = BATCH_SPARES_KEPT.saturating_sub(spares.len());
+                let gone = given.split_off(room.min(given.len()));
+                spares.extend(given.into_iter().map(|b| (b, stamp)));
+                drop(spares);
+                gone.into_iter().for_each(retire_resource);
+            }
         }
         // Nor runs its prelude: the next submission to need one takes it.
         self.give_prelude();
@@ -11636,6 +12620,50 @@ impl HostList {
         Some(buffer)
     }
 
+    /// A batch-argument scratch buffer for a new recording: a spare a list
+    /// that has run gave back ([BATCH_SPARES]), else a new one. The spare's
+    /// stamp is the newest submission that may have read it; when that is not
+    /// yet in [FINISHED] the buffer is handed out while the card may still
+    /// read it: the reuse check counts it and the review fix
+    /// (`VICTORY_SCRATCH_KEEP_IN_FLIGHT=1`) retires it and takes the next
+    /// instead. Both switches off: no stamp is read, the pool behaves as
+    /// before.
+    fn take_batch_spare() -> Option<ID3D12Resource> {
+        loop {
+            let spare = BATCH_SPARES.lock().unwrap_or_else(|e| e.into_inner()).pop();
+            let Some((buffer, stamp)) = spare else {
+                let size = uav_pool::BATCH_ARGS_BYTES;
+                let made = uav_pool::take_uav(host()?, size)?;
+                name(&made, || format!("indirect batches {size:#x}"));
+                return Some(made);
+            };
+            if !reuse_stamp() {
+                return Some(buffer);
+            }
+            note_reuse_check(0);
+            let finished = FINISHED.load(Ordering::Acquire);
+            if !reuse_too_early(stamp, finished) {
+                return Some(buffer);
+            }
+            note_reuse_found(
+                0,
+                format!(
+                    "batch scratch buffer {:#x} of submission {stamp} handed out while FINISHED was {finished}",
+                    buffer.as_raw() as usize
+                ),
+            );
+            if scratch_keep_in_flight() {
+                note_reuse_kept(0, 1);
+                // (One that slipped into the pool anyway: retired, as the
+                // reset does with the buffers it keeps out - it may still be
+                // read by the submission that last clamped into it.)
+                retire_resource(buffer);
+                continue;
+            }
+            return Some(buffer);
+        }
+    }
+
     /// Where the next batch of clamped records goes: a device-local buffer
     /// the list keeps from recording to recording, the batch's place in it
     /// and the state the buffer is in. Every batch of a recording has a place
@@ -11646,17 +12674,9 @@ impl HostList {
         let (buffer, i) = ((args.1 / BATCHES) as usize, args.1 % BATCHES);
         if buffer == args.0.len() {
             // One a list that has run gave back ([`HostList::reset`]), else a
-            // new one.
-            let spare = BATCH_SPARES.lock().unwrap_or_else(|e| e.into_inner()).pop();
-            let made = match spare {
-                Some(spare) => spare,
-                None => {
-                    let size = uav_pool::BATCH_ARGS_BYTES;
-                    let made = uav_pool::take_uav(host()?, size)?;
-                    name(&made, || format!("indirect batches {size:#x}"));
-                    made
-                }
-            };
+            // new one; the reuse check looks at the spare's stamp
+            // (`take_batch_spare`).
+            let made = Self::take_batch_spare()?;
             args.0.push(made);
         }
         args.1 += 1;
@@ -12367,8 +13387,8 @@ fn split_line(frames: f64) {
         "asking about title memory per frame, all threads: {:.0} kernel askings over {:.0} MB ({:.1} ms, {:.0} pages of 4 KiB found \
          written, {:.0} askings refused); {:.0} questions about holes; view ranges: {:.0} answered by their \
          bits, {:.0} by the guards whole, {:.0} block by block; {:.0} blocks made read-only, {:.0} opened by ourselves; {:.1} ms \
-         waiting for the guards, {:.1} ms changing protections; pages taken for the card: {:.1} MB compared, {:.1} MB of them \
-         as they were, {:.1} MB to go up in {:.0} runs (VICTORY_SEND_CHANGED)",
+         waiting for the guards, {:.1} ms changing protections; pages taken for the card (two-sided control path only; \
+         zero shipping): {:.1} MB compared, {:.1} MB of them as they were, {:.1} MB to go up in {:.0} runs",
         a[0],
         a[1] / 1024.0,
         a[11] / 1e6,
@@ -13422,6 +14442,122 @@ pub(crate) fn copy_mapped(dst: *mut u8, src: *const u8, len: usize, title_dst: b
     }
     #[cfg(feature = "diagnostics")]
     crate::copystat::add(crate::copystat::C::SparseUs, sparse.elapsed().as_micros() as u64);
+}
+
+/// [`copy_mapped`], with the answer: reads `len` bytes at `src` into `dst` and says whether all of
+/// them were there. False means a source page was not mapped (the kernel's read fails there); the
+/// destination may hold the bytes before it, and nothing else is written - there is no zero-filling
+/// fallback, unlike [`copy_mapped`]. A caller that must not send zeros over bytes the card should
+/// keep (a title send whose range the runtime has since unmapped, design section 155's round-136
+/// hypothesis) can skip the range instead.
+///
+/// The diagnostics copy modes (copystat: mode 1 copies plainly, mode 2 copies nothing) are not
+/// applied here: this is the title sends' checked read, and what those modes perturb is the plain
+/// copy path.
+pub(crate) fn copy_mapped_checked(dst: *mut u8, src: *const u8, len: usize) -> bool {
+    if len == 0 {
+        return true;
+    }
+    // (The kernel reports an unmapped source page instead of faulting; `read` also takes the
+    // fault-safe path when it is on. The destination is ours and mapped.)
+    read(src, dst, len)
+}
+
+/// The 64 KiB chunks of `[a, b)` cut from `a`: the last may be shorter, and a range shorter than
+/// one chunk is one chunk. The title sends split their reads at these - the granularity at which a
+/// source page that is not there is skipped (design section 155's round-136 hypothesis).
+pub(crate) fn chunks(a: usize, b: usize) -> impl Iterator<Item = (usize, usize)> {
+    const CHUNK: usize = 64 << 10;
+    (a..b).step_by(CHUNK).map(move |start| (start, (start + CHUNK).min(b)))
+}
+
+/// Title-send bytes skipped since the last [`log_send_unmapped`] because a source page was not
+/// mapped: the card's own bytes were kept for them instead of overwritten with zeros. Counted by
+/// `Host::snapshot_title_ranges` (a send with no CPU side) and `send::take` (a send into the
+/// submission's own memory), and printed with the periodic report.
+pub(crate) static SEND_UNMAPPED_BYTES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// The 64 KiB chunks [`SEND_UNMAPPED_BYTES`] counts.
+pub(crate) static SEND_UNMAPPED_CHUNKS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// Whether a title send skips the bytes of a dirty range whose source pages are not mapped and keeps
+/// the card's own bytes (`VICTORY_SEND_UNMAPPED`, on by default; `0` is the old behaviour - the
+/// range's bytes read as zeros over the card's valid bytes - the A/B control arm).
+///
+/// What this replaces: before stage S4.2 a carded copy's send read its dense pre-state side, which
+/// held the last valid bytes, so a title page the runtime had unmapped could not zero the card;
+/// S4.2 made the sends read title memory itself, and [`copy_mapped`] reads a missing page as zeros
+/// (design section 155's round-136 hypothesis).
+pub(crate) fn send_unmapped() -> bool {
+    crate::toggled!("VICTORY_SEND_UNMAPPED")
+}
+
+/// The report of [`SEND_UNMAPPED_BYTES`]/[`SEND_UNMAPPED_CHUNKS`] since the last line, printed with
+/// the other periodic send lines when any: a title send had to leave bytes out because their source
+/// pages are not mapped, and the card's bytes were kept for them.
+pub(crate) fn log_send_unmapped() {
+    let bytes = SEND_UNMAPPED_BYTES.swap(0, Ordering::Acquire);
+    let chunks = SEND_UNMAPPED_CHUNKS.swap(0, Ordering::Acquire);
+    if bytes == 0 && chunks == 0 {
+        return;
+    }
+    tracing::warn!(
+        "title sends left out {bytes} bytes in {chunks} 64 KiB chunks whose source pages were not mapped (VICTORY_SEND_UNMAPPED); the card's bytes were kept for them - the dense pre-state side's last valid bytes is what this replaces (design section 155's round-136 hypothesis)"
+    );
+}
+
+#[cfg(test)]
+mod send_unmapped_tests {
+    use super::{chunks, copy_mapped_checked};
+    use windows_sys::Win32::System::Memory::{
+        MEM_COMMIT, MEM_RELEASE, MEM_RESERVE, PAGE_READWRITE, VirtualAlloc, VirtualFree,
+    };
+
+    /// A committed source page reads; one that is reserved but never committed is reported missing,
+    /// not read as zeros - what a title send needs to keep the card's bytes for a range whose pages
+    /// the runtime unmapped (design section 155's round-136 hypothesis).
+    #[test]
+    fn the_checked_read_reports_a_source_page_that_is_not_there() {
+        const PAGE: usize = 4096;
+        // SAFETY: plain address space for two pages; only the first is committed.
+        let base = unsafe { VirtualAlloc(std::ptr::null(), PAGE * 2, MEM_RESERVE, PAGE_READWRITE) };
+        if base.is_null() {
+            return; // no pages to test with
+        }
+        // SAFETY: inside the reservation above.
+        if unsafe { VirtualAlloc(base, PAGE, MEM_COMMIT, PAGE_READWRITE) }.is_null() {
+            // SAFETY: our reservation.
+            unsafe { VirtualFree(base, 0, MEM_RELEASE) };
+            return;
+        }
+        let mut dst = [0u8; PAGE];
+        // SAFETY: `dst` is a page of ours; the first source page is committed, the second is
+        // reserved and not committed. The read is fault-safe either way: the kernel refuses an
+        // unmapped page, or the fault-safe copy takes the fault.
+        let there = copy_mapped_checked(dst.as_mut_ptr(), base.cast::<u8>(), PAGE);
+        // SAFETY: the second page is inside the reservation above.
+        let missing = unsafe { copy_mapped_checked(dst.as_mut_ptr(), base.cast::<u8>().add(PAGE), PAGE) };
+        // SAFETY: our reservation.
+        unsafe { VirtualFree(base, 0, MEM_RELEASE) };
+        assert!(there, "a committed source page is read");
+        assert!(!missing, "a source page that is not committed is reported, not read as zeros");
+    }
+
+    /// The title sends' chunk walk: 64 KiB from the range's own start, the last short; a range
+    /// shorter than a chunk is one chunk, and an empty range none.
+    #[test]
+    fn chunks_cut_a_range_at_64_kib_from_its_start() {
+        const K: usize = 64 << 10;
+        assert_eq!(chunks(0, 2 * K + 9).collect::<Vec<_>>(), [(0, K), (K, 2 * K), (2 * K, 2 * K + 9)]);
+        // Not 64 KiB aligned: the chunks are cut from the range's start, so its last is short.
+        assert_eq!(
+            chunks(0x1234, 0x1234 + K + 1).collect::<Vec<_>>(),
+            [(0x1234, 0x1234 + K), (0x1234 + K, 0x1234 + K + 1)]
+        );
+        assert_eq!(chunks(7, 7 + K).collect::<Vec<_>>(), [(7, 7 + K)]);
+        assert_eq!(chunks(0x40, 0x80).collect::<Vec<_>>(), [(0x40, 0x80)]);
+        assert_eq!(chunks(0x40, 0x40).count(), 0);
+    }
 }
 
 /// After a failed bulk read into host memory, skip contiguous holes. Never
@@ -14919,13 +16055,17 @@ impl Meter {
                 let pre = crate::shadow::pre_state_stats();
                 let promoted = crate::shadow::promotion_stats();
                 use std::sync::atomic::Ordering as AtomicOrdering;
-                let arena = crate::shadow::MIRROR_FILE_BYTES.load(AtomicOrdering::Relaxed);
-                // The sparse pieces are views of the same arena file the dense mirrors are; the
-                // dense share is what remains of its bytes after them.
-                let dense_mirrors = arena.saturating_sub(pre[1]);
+                let arena = crate::shadow::PRE_STATE_FILE_BYTES.load(AtomicOrdering::Relaxed);
+                // The sparse pieces are views of the same arena file the dense CPU sides are; the
+                // dense share is what remains of the file's bytes after them (at most: a private
+                // piece is not in the file).
+                let dense_sides = arena.saturating_sub(pre[1])
+                    + crate::shadow::PRE_STATE_SHARED_BYTES.load(AtomicOrdering::Relaxed)
+                    + crate::shadow::PRIVATE_CPU_BYTES.load(AtomicOrdering::Relaxed);
+                let fallback = crate::shadow::pre_state_fallback_stats();
                 let windows = crate::shadow::window_stats();
                 tracing::info!(
-                    "copies in the PC's memory (system-memory GPU sides, refresh machinery) alive: {} MB, of them windows outside buffers: {} windows {} MB for {} MB ever asked ({} % of the asks; {} windows / {} MB serving asks without a length, {} windows / {} MB not asked for in 2 s), direct placements alive: {} MB ({} windows {} MB, {} title buffers {} MB), their region heaps charge {} MB, mirror arena handed out: {} MB (dense mirrors {} MB, sparse pieces {} MB), shared mirrors {} MB, private mirrors {} MB, pre-state holders (VICTORY_PRE_STATE): {} pieces in {} copies, {} misses; promoted {} copies ({} MB) of the class, {} copies ({} MB) still with no CPU side",
+                    "copies in the PC's memory (system-memory GPU sides, refresh machinery) alive: {} MB, of them windows outside buffers: {} windows {} MB for {} MB ever asked ({} % of the asks; {} windows / {} MB serving asks without a length, {} windows / {} MB not asked for in 2 s), direct placements alive: {} MB ({} windows {} MB, {} title buffers {} MB), their region heaps charge {} MB, pre-state store file-backed: {} MB (sparse pieces {} MB of it), dense pre-state sides {} MB (lazy H4 fallbacks and two-sided arenas: shared {} MB, private {} MB), pre-state pieces (VICTORY_PRE_STATE, shipping: sparse): {} pieces in {} copies, {} misses; promoted {} copies ({} MB), {} copies ({} MB) still with no pre-state, {} fell back whole ({} MB)",
                     crate::residency::fallback_live_bytes() >> 20,
                     windows[0],
                     windows[1] >> 20,
@@ -14942,9 +16082,9 @@ impl Meter {
                     direct[1].1 >> 20,
                     crate::inplace::heap_charge() >> 20,
                     arena >> 20,
-                    dense_mirrors >> 20,
                     pre[1] >> 20,
-                    crate::shadow::MIRROR_SHARED_BYTES.load(AtomicOrdering::Relaxed) >> 20,
+                    dense_sides >> 20,
+                    crate::shadow::PRE_STATE_SHARED_BYTES.load(AtomicOrdering::Relaxed) >> 20,
                     crate::shadow::PRIVATE_CPU_BYTES.load(AtomicOrdering::Relaxed) >> 20,
                     pre[0],
                     pre[2],
@@ -14952,8 +16092,15 @@ impl Meter {
                     promoted[0],
                     promoted[1] >> 20,
                     promoted[2],
-                    promoted[3] >> 20
+                    promoted[3] >> 20,
+                    fallback[0],
+                    fallback[1] >> 20
                 );
+                // Title sends that had to leave bytes out because their source pages are not mapped
+                // (VICTORY_SEND_UNMAPPED): the card's own bytes were kept for them. Warned only when
+                // some were skipped since the last report (design section 155's round-136
+                // hypothesis).
+                log_send_unmapped();
                 // The live host ledger at the stage the line is read at: the subsystem populations beside
                 // each other, so the next memory decision has a figure for each instead of a total.
                 let (resident, committed) = panel::process_memory();
@@ -14981,12 +16128,12 @@ impl Meter {
                     crate::resource::RESOURCES_MADE.load(AtomicOrdering::Relaxed),
                 ];
                 tracing::info!(
-                    "host ledger now: title copies in the PC's memory {} MB (windows {} MB), mirrors {} MB (arena {} + shared {} + private {}), host textures alive {} ({} MB, of them {} MB filled from title memory; by class: {}), placed host copies released when a new texture took their address {} of {} found ({} MB; of those resources, still held by the table alone {} and by something else {}, resources released {}), of the live ones the sweep could take {} ({} MB) and something holds {} ({} MB), put off for the PC's memory {} ({} made after the spares were freed), objects now: host pipelines made {} ({} waiting on their first ask), windows {}, depth twins {}, placed textures {}, resources made {}; sparse pre-state: fill {} calls {} ms, bytes {} calls {} ms; texture staging alive {} MB, card-side copies {} MB, direct placements {} MB; the process: {} MB resident, {} MB committed",
+                    "host ledger now: title copies in the PC's memory {} MB (windows {} MB), dense pre-state sides {} MB (file-backed {} + shared {} + private {}), host textures alive {} ({} MB, of them {} MB filled from title memory; by class: {}), placed host copies released when a new texture took their address {} of {} found ({} MB; of those resources, still held by the table alone {} and by something else {}, resources released {}), of the live ones the sweep could take {} ({} MB) and something holds {} ({} MB), put off for the PC's memory {} ({} made after the spares were freed), objects now: host pipelines made {} ({} waiting on their first ask), windows {}, depth twins {}, placed textures {}, resources made {}; sparse pre-state: bytes {} calls {} ms, refresh fill {} calls {} ms; texture staging alive {} MB, card-side copies {} MB, direct placements {} MB; the process: {} MB resident, {} MB committed",
                     crate::residency::fallback_live_bytes() >> 20,
                     windows[1] >> 20,
-                    (arena + crate::shadow::MIRROR_SHARED_BYTES.load(AtomicOrdering::Relaxed) + crate::shadow::PRIVATE_CPU_BYTES.load(AtomicOrdering::Relaxed)) >> 20,
+                    (arena + crate::shadow::PRE_STATE_SHARED_BYTES.load(AtomicOrdering::Relaxed) + crate::shadow::PRIVATE_CPU_BYTES.load(AtomicOrdering::Relaxed)) >> 20,
                     arena >> 20,
-                    crate::shadow::MIRROR_SHARED_BYTES.load(AtomicOrdering::Relaxed) >> 20,
+                    crate::shadow::PRE_STATE_SHARED_BYTES.load(AtomicOrdering::Relaxed) >> 20,
                     crate::shadow::PRIVATE_CPU_BYTES.load(AtomicOrdering::Relaxed) >> 20,
                     crate::resource::HOST_TEXTURES[0].load(AtomicOrdering::Relaxed),
                     crate::resource::HOST_TEXTURES[1].load(AtomicOrdering::Relaxed) >> 20,
@@ -15020,16 +16167,15 @@ impl Meter {
                     resident >> 20,
                     committed >> 20
                 );
-                let no_mirror = crate::shadow::no_mirror_stats();
-                if no_mirror[0] > 0 || no_mirror[2] > 0 {
+                let none_yet = crate::shadow::pre_state_none_stats();
+                if none_yet[0] > 0 || none_yet[2] > 0 {
                     tracing::info!(
-                        "copies with no CPU side yet (VICTORY_NO_MIRROR=0 turns the class off): {} copies {} MB; {} promoted \
-                         since the start ({} MB); the memory a mirror for them would take is not allocated until a shader \
-                         write is declared",
-                        no_mirror[0],
-                        no_mirror[1] >> 20,
-                        no_mirror[2],
-                        no_mirror[3] >> 20
+                        "copies in the card's memory with no pre-state yet: {} copies {} MB; {} promoted \
+                         since the start ({} MB); nothing is allocated for a copy until a shader write is declared",
+                        none_yet[0],
+                        none_yet[1] >> 20,
+                        none_yet[2],
+                        none_yet[3] >> 20
                     );
                 }
             }
@@ -16532,8 +17678,8 @@ impl Host {
         static THERE: OnceLock<bool> = OnceLock::new();
         *THERE.get_or_init(|| {
             // `VICTORY_MAPPED_CARD=0`: the class off (a review switch). The copies that would take
-            // card memory the CPU maps fall back to their stock paths (staging, mirrors, system
-            // memory), so a run can be compared with and without the class - design section 134.
+            // card memory the CPU maps fall back to their stock paths (staging, pre-state CPU
+            // sides, system memory), so a run can be compared with and without the class - design section 134.
             if !crate::toggled!("VICTORY_MAPPED_CARD") {
                 tracing::info!(supported = false, "card memory the CPU maps");
                 return false;
@@ -16800,6 +17946,142 @@ fn in_flight(history: &[D3D12_AUTO_BREADCRUMB_OP], markers: &[(u32, String)], do
             .and_then(|m| markers.iter().find(|(at, _)| *at as usize == m))
             .map_or("no marker", |(_, s)| s.as_str());
         text.push_str(&format!("; command {i} (op {}): {marker}", op.0));
+    }
+    text
+}
+
+/// The Windows header's name of an automatic-breadcrumb operation
+/// (`D3D12_AUTO_BREADCRUMB_OP_SETMARKER` is "SETMARKER"), as the device-removed
+/// report prints it; `None` for a value the headers do not name.
+#[cfg(feature = "diagnostics")]
+fn op_name(op: D3D12_AUTO_BREADCRUMB_OP) -> Option<&'static str> {
+    Some(match op {
+        D3D12_AUTO_BREADCRUMB_OP_SETMARKER => "SETMARKER",
+        D3D12_AUTO_BREADCRUMB_OP_BEGINEVENT => "BEGINEVENT",
+        D3D12_AUTO_BREADCRUMB_OP_ENDEVENT => "ENDEVENT",
+        D3D12_AUTO_BREADCRUMB_OP_DRAWINSTANCED => "DRAWINSTANCED",
+        D3D12_AUTO_BREADCRUMB_OP_DRAWINDEXEDINSTANCED => "DRAWINDEXEDINSTANCED",
+        D3D12_AUTO_BREADCRUMB_OP_EXECUTEINDIRECT => "EXECUTEINDIRECT",
+        D3D12_AUTO_BREADCRUMB_OP_DISPATCH => "DISPATCH",
+        D3D12_AUTO_BREADCRUMB_OP_COPYBUFFERREGION => "COPYBUFFERREGION",
+        D3D12_AUTO_BREADCRUMB_OP_COPYTEXTUREREGION => "COPYTEXTUREREGION",
+        D3D12_AUTO_BREADCRUMB_OP_COPYRESOURCE => "COPYRESOURCE",
+        D3D12_AUTO_BREADCRUMB_OP_COPYTILES => "COPYTILES",
+        D3D12_AUTO_BREADCRUMB_OP_RESOLVESUBRESOURCE => "RESOLVESUBRESOURCE",
+        D3D12_AUTO_BREADCRUMB_OP_CLEARRENDERTARGETVIEW => "CLEARRENDERTARGETVIEW",
+        D3D12_AUTO_BREADCRUMB_OP_CLEARUNORDEREDACCESSVIEW => "CLEARUNORDEREDACCESSVIEW",
+        D3D12_AUTO_BREADCRUMB_OP_CLEARDEPTHSTENCILVIEW => "CLEARDEPTHSTENCILVIEW",
+        D3D12_AUTO_BREADCRUMB_OP_RESOURCEBARRIER => "RESOURCEBARRIER",
+        D3D12_AUTO_BREADCRUMB_OP_EXECUTEBUNDLE => "EXECUTEBUNDLE",
+        D3D12_AUTO_BREADCRUMB_OP_PRESENT => "PRESENT",
+        D3D12_AUTO_BREADCRUMB_OP_RESOLVEQUERYDATA => "RESOLVEQUERYDATA",
+        D3D12_AUTO_BREADCRUMB_OP_BEGINSUBMISSION => "BEGINSUBMISSION",
+        D3D12_AUTO_BREADCRUMB_OP_ENDSUBMISSION => "ENDSUBMISSION",
+        D3D12_AUTO_BREADCRUMB_OP_DECODEFRAME => "DECODEFRAME",
+        D3D12_AUTO_BREADCRUMB_OP_PROCESSFRAMES => "PROCESSFRAMES",
+        D3D12_AUTO_BREADCRUMB_OP_ATOMICCOPYBUFFERUINT => "ATOMICCOPYBUFFERUINT",
+        D3D12_AUTO_BREADCRUMB_OP_ATOMICCOPYBUFFERUINT64 => "ATOMICCOPYBUFFERUINT64",
+        D3D12_AUTO_BREADCRUMB_OP_RESOLVESUBRESOURCEREGION => "RESOLVESUBRESOURCEREGION",
+        D3D12_AUTO_BREADCRUMB_OP_WRITEBUFFERIMMEDIATE => "WRITEBUFFERIMMEDIATE",
+        D3D12_AUTO_BREADCRUMB_OP_DECODEFRAME1 => "DECODEFRAME1",
+        D3D12_AUTO_BREADCRUMB_OP_SETPROTECTEDRESOURCESESSION => "SETPROTECTEDRESOURCESESSION",
+        D3D12_AUTO_BREADCRUMB_OP_DECODEFRAME2 => "DECODEFRAME2",
+        D3D12_AUTO_BREADCRUMB_OP_PROCESSFRAMES1 => "PROCESSFRAMES1",
+        D3D12_AUTO_BREADCRUMB_OP_BUILDRAYTRACINGACCELERATIONSTRUCTURE => "BUILDRAYTRACINGACCELERATIONSTRUCTURE",
+        D3D12_AUTO_BREADCRUMB_OP_EMITRAYTRACINGACCELERATIONSTRUCTUREPOSTBUILDINFO => "EMITRAYTRACINGACCELERATIONSTRUCTUREPOSTBUILDINFO",
+        D3D12_AUTO_BREADCRUMB_OP_COPYRAYTRACINGACCELERATIONSTRUCTURE => "COPYRAYTRACINGACCELERATIONSTRUCTURE",
+        D3D12_AUTO_BREADCRUMB_OP_DISPATCHRAYS => "DISPATCHRAYS",
+        D3D12_AUTO_BREADCRUMB_OP_INITIALIZEMETACOMMAND => "INITIALIZEMETACOMMAND",
+        D3D12_AUTO_BREADCRUMB_OP_EXECUTEMETACOMMAND => "EXECUTEMETACOMMAND",
+        D3D12_AUTO_BREADCRUMB_OP_ESTIMATEMOTION => "ESTIMATEMOTION",
+        D3D12_AUTO_BREADCRUMB_OP_RESOLVEMOTIONVECTORHEAP => "RESOLVEMOTIONVECTORHEAP",
+        D3D12_AUTO_BREADCRUMB_OP_SETPIPELINESTATE1 => "SETPIPELINESTATE1",
+        D3D12_AUTO_BREADCRUMB_OP_INITIALIZEEXTENSIONCOMMAND => "INITIALIZEEXTENSIONCOMMAND",
+        D3D12_AUTO_BREADCRUMB_OP_EXECUTEEXTENSIONCOMMAND => "EXECUTEEXTENSIONCOMMAND",
+        D3D12_AUTO_BREADCRUMB_OP_DISPATCHMESH => "DISPATCHMESH",
+        D3D12_AUTO_BREADCRUMB_OP_ENCODEFRAME => "ENCODEFRAME",
+        D3D12_AUTO_BREADCRUMB_OP_RESOLVEENCODEROUTPUTMETADATA => "RESOLVEENCODEROUTPUTMETADATA",
+        D3D12_AUTO_BREADCRUMB_OP_BARRIER => "BARRIER",
+        D3D12_AUTO_BREADCRUMB_OP_BEGIN_COMMAND_LIST => "BEGIN_COMMAND_LIST",
+        D3D12_AUTO_BREADCRUMB_OP_DISPATCHGRAPH => "DISPATCHGRAPH",
+        D3D12_AUTO_BREADCRUMB_OP_SETPROGRAM => "SETPROGRAM",
+        _ => return None,
+    })
+}
+
+/// `text` cut to at most `most` bytes, at a character boundary, with "..." where
+/// it was cut: the marker texts of the device-removed report are long.
+#[cfg(feature = "diagnostics")]
+fn clipped(text: &str, most: usize) -> String {
+    if text.len() <= most {
+        return text.to_owned();
+    }
+    let mut cut = most;
+    while cut > 0 && !text.is_char_boundary(cut) {
+        cut -= 1;
+    }
+    format!("{}...", &text[..cut])
+}
+
+/// (diagnostics) How many commands either side of a stop a device-removed
+/// report prints ([`STOP_SIDE`]), the most marker text it prints of one of them
+/// ([`STOP_NOTE_MOST`]), of one at the stop or the two after it
+/// ([`STOP_FOCUS_MOST`]), and in all for one report ([`STOP_DETAIL_MOST`]).
+#[cfg(feature = "diagnostics")]
+const STOP_SIDE: usize = 4;
+#[cfg(feature = "diagnostics")]
+const STOP_NOTE_MOST: usize = 240;
+#[cfg(feature = "diagnostics")]
+const STOP_FOCUS_MOST: usize = 1600;
+#[cfg(feature = "diagnostics")]
+const STOP_DETAIL_MOST: usize = 6000;
+
+/// (diagnostics) For a list of the oldest submission the card had not run: its
+/// commands around the stop ([`STOP_SIDE`] either side), by the Windows
+/// headers' operation names, each with the marker text that describes it (the
+/// draws' and dispatches' root arguments, their uN words and heap entries,
+/// among them). The stop and the two commands after it are printed in full, the
+/// marker commands themselves included ([`in_flight`] skips them); a command
+/// that is one of the list's indirect executions is marked with its ordinal in
+/// the list's history ([`indirects::before`], the way the indirect notes relate
+/// them), and the operation's number stands in for a name the headers do not
+/// give.
+#[cfg(feature = "diagnostics")]
+fn commands_around_stop(history: &[D3D12_AUTO_BREADCRUMB_OP], markers: &[(u32, String)], done: usize) -> String {
+    if history.is_empty() {
+        return String::new();
+    }
+    let from = done.saturating_sub(STOP_SIDE);
+    let to = done.saturating_add(STOP_SIDE).saturating_add(1).min(history.len());
+    let focus = |i: usize| (done..=done.saturating_add(2)).contains(&i);
+    let note = |at: usize| markers.iter().find(|(m, _)| *m as usize == at).map(|(_, note)| note.as_str());
+    let indirect = |op: &D3D12_AUTO_BREADCRUMB_OP| *op == D3D12_AUTO_BREADCRUMB_OP_EXECUTEINDIRECT;
+    let mut text = format!(
+        "; its commands {from}..={} around the stop (the Windows headers' names; the stop and the two after it in full):",
+        to.saturating_sub(1)
+    );
+    for i in from..to {
+        let op = history[i];
+        let name = op_name(op).map_or_else(|| op.0.to_string(), str::to_owned);
+        let next = if i == from { " " } else { "; " };
+        if indirect(&op) {
+            let nth = indirects::before(history, i, indirect);
+            text.push_str(&format!("{next}command {i} (op {name}, the list's indirect execution {nth})"));
+        } else {
+            text.push_str(&format!("{next}command {i} (op {name})"));
+        }
+        let described = if op == D3D12_AUTO_BREADCRUMB_OP_SETMARKER {
+            focus(i).then(|| note(i)).flatten()
+        } else if i > 0 && history[i - 1] == D3D12_AUTO_BREADCRUMB_OP_SETMARKER {
+            note(i - 1)
+        } else {
+            None
+        };
+        match described {
+            Some(note) => text.push_str(&format!(": {}", clipped(note, if focus(i) { STOP_FOCUS_MOST } else { STOP_NOTE_MOST }))),
+            None if op == D3D12_AUTO_BREADCRUMB_OP_SETMARKER => text.push_str(": a marker"),
+            None => text.push_str(": no marker"),
+        }
     }
     text
 }
@@ -17475,7 +18757,7 @@ mod refresh_tests {
         for &region in &regions {
             for (from, to) in [(0, LEN), (100, LEN - 5000), (3 * PAGE + 777, 9 * PAGE + 10), (8 * PAGE, 8 * PAGE + 300), (PAGE, 20 * PAGE)] {
                 let data = memory(to - from);
-                copies.push((Shadow::unbacked((region + from) as u64, data, (to - from) as u64, false), data));
+                copies.push((Shadow::unbacked((region + from) as u64, data, (to - from) as u64), data));
             }
         }
         let byte = |at: usize| unsafe { (at as *const u8).read_volatile() };
@@ -17550,7 +18832,7 @@ mod refresh_tests {
                 .flat_map(|&region| {
                     spans.iter().map(move |&(from, to)| {
                         let data = memory(to - from);
-                        (Shadow::unbacked((region + from) as u64, data, (to - from) as u64, false), data, region + from, to - from)
+                        (Shadow::unbacked((region + from) as u64, data, (to - from) as u64), data, region + from, to - from)
                     })
                 })
                 .collect()
@@ -17618,9 +18900,12 @@ mod refresh_tests {
     }
 
     /// A copy in the card's memory, with the card's side and the sends to it
-    /// played by the test.
+    /// played by the test: the dense model (a whole-copy CPU side, the lazy H4
+    /// fallback's shape) or the shipping sparse model (`new_sparse`), whose
+    /// sends read title memory as `host::send::take` does.
     struct Carded {
         shadow: Arc<Shadow>,
+        /// The dense model's whole-copy side; 0 for the sparse model, which has none.
         data: usize,
         start: usize,
         len: usize,
@@ -17631,32 +18916,109 @@ mod refresh_tests {
         flying: std::sync::atomic::AtomicBool,
         /// The dword of each eight its shaders write.
         class: usize,
+        /// The shipping model: a sparse pre-state holder, sends from title memory.
+        sparse: bool,
+        /// The copy's title region: the dense models' region, or the sparse models' own region
+        /// (each sparse copy over a half of it), as a copy of one title buffer has in the runtime.
+        region: usize,
+    }
+
+    /// The first byte the two slices differ at.
+    fn first_difference(a: &[u8], b: &[u8]) -> Option<usize> {
+        a.iter().zip(b).position(|(x, y)| x != y)
     }
 
     impl Carded {
-        fn new(start: usize, len: usize, class: usize) -> Carded {
+        /// The model the test was written on: a carded copy with a dense whole-copy CPU side (the
+        /// lazy H4 fallback's shape; the shipping holder is sparse, `new_sparse`).
+        fn new(region: usize, start: usize, len: usize, class: usize) -> Carded {
             let data = memory(len);
             Carded {
-                shadow: Shadow::unbacked(start as u64, data, len as u64, true),
+                shadow: Shadow::unbacked_dense_fallback(start as u64, data, len as u64),
                 data: data as usize,
                 start,
                 len,
                 card: std::sync::Mutex::new((0, 0, vec![0; len])),
                 flying: std::sync::atomic::AtomicBool::new(false),
                 class,
+                sparse: false,
+                region,
             }
         }
 
-        /// What changed on the CPU's side goes up.
+        /// The shipping shape (stage S4.2): a carded copy with no CPU side, its pre-state the sparse
+        /// holder's pieces, made by the declarations as the flights come.
+        fn new_sparse(region: usize, start: usize, len: usize, class: usize) -> Carded {
+            crate::shadow::sparse_pre_state_for_test();
+            let shadow = Shadow::unbacked_lazy(start as u64, len as u64);
+            assert!(shadow.promote(&[]), "the sparse holder is installed");
+            Carded {
+                shadow,
+                data: 0,
+                start,
+                len,
+                card: std::sync::Mutex::new((0, 0, vec![0; len])),
+                flying: std::sync::atomic::AtomicBool::new(false),
+                class,
+                sparse: true,
+                region,
+            }
+        }
+
+        /// The next flight's shaders write `[from, to)` of the copy: the sparse holder's pieces for
+        /// the declaration are made now (the runtime declares in `Host::card_take`, before the send
+        /// that follows; the dense model needs nothing).
+        fn declare(&self, from: usize, to: usize) {
+            if self.sparse {
+                assert!(
+                    self.shadow.declare_pre_state(&[(self.start + from, self.start + to)]),
+                    "the sparse piece is declared"
+                );
+            }
+        }
+
+        /// What is to go up goes up: the dense model's side's changed bytes, or (the shipping
+        /// shape) the title memory the send reads (`host::send::take`).
         fn send(&self) {
             let mut card = self.card.lock().unwrap();
             card.0 += 1;
             let (number, merged) = (card.0, card.1);
             for (a, b) in self.shadow.send_up(number, merged) {
-                // SAFETY: the copy's bytes; nothing writes those that are to
-                // go up.
-                unsafe { std::ptr::copy_nonoverlapping((self.data + a) as *const u8, card.2[a..b].as_mut_ptr(), b - a) };
+                // SAFETY: the copy's own bytes (dense) or title memory the copy was made over
+                // (sparse); nothing writes those that are to go up but the title threads, as in the
+                // runtime's title-memory send.
+                let from = if self.sparse { self.start + a } else { self.data + a };
+                unsafe { std::ptr::copy_nonoverlapping(from as *const u8, card.2[a..b].as_mut_ptr(), b - a) };
             }
+        }
+
+        /// The copy's reference holds what title memory holds, as the merge reads it: the dense
+        /// model's CPU side, or the sparse model's existing pieces (a piece exists only where a
+        /// shader write was declared).
+        fn assert_holds(&self, round: usize) {
+            // SAFETY: the test's own memory, written by nobody now.
+            let title = unsafe { std::slice::from_raw_parts(self.start as *const u8, self.len) };
+            if self.sparse {
+                // The sparse holder's reference is its declared pieces (the copy has no whole-copy
+                // side): each existing piece holds what the refresh last took from title memory.
+                for (lo, hi) in self.shadow.sparse_pieces().expect("the sparse holder") {
+                    let piece = self.shadow.pre_state_bytes(lo, hi - lo).expect("a sparse piece with bytes");
+                    assert_eq!(
+                        first_difference(piece, &title[lo..hi]),
+                        None,
+                        "round {round}: a card copy's pre-state piece at {lo:#x} (class {})",
+                        self.class
+                    );
+                }
+                return;
+            }
+            let held = unsafe { std::slice::from_raw_parts(self.data as *const u8, self.len) };
+            assert_eq!(
+                first_difference(held, title),
+                None,
+                "round {round}: a card copy's CPU side (class {})",
+                self.class
+            );
         }
     }
 
@@ -17668,11 +19030,10 @@ mod refresh_tests {
     /// meanwhile (`crate::land`, beside the guards). When all of it stands
     /// still and the copies are refreshed once more, each of them, and the
     /// card's side of those that have one, hold what title memory holds, and
-    /// title memory what was written last.
-    ///
-    /// Into the first copy shaders write besides through a view nobody
-    /// declared, words the title does not write: nothing that goes up ever
-    /// puts an older value over those.
+    /// title memory what was written last. Run with both models of a carded
+    /// copy beside each other: the dense CPU side the test was written on (the
+    /// lazy H4 fallback's shape) and the shipping sparse holder, whose sends
+    /// read title memory.
     ///
     /// (It fails in the first rounds if `landed_beside` notes nothing, or
     /// only takes the block out of the guards' clean ones and leaves its bit,
@@ -17682,19 +19043,36 @@ mod refresh_tests {
     fn landings_title_writes_and_light_refreshes_at_once() {
         use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
         assert!(crate::safecopy::on());
+        // The sparse models make holders and count them: the sparse tests' figures are process-wide
+        // and serialised.
+        let _serial = crate::shadow::SPARSE_SERIAL.lock().unwrap_or_else(|e| e.into_inner());
         const LEN: usize = 24 * PAGE;
         let rounds: usize = std::env::var("VICTORY_TEST_ROUNDS").ok().and_then(|v| v.parse().ok()).unwrap_or(120);
+        // The two models of a carded copy each get title memory of their own: the dense model the
+        // region the test was written on, the sparse model a second region written by the same
+        // title threads (each copy over its own bytes, as one title buffer's copy is in the
+        // runtime). Models over one region would have one copy's landing change the title bytes
+        // the other's fetch is compared against, which no runtime copy sees.
         let region = title(LEN, true);
+        let sparse_region = title(LEN, true);
         let dword = |at: usize| unsafe { &*((region + at) as *const AtomicU32) };
-        let carded = [Carded::new(region, LEN, 3), Carded::new(region + 4 * PAGE + 1000, LEN - 6 * PAGE - 4, 5)];
+        let sdword = |at: usize| unsafe { &*((sparse_region + at) as *const AtomicU32) };
+        // The class is the dword lane the copy's simulated shader writes (4 * class of every 32
+        // bytes) and its landings assert; the title writers use the lanes of classes 1 and 2.
+        let carded = [
+            Carded::new(region, region, LEN, 3),
+            Carded::new(region, region + 4 * PAGE + 1000, LEN - 6 * PAGE - 4, 5),
+            // The sparse copies sit over disjoint halves of their region, so no two copies' landings
+            // write the same title dword: the model is one copy of one title buffer (the dense pair
+            // overlaps as the test always had; its lanes are disjoint too).
+            Carded::new_sparse(sparse_region, sparse_region, LEN / 2, 3),
+            Carded::new_sparse(sparse_region, sparse_region + LEN / 2, LEN / 2, 5),
+        ];
         let plain = {
             let (start, len) = (region + 700, LEN - 9000);
             let data = memory(len);
-            (Shadow::unbacked(start as u64, data, len as u64, false), start, len, data as usize)
+            (Shadow::unbacked(start as u64, data, len as u64), start, len, data as usize)
         };
-        // What was last written so, by offset.
-        let mut undeclared = std::collections::HashMap::new();
-        let exact = std::env::var_os("VICTORY_SEND_CHANGED").is_some_and(|v| v != "0");
         let stop = AtomicBool::new(false);
         // Also when an assertion fails on one of the threads.
         struct Stop<'a>(&'a AtomicBool);
@@ -17705,7 +19083,10 @@ mod refresh_tests {
         }
         // Held shared by who writes title memory, alone while it is looked at.
         let still = std::sync::RwLock::new(());
-        let (fly, flights) = std::sync::mpsc::channel::<(usize, Vec<(usize, usize)>, u32)>();
+        // The flight's fetch is behind the send that was numbered when the flight was made (the
+        // runtime's rule: a landing is compared against the sends up to its own plan's number), so
+        // the number travels with the flight rather than being read at landing time.
+        let (fly, flights) = std::sync::mpsc::channel::<(usize, Vec<(usize, usize)>, u32, u64)>();
         std::thread::scope(|s| {
             for t in 0..2usize {
                 let (stop, still) = (&stop, &still);
@@ -17717,9 +19098,12 @@ mod refresh_tests {
                             let _moving = still.read().unwrap();
                             for _ in 0..3 {
                                 value += 1;
-                                // Of each eight dwords, one a thread.
+                                // Of each eight dwords, one a thread: the dense region's and the
+                                // sparse model's (each region has its own writers).
                                 let at = random.below(LEN / 32) * 32 + 4 * (1 + t);
                                 dword(at).store(value, Ordering::Relaxed);
+                                let sparse_at = random.below(LEN / 32) * 32 + 4 * (1 + t);
+                                sdword(sparse_at).store(value, Ordering::Relaxed);
                             }
                         }
                         std::thread::sleep(std::time::Duration::from_micros(20));
@@ -17731,13 +19115,10 @@ mod refresh_tests {
                 let (carded, stop) = (&carded, &stop);
                 s.spawn(move || {
                     let _stop = Stop(stop);
-                    while let Ok((which, ranges, value)) = flights.recv() {
+                    while let Ok((which, ranges, value, after)) = flights.recv() {
                         let c = &carded[which];
-                        // Fetched: the card's bytes, behind every send so far.
-                        let (after, now) = {
-                            let card = c.card.lock().unwrap();
-                            (card.0, card.2.clone())
-                        };
+                        // Fetched: the card's bytes, behind every send up to the flight's own plan.
+                        let now = c.card.lock().unwrap().2.clone();
                         // By piece: 64 KiB of title memory.
                         let mut pieces = Vec::new();
                         for &(from, to) in &ranges {
@@ -17756,9 +19137,20 @@ mod refresh_tests {
                             notes.flush();
                         });
                         for &(from, to) in &ranges {
-                            for at in (from..to).filter(|at| (c.start - region + at) % 32 == 4 * c.class) {
+                            for at in (from..to).filter(|at| (c.start - c.region + at) % 32 == 4 * c.class) {
                                 // (The next fetch may have brought more.)
-                                assert!(dword(c.start - region + at).load(Ordering::Relaxed) >= value, "not landed");
+                                let off = c.start - c.region + at;
+                                let word = if c.region == region {
+                                    dword(off).load(Ordering::Relaxed)
+                                } else {
+                                    sdword(off).load(Ordering::Relaxed)
+                                };
+                                assert!(
+                                    word >= value,
+                                    "not landed: copy {which}, class {}, sparse {}, round value {value}",
+                                    c.class,
+                                    c.sparse
+                                );
                             }
                         }
                         let done: Vec<_> = ranges.iter().map(|&(a, b)| (c.start + a, c.start + b)).collect();
@@ -17799,16 +19191,6 @@ mod refresh_tests {
             let mut value = 1u32;
             for round in 0..rounds {
                 check(round, &mut random, false);
-                if exact {
-                    let c = &carded[0];
-                    let mut card = c.card.lock().unwrap();
-                    for _ in 0..40 {
-                        value += 1;
-                        let at = random.below(LEN / 32) * 32 + 4 * 6;
-                        card.2[at..at + 4].copy_from_slice(&value.to_le_bytes());
-                        undeclared.insert(at, value);
-                    }
-                }
                 // The flight of this submission: its shaders' writes.
                 for (which, c) in carded.iter().enumerate() {
                     if c.flying.swap(true, Ordering::Acquire) {
@@ -17826,16 +19208,20 @@ mod refresh_tests {
                     }
                     for &(from, to) in &ranges {
                         c.shadow.writing(c.start + from, to - from);
+                        // The shipping shape: the declaration makes the sparse piece the merge
+                        // reads (the runtime declares in `Host::card_take` before its send).
+                        c.declare(from, to);
                     }
                     {
                         let mut card = c.card.lock().unwrap();
                         for &(from, to) in &ranges {
-                            for at in (from..to).filter(|at| (c.start - region + at) % 32 == 4 * c.class) {
+                            for at in (from..to).filter(|at| (c.start - c.region + at) % 32 == 4 * c.class) {
                                 card.2[at..at + 4].copy_from_slice(&value.to_le_bytes());
                             }
                         }
                     }
-                    fly.send((which, ranges, value)).unwrap();
+                    let after = c.card.lock().unwrap().0;
+                    fly.send((which, ranges, value, after)).unwrap();
                 }
                 if round % 20 != 19 {
                     continue;
@@ -17849,24 +19235,20 @@ mod refresh_tests {
                 check(round, &mut random, true);
                 // SAFETY: the test's own memory, written by nobody now.
                 let bytes = |at: usize, len: usize| unsafe { std::slice::from_raw_parts(at as *const u8, len) };
-                let first = |a: &[u8], b: &[u8]| a.iter().zip(b).position(|(x, y)| x != y);
                 for c in &carded {
-                    let (held, there) = (bytes(c.data, c.len), bytes(c.start, c.len));
-                    assert_eq!(first(held, there), None, "round {round}: a card copy's CPU side (class {})", c.class);
+                    c.assert_holds(round);
                     let card = c.card.lock().unwrap();
-                    let mut side = card.2.clone();
-                    if c.class == carded[0].class {
-                        // (They may have been landed meanwhile, by a flight
-                        // that declared their range, and may not.)
-                        for (&at, &value) in &undeclared {
-                            let on_card = u32::from_le_bytes(side[at..at + 4].try_into().unwrap());
-                            assert_eq!(on_card, value, "round {round}: an older value at {at:#x}");
-                            side[at..at + 4].copy_from_slice(&there[at..at + 4]);
-                        }
-                    }
-                    assert_eq!(first(&side, there), None, "round {round}: a card copy's card side (class {})", c.class);
+                    let side = card.2.clone();
+                    let there = bytes(c.start, c.len);
+                    assert_eq!(
+                        first_difference(&side, there),
+                        None,
+                        "round {round}: a card copy's card side (class {}, sparse {})",
+                        c.class,
+                        c.sparse
+                    );
                 }
-                assert_eq!(first(bytes(plain.3, plain.2), bytes(plain.1, plain.2)), None, "round {round}: the other copy");
+                assert_eq!(first_difference(bytes(plain.3, plain.2), bytes(plain.1, plain.2)), None, "round {round}: the other copy");
             }
             drop(fly);
         });
@@ -17883,7 +19265,7 @@ mod refresh_tests {
         let big = title(BIG, true);
         // SAFETY (both): the test's own memory.
         unsafe { std::ptr::write_bytes(big as *mut u8, 1, BIG) };
-        let copy = Shadow::unbacked(big as u64, memory(BIG), BIG as u64, true);
+        let copy = Shadow::unbacked_dense_fallback(big as u64, memory(BIG), BIG as u64);
         copy.update(big, BIG);
         copy.take_dirty();
         for i in 0..40 {
@@ -17913,7 +19295,7 @@ mod refresh_tests {
             // SAFETY: the test's own memory.
             unsafe { std::ptr::write_bytes(region as *mut u8, 1, 8 * PAGE) };
             let data = memory(8 * PAGE);
-            let copy = Shadow::unbacked(region as u64, data, (8 * PAGE) as u64, false);
+            let copy = Shadow::unbacked(region as u64, data, (8 * PAGE) as u64);
             // Ends in the middle of pages.
             let (at, len) = (region + 500, 5 * PAGE);
             let look = |expected: bool, what: &str| {
@@ -17950,24 +19332,30 @@ mod refresh_tests {
         }
     }
 
-    /// Of a copy in the card's memory only the dwords title memory changed go
-    /// up, and none beside them, not even between two in 64 bytes; a page
-    /// never taken goes up whole.
+    /// Of a copy in the card's memory only the pages title memory wrote since
+    /// it last took them go up, whole; a page never taken goes up whole too.
+    /// (Stage S4.2: the send reads title memory, so the note is the refresh's
+    /// range - the dword diff belongs to the two-sided by-address arenas.)
+    ///
+    /// Stage S4.2's shipping shape: the copy has no CPU side at all, its reference is the sparse
+    /// holder. The whole copy is declared so every piece the refresh fills exists (a shipping copy
+    /// declares the ranges its shaders may write), and the reference's bytes are asserted through
+    /// `pre_state_bytes`, not through a dense side the copy does not have.
     #[test]
-    fn only_what_differs_goes_up() {
+    fn only_what_the_title_wrote_goes_up() {
+        let _serial = crate::shadow::SPARSE_SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+        crate::shadow::sparse_pre_state_for_test();
         let region = title(4 * PAGE, true);
-        let data = memory(4 * PAGE);
-        let copy = Shadow::unbacked(region as u64, data, (4 * PAGE) as u64, true);
+        let copy = Shadow::unbacked_lazy(region as u64, (4 * PAGE) as u64);
+        assert!(copy.declare_pre_state(&[(region, region + 4 * PAGE)]), "the sparse pre-state");
+        assert!(copy.sparse_pieces().is_some(), "the sparse holder is the reference");
         copy.update(region, 4 * PAGE);
         assert_eq!(copy.take_dirty(), [(0, 4 * PAGE)], "all of it, though zeros are no change");
-        // What the relay does: shader writes into title memory, and into the
-        // CPU's side.
+        // What the relay does: shader writes into title memory; the send that follows reads title
+        // memory, so the refresh takes those bytes into the sparse pieces.
         crate::watch::landing(region + PAGE + 640, 64);
         // SAFETY: the test's own memory.
-        unsafe {
-            std::ptr::write_bytes((region + PAGE + 640) as *mut u8, 7, 64);
-            std::ptr::write_bytes(data.add(PAGE + 640), 7, 64);
-        }
+        unsafe { std::ptr::write_bytes((region + PAGE + 640) as *mut u8, 7, 64) };
         copy.update(region, 4 * PAGE);
         let again = copy.take_dirty();
         // SAFETY: as above.
@@ -17980,15 +19368,12 @@ mod refresh_tests {
         }
         copy.update(region, 4 * PAGE);
         let written = copy.take_dirty();
-        if std::env::var_os("VICTORY_SEND_CHANGED").is_some_and(|v| v != "0") {
-            assert_eq!(again, []);
-            assert_eq!(written, [(2 * PAGE + 128, 2 * PAGE + 132), (2 * PAGE + 136, 2 * PAGE + 144)]);
-        } else {
-            assert_eq!(again, [(PAGE, 2 * PAGE)]);
-            assert_eq!(written, [(2 * PAGE, 3 * PAGE)]);
-        }
-        // SAFETY: as above.
-        assert_eq!(unsafe { data.add(2 * PAGE + 129).read() }, 9);
+        assert_eq!(again, [(PAGE, 2 * PAGE)]);
+        assert_eq!(written, [(2 * PAGE, 3 * PAGE)]);
+        // The reference the merge reads took the title's bytes from the refresh: the sparse piece,
+        // not a whole-copy CPU side (a carded copy has none since S4.2).
+        assert_eq!(copy.pre_state_bytes(2 * PAGE + 129, 1), Some(&[9u8][..]));
+        assert_eq!(copy.pre_state_bytes(2 * PAGE + 132, 1), Some(&[0u8][..]));
     }
 
     /// The refreshes of a frame as run record-1 had them: 30 submissions, the
@@ -18021,12 +19406,12 @@ mod refresh_tests {
             let (start, at) = if i < 3000 { (watched, i * EACH) } else { (views, (i - 3000) * EACH) };
             let data = memory(EACH);
             // The range views read, not all of the copy.
-            small.push((Shadow::unbacked((start + at) as u64, data, EACH as u64, false), start + at + 4000, EACH - 9000));
+            small.push((Shadow::unbacked((start + at) as u64, data, EACH as u64), start + at + 4000, EACH - 9000));
         }
-        let heap = (Shadow::unbacked(big as u64, memory(BIG), BIG as u64, true), big, BIG);
+        let heap = (Shadow::unbacked_dense_fallback(big as u64, memory(BIG), BIG as u64), big, BIG);
         // The same memory, as another copy: what is landed is landed through
         // it, and the refreshes are of the first.
-        let lands = Shadow::unbacked(big as u64, memory(BIG), BIG as u64, true);
+        let lands = Shadow::unbacked_dense_fallback(big as u64, memory(BIG), BIG as u64);
         let (mut best, mut asking) = ([f64::MAX; 2], [0f64; 2]);
         let (mut sum, mut landing) = (0.0, 0.0);
         const FRAMES: usize = 12;

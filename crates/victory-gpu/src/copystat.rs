@@ -147,12 +147,7 @@ pub(crate) enum C {
     /// them (`draw.rs` `refresh_tail`, `VICTORY_ROOT_TAILS`).
     RootTailAsked,
     RootTailCovered,
-    /// Windows given their side on the card late (`shadow.rs`
-    /// `card_late_windows`, `VICTORY_CARD_WINDOWS_LATE`), and their bytes;
-    /// and the times one due found no room.
-    CardLateMoved,
-    CardLateMovedBytes,
-    CardLateRefused,
+
     /// Entries of tables not made afresh (`draw.rs` table_entry), and those of
     /// them left as they were (`VICTORY_TABLE_SAME=1`).
     TableEntries,
@@ -1142,7 +1137,7 @@ fn log_memory() {
     let targets = crate::resource::targets_census();
     let [targets_made, targets_released] = crate::resource::TARGET_TEXTURES.each_ref().map(|n| n.load(Relaxed));
     tracing::info!(
-        "host copies the sweep never lets go: {} the host renders to or writes {:.0} MB ({} of them placed {:.0} MB);          of them {} have title memory that is not mapped now {:.0} MB, {} were not used for 30 s and are held by no          list and no slot {:.0} MB, {} are both {:.0} MB; and {} copies of textures the title fills that the host          copied into {:.0} MB. Of the first, {} whose title memory has a newer target now {:.0} MB and {} whose title          memory is not mapped now, placed or not, {:.0} MB; title textures the host renders to or writes since the          start: {targets_made} made, {targets_released} released",
+        "host copies the sweep never lets go: {} the host renders to or writes {:.0} MB ({} of them placed {:.0} MB);          of them {} have title memory that is not mapped now {:.0} MB, {} were not used for 30 s and are held by no          list and no slot {:.0} MB, {} are both {:.0} MB, and {} were superseded and not used for 1 s and are held          by no list and no slot {:.0} MB; and {} copies of textures the title fills that the host          copied into {:.0} MB. Of the first, {} whose title memory has a newer target now {:.0} MB and {} whose title          memory is not mapped now, placed or not, {:.0} MB; title textures the host renders to or writes since the          start: {targets_made} made, {targets_released} released",
         targets[0],
         mb(targets[1]),
         targets[10],
@@ -1153,6 +1148,8 @@ fn log_memory() {
         mb(targets[5]),
         targets[6],
         mb(targets[7]),
+        targets[16],
+        mb(targets[17]),
         targets[8],
         mb(targets[9]),
         targets[12],
@@ -1162,7 +1159,7 @@ fn log_memory() {
     );
     let w = crate::shadow::windows_by_use();
     tracing::info!(
-        "windows outside buffers by use (idle: no draw for 10 s, no list or slot): on the card {} in use {:.0} MB, {} idle {:.0} MB; in the PC's memory {} in use {:.0} MB, {} idle {:.0} MB; turned away from the card since the start {} {:.0} MB (VICTORY_CARD_WINDOWS_IDLE_MS lets idle ones on the card go sooner)",
+        "windows outside buffers by use (idle: no draw for 10 s, no list or slot): on the card {} in use {:.0} MB, {} idle {:.0} MB; in the PC's memory {} in use {:.0} MB, {} idle {:.0} MB; turned away from the card since the start {} {:.0} MB",
         w[0],
         mb(w[1]),
         w[2],

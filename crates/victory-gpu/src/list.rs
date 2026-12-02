@@ -1042,7 +1042,7 @@ fn title_wait(this: This, global: bool) {
 }
 
 /// Returns the console's barrier "actions" (none).
-extern "system" fn barrier(this: This, count: u32, barriers: *const Barrier) -> u32 {
+extern "system" fn barrier(this: This, count: u32, barriers: *const Barrier) -> u64 {
     #[cfg(windows)]
     if let Some(list) = host_list(this)
         && !barriers.is_null()
@@ -3785,7 +3785,12 @@ fn defer_write(this: This, address: u64, what: Written, bytes: usize) {
 /// The list methods by their slot in older titles' lists (the 2020-era
 /// layout): IUnknown 3, object 4, device child 1, list 1, graphics list 96
 /// (59 as on PC, then console ones), then versions 1-6 (6 + 1 + 1 + 11 + 3
-/// + 13): 140 slots.
+/// + 13): 140 slots. The 2026 console list has 150 slots and its levels add
+/// 6, 1, 1, 11, 3, 17, 1 and 3, so under the derived rule the older layout
+/// would be 144 at the level-6 boundary: the 140 here is INFERRED to mean
+/// the 2020-era level 6 lacks four methods the 2026 header adds late in the
+/// level. Record only (D5): verify from a 2020-era header before changing
+/// an older offset.
 const METHODS: [(usize, *const ()); 54] = [
     (0, list_query as *const ()),
     (2, list_release as *const ()),
@@ -3922,17 +3927,88 @@ mod tests {
     use super::*;
     use crate::object::slot;
 
+    /// The console's `ID3D12GraphicsCommandList8` methods by slot, from
+    /// the d3d12_xs.h function-table flattening (docs/research/d3d12x-abi-calibration.md
+    /// section 2.5): test-only data, names and order only.
+    #[rustfmt::skip]
+    const CONSOLE_LIST_METHODS: [&str; 150] = [
+        "QueryInterface", "AddRef", "Release", "GetPrivateData",
+        "SetPrivateData", "SetPrivateDataInterface", "SetName", "GetDevice",
+        "GetType", "Close", "Reset", "ClearState", "DrawInstanced",
+        "DrawIndexedInstanced", "Dispatch", "CopyBufferRegion",
+        "CopyTextureRegion", "CopyResource", "CopyTiles", "ResolveSubresource",
+        "IASetPrimitiveTopology", "RSSetViewports", "RSSetScissorRects",
+        "OMSetBlendFactor", "OMSetStencilRef", "SetPipelineState",
+        "ResourceBarrier", "ExecuteBundle", "BeginQuery", "EndQuery",
+        "ResolveQueryData", "SetPredication", "SetDescriptorHeaps",
+        "SetComputeRootSignature", "SetGraphicsRootSignature",
+        "SetComputeRootDescriptorTable", "SetGraphicsRootDescriptorTable",
+        "SetComputeRoot32BitConstant", "SetGraphicsRoot32BitConstant",
+        "SetComputeRoot32BitConstants", "SetGraphicsRoot32BitConstants",
+        "SetComputeRootConstantBufferView", "SetGraphicsRootConstantBufferView",
+        "SetComputeRootShaderResourceView", "SetGraphicsRootShaderResourceView",
+        "SetComputeRootUnorderedAccessView", "SetGraphicsRootUnorderedAccessView",
+        "IASetIndexBuffer", "IASetVertexBuffers", "SOSetTargets",
+        "OMSetRenderTargets", "ClearDepthStencilView", "ClearRenderTargetView",
+        "ClearUnorderedAccessViewUint", "ClearUnorderedAccessViewFloat",
+        "DiscardResource", "SetMarker", "BeginEvent", "EndEvent",
+        "InsertGpuMarker", "InsertTimingMarker", "ExecuteIndirect",
+        "CopyMemoryToMemoryX", "FillMemoryWith32BitValueX",
+        "FillMemoryWith64BitValueX", "FillMemoryWith128BitValueX",
+        "SetOcclusionQueryControlX", "SetPerfectOcclusionQueriesX",
+        "SetHiStencilControlX", "FlushPipelineX", "OMSetDepthBoundsX",
+        "Write32BitValueBottomOfPipeX", "Write64BitValueBottomOfPipeX",
+        "Wait32BitValueX", "Wait64BitValueX", "SetPixelShaderDepthForceZOrderX",
+        "ExecuteIndirectBundleX", "SetupOrderedAppendCounterX", "WriteGDSX",
+        "ReadGDSX", "DispatchX", "SetHiStencilStateX", "RSSetMSAAParametersX",
+        "DrawIndexedX", "NopX", "CopyTextureRegionX", "CopyResourceX",
+        "Deprecated_SetPredicationBufferX", "Deprecated_AdvancePredicationX",
+        "ExecuteCommandListsX", "Write32BitValueTopOfPipeX",
+        "Write64BitValueTopOfPipeX", "Write32BitValueBottomOfShaderX",
+        "GetExecutionCommandSizeX", "CloseBundleX", "KickoffX",
+        "RSSetDepthBiasX", "SetGraphicsShaderLimitsX", "SetComputeShaderLimitsX",
+        "SetResourceCompressionStateX", "DispatchMeshX", "DriverHintX",
+        "StartCountersX", "SampleCountersX", "StopCountersX",
+        "SetDeferredPrimitiveBatchBinningX", "DeferredPrimitiveBreakBatchX",
+        "AtomicCopyBufferUINT", "AtomicCopyBufferUINT64", "OMSetDepthBounds",
+        "SetSamplePositions", "ResolveSubresourceRegion", "SetViewInstanceMask",
+        "WriteBufferImmediate", "SetProtectedResourceSession", "BeginRenderPass",
+        "EndRenderPass", "InitializeMetaCommand", "ExecuteMetaCommand",
+        "BuildRaytracingAccelerationStructure",
+        "EmitRaytracingAccelerationStructurePostbuildInfo",
+        "CopyRaytracingAccelerationStructure", "SetPipelineState1",
+        "DispatchRays", "CpuValidateResultX",
+        "BuildRaytracingAccelerationStructureFromCanonicalBVH",
+        "RSSetShadingRate", "RSSetShadingRateImage", "RSSetShadingRateX",
+        "DispatchMesh", "BuildRaytracingAccelerationStructureBatchedX",
+        "SyncTopOfPipeX", "SyncBottomOfPipeX",
+        "BuildRaytracingAccelerationStructureBatched2X", "DispatchRaysX",
+        "PrefetchMemoryX", "PrefetchPipelineStateX",
+        "Write32BitValueBottomOfPipe2X", "Write64BitValueBottomOfPipe2X",
+        "ResetX", "ResourceBarrierX", "SetShaderScratchSpaceX",
+        "OMSetSampleMaskX", "WritePRTLODStatisticsX", "EnableLiveDebuggingX",
+        "SetComputeShaderLaunchParametersX", "Barrier",
+        "OMSetFrontAndBackStencilRef", "AllocateFromCommandAllocatorX",
+        "RehydrateRaytracingAccelerationStructureBatchedX",
+    ];
+
     /// Every slot a newer list fills sits where
     /// the console's `ID3D12GraphicsCommandList8` puts
-    /// the method it answers, named here by that method's name.
+    /// the method it answers, named here by that method's name; the
+    /// console's own 150-name table is compared with it.
     #[test]
     fn newer_list_slots_are_where_the_console_puts_them() {
+        assert_eq!(CONSOLE_LIST_METHODS.len(), object::console_slots::LIST);
         let at = |offset: usize| NEWER_LIST_FUNCTIONS.0[offset / 8];
+        let base = object::d3d12_object(object::missing_table::<LIST, 160>());
         #[rustfmt::skip]
         let slots = [
             (0x0, list_query as *const (), "QueryInterface"),
             (0x8, object::add_ref as *const (), "AddRef"),
             (0x10, list_release as *const (), "Release"),
+            (0x18, base[3], "GetPrivateData"),
+            (0x20, base[4], "SetPrivateData"),
+            (0x30, base[6], "SetName"),
             (0x38, object::parent_device as *const (), "GetDevice"),
             (0x40, list_type as *const (), "GetType"),
             (0x48, close as *const (), "Close"),
@@ -4000,13 +4076,84 @@ mod tests {
         ];
         for (offset, method, name) in slots {
             assert_eq!(at(offset), method, "{name} at {offset:#x}");
+            assert_eq!(CONSOLE_LIST_METHODS[offset / 8], name, "{name} at {offset:#x}");
         }
+        // The console's levels start here: level 1 at 0x358 and levels 2-8
+        // at 0x388, 0x390, 0x398, 0x3f0, 0x408, 0x490 and 0x498.
+        #[rustfmt::skip]
+        let levels = [
+            (107, 0x358, "AtomicCopyBufferUINT"),
+            (113, 0x388, "WriteBufferImmediate"),
+            (114, 0x390, "SetProtectedResourceSession"),
+            (115, 0x398, "BeginRenderPass"),
+            (126, 0x3f0, "RSSetShadingRate"),
+            (129, 0x408, "DispatchMesh"),
+            (146, 0x490, "Barrier"),
+            (147, 0x498, "OMSetFrontAndBackStencilRef"),
+        ];
+        for (slot, offset, name) in levels {
+            assert_eq!(CONSOLE_LIST_METHODS[slot], name, "{name}");
+            assert_eq!(slot * 8, offset, "{name}");
+        }
+        // ExecuteIndirect 0x1e8, CopyMemoryToMemoryX 0x1f0, the enhanced
+        // barrier 0x490 and AllocateFromCommandAllocatorX 0x4a0 sit at
+        // their absolute console offsets.
+        assert_eq!(CONSOLE_LIST_METHODS[0x1e8 / 8], "ExecuteIndirect");
+        assert_eq!(CONSOLE_LIST_METHODS[0x1f0 / 8], "CopyMemoryToMemoryX");
+        assert_eq!(CONSOLE_LIST_METHODS[0x490 / 8], "Barrier");
+        assert_eq!(CONSOLE_LIST_METHODS[0x4a0 / 8], "AllocateFromCommandAllocatorX");
         // Thin lists record it into their stream, which runs it later.
         #[cfg(windows)]
         assert_eq!(
             NEWER_THIN_FUNCTIONS.0[0x470 / 8],
             thin::sample_mask as *const ()
         );
+    }
+
+    /// The older list layout is the newer one with the two GPU-marker
+    /// methods removed: every older fill up to 58 keeps its slot, and every
+    /// one from 59 (ExecuteIndirect) on sits two slots earlier.
+    #[test]
+    fn older_list_layout_is_the_newer_layout_minus_two_gpu_markers() {
+        assert_eq!(newer_slot(58), 58);
+        assert_eq!(newer_slot(59), 61);
+        for &(old, method) in METHODS.iter().chain(MORE_METHODS.iter()) {
+            let new = if old >= 59 { old + 2 } else { old };
+            assert_eq!(newer_slot(old), new, "slot {old}");
+            assert_eq!(LIST_FUNCTIONS.0[old], method, "older slot {old}");
+            assert_eq!(NEWER_LIST_FUNCTIONS.0[new], method, "newer slot {new}");
+        }
+        // ExecuteIndirect moved from 0x1d8 to 0x1e8 and CopyMemoryToMemoryX
+        // from 0x1e0 to 0x1f0. The two inserted slots, 0x1d8 and 0x1e0, are
+        // the GPU markers, left unanswered.
+        assert_eq!(LIST_FUNCTIONS.0[0x1d8 / 8], execute_indirect as *const ());
+        assert_eq!(LIST_FUNCTIONS.0[0x1e0 / 8], copy_memory as *const ());
+        assert_eq!(NEWER_LIST_FUNCTIONS.0[0x1e8 / 8], execute_indirect as *const ());
+        assert_eq!(NEWER_LIST_FUNCTIONS.0[0x1f0 / 8], copy_memory as *const ());
+        for &offset in &[0x1d8, 0x1e0] {
+            // SAFETY: both newer slots are the unanswered GPU markers.
+            let f: extern "system" fn() -> HRESULT =
+                unsafe { std::mem::transmute(NEWER_LIST_FUNCTIONS.0[offset / 8]) };
+            assert_eq!(f(), object::E_NOTIMPL, "{offset:#x}");
+        }
+        // The three methods only newer lists have sit at their absolute
+        // newer offsets, not at an older slot moved by the +2 rule.
+        #[rustfmt::skip]
+        let newer_only = [
+            (142, 0x470, "OMSetSampleMaskX"),
+            (146, 0x490, "Barrier"),
+            (148, 0x4a0, "AllocateFromCommandAllocatorX"),
+        ];
+        assert_eq!(NEWER_METHODS.len(), newer_only.len());
+        for (&(slot, method), (known, offset, name)) in NEWER_METHODS.iter().zip(newer_only) {
+            assert_eq!(slot, known, "{name}");
+            assert_eq!(slot * 8, offset, "{name}");
+            assert_eq!(NEWER_LIST_FUNCTIONS.0[slot], method, "{name}");
+            // SAFETY: the older layout (140 slots) has no such method.
+            let f: extern "system" fn() -> HRESULT =
+                unsafe { std::mem::transmute(LIST_FUNCTIONS.0[slot]) };
+            assert_eq!(f(), object::E_NOTIMPL, "{name} in the older table");
+        }
     }
 
     /// A state value is noted the first time it is set, for the first
@@ -4392,5 +4539,19 @@ mod tests {
         // Split sync flag is stripped; unknown bits fall back to SYNC_ALL (1).
         assert_eq!(safe_sync(0x80 | 0x8000_0000), 0x80);
         assert_eq!(safe_sync(0x0001_0000), 1);
+    }
+}
+#[cfg(test)]
+mod barrier_signature_tests {
+    use super::{Barrier, barrier};
+
+    /// The console's `ResourceBarrier` returns a **64-bit** action enum (bits up to 47 used;
+    /// `docs/research/d3d12x-abi-calibration.md` section 2.6 / defect D8), while the layer reports
+    /// no actions. The typed binding fails to compile if the signature narrows to u32 again, and
+    /// the call-through pins the zero-action answer (design 172).
+    #[test]
+    fn the_barrier_method_returns_the_consoles_64_bit_action_set() {
+        let typed: extern "system" fn(crate::object::This, u32, *const Barrier) -> u64 = barrier;
+        assert_eq!(typed(std::ptr::null(), 0, std::ptr::null()), 0, "no actions reported");
     }
 }

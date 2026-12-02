@@ -437,6 +437,10 @@ unsafe fn wait_for_all(host: &Host, list: &ID3D12GraphicsCommandList) {
 
 /// The host copy of `[src, src + len)` if shaders write it: what it holds at
 /// a place in a list is not what title memory holds at submission.
+///
+/// The `stores_kept` input is `VICTORY_BVH_SIZE_COPY`'s source class ([owned]): a
+/// source-classification marker only. Its documented dwords-only-send effect is unreachable in the
+/// shipping title-send path (`Shadow::take` returns through its title branch first).
 fn shaders_own(src: usize, len: usize) -> Option<std::sync::Arc<Shadow>> {
     crate::shadow::peek(src as u64, len as u64).filter(|s| owned(s.written(), s.in_place(), s.stores_kept(), by_address_sources()))
 }
@@ -455,7 +459,9 @@ pub(crate) fn by_address_sources() -> bool {
 
 /// Whether a source's host copy is the shaders' ([`shaders_own`]): written by
 /// declared shader writes, or (`by_address`, [`by_address_sources`]) stored in
-/// by address; never one that is title memory itself. Pure, for testing.
+/// by address; never one that is title memory itself. The `stores_kept` input (the size-copy
+/// control's source class) is the only live reader of `Shadow::stores_kept`; its dwords-only-send
+/// effect is unreachable in the shipping title-send path. Pure, for testing.
 fn owned(written: bool, in_place: bool, stores_kept: bool, by_address: bool) -> bool {
     !in_place && (written || (by_address && stores_kept))
 }
@@ -469,7 +475,9 @@ const LATE_MOST: usize = 64;
 /// the builder's sizes into memory the card does not hold (the title's own
 /// objects, which its CPU reads): then it is done when the list has run, as a
 /// bottom-of-pipe write, from title memory, which by then has what the card
-/// stored. Otherwise it stays at submission.
+/// stored. Otherwise it stays at submission. The control reads `Shadow::stores_kept` through
+/// [owned]; that marker's documented dwords-only-send effect is unreachable in the shipping
+/// title-send path.
 pub(crate) fn late_size_copy(dst: usize, src: usize, len: usize) -> bool {
     if !by_address_sources() || len > LATE_MOST {
         return false;
@@ -908,7 +916,7 @@ mod tests {
     }
 
     /// What copies with two sides cost to make (ignored: a measurement for
-    /// `VICTORY_CARD_ALL`): buffers of 64 KiB on the card and in the PC's
+    /// the card's own buffer): buffers of 64 KiB on the card and in the PC's
     /// memory.
     #[test]
     #[ignore]

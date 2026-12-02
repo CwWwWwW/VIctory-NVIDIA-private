@@ -11,6 +11,15 @@
 //!
 //! What the records charge the list's budget is as for records clamped
 //! alone, times the executions that read them.
+//!
+//! With the clamp ring (`VICTORY_INDIRECT_CLAMP_RING=1`) the pass is the
+//! watched one (`SOURCE`'s WATCH): it writes each job's one clamped record
+//! into the ring at the seq the job's fourth table word carries (seq + 1;
+//! 0: the job is not captured), with the same twelve words the one-record
+//! clamp writes. The pass is recorded before its jobs exist, so
+//! [`Table::place_watched`] reserves a job's seq when the job is added and
+//! writes it into the table. With the switch off the pass and the table are
+//! the same bytes as before.
 
 use windows::Win32::Graphics::Direct3D12::*;
 
@@ -30,17 +39,38 @@ pub(crate) const SOURCES: usize = 4;
 pub(crate) const TIMES: u32 = 31;
 
 pub(crate) const SOURCE: &str = r#"
+// With WATCH (the clamp ring, VICTORY_INDIRECT_CLAMP_RING=1) the pass also
+// writes each job's record into the ring at u2, at the seq the job's fourth
+// table word carries.
+#if WATCH
+#define RS "SRV(t0), SRV(t1), SRV(t2), SRV(t3), SRV(t4), UAV(u0), UAV(u1), UAV(u2)"
+#else
 #define RS "SRV(t0), SRV(t1), SRV(t2), SRV(t3), SRV(t4), UAV(u0), UAV(u1)"
+#endif
 ByteAddressBuffer src0 : register(t0);
 ByteAddressBuffer src1 : register(t1);
 ByteAddressBuffer src2 : register(t2);
 ByteAddressBuffer src3 : register(t3);
 // The count, 12 bytes of nothing, then per job: source (bits 0-1), kind
 // (4-7), words (8-11) and the executions that read it (16-31); the
-// record's offset in the source; its place in the scratch buffer; nothing.
+// record's offset in the source; its place in the scratch buffer; its ring
+// seq + 1 with the clamp ring (0: not captured).
 ByteAddressBuffer jobs : register(t4);
 RWByteAddressBuffer dst_args : register(u0);
 RWByteAddressBuffer budget : register(u1);
+#if WATCH
+// Where the watched pass records what it clamped (crate::indirect::clamp_ring).
+RWByteAddressBuffer ring : register(u2);
+// The hash of the ten record words (source then clamped), FNV-1a byte by
+// byte: the CPU computes the same and tells a whole ring entry from a torn
+// one (fnv in crate::indirect::clamp_ring).
+uint fnv_word(uint h, uint w) {
+    for (uint b = 0; b < 4; b++) {
+        h = (h ^ ((w >> (b * 8u)) & 0xFFu)) * 16777619u;
+    }
+    return h;
+}
+#endif
 static const uint BUDGET = 1u << 27;
 static const uint GROUPS = 1u << 20;
 groupshared uint costs[64];
@@ -68,6 +98,10 @@ void main(uint3 id : SV_DispatchThreadID, uint gi : SV_GroupIndex) {
     bool active = id.x < count;
     uint4 job = uint4(0, 0, 0, 0);
     uint record[5] = {0, 0, 0, 0, 0};
+#if WATCH
+    // The job's record before the clamp: its source words (crate::indirect::clamp_ring).
+    uint raw[5] = {0, 0, 0, 0, 0};
+#endif
     uint cost = 0;
     uint asked = 0;
     uint kind = 0;
@@ -85,21 +119,79 @@ void main(uint3 id : SV_DispatchThreadID, uint gi : SV_GroupIndex) {
         for (uint w = 0; w < words; w++) {
             record[w] = load(job.x & 3, job.y + w * 4);
         }
+#if WATCH
+        for (uint w = 0; w < 5; w++) {
+            raw[w] = record[w];
+        }
+#endif
         if (kind <= 1) {
             if (record[0] >= 1u << 23) {
                 record[0] = 0;
                 record[1] = 0;
             }
+#if EMPTY_ABSURD
+            // VICTORY_INDIRECT_EMPTY_ABSURD (on by default; =0 is the old
+            // control arm), as in the one-record clamp: an instance count at
+            // or above MOST_DRAW (2^23) is no draw of the title's (the
+            // captured run res5-1 read a kind-1 indexed draw record with
+            // InstanceCount 0x8001588d = 2,147,553,165, args VA 0x1f439448,
+            // host list 116); it runs empty rather than as the instance cap's
+            // maximum 8,388,608-instance workload, and is counted in the
+            // review cut word (budget word 6).
+            if (record[1] >= 1u << 23) {
+                uint told;
+                budget.InterlockedAdd(24, 1u, told);
+                record[0] = 0;
+                record[1] = 0;
+            }
+#endif
             record[1] = min(record[1], (1u << 26) / max(record[0], 1u));
             cost = record[0] * record[1];
+#if EMPTY_ABSURD
+            // VICTORY_INDIRECT_EMPTY_ABSURD, the per-record work rule, as in
+            // the one-record clamp: a record whose whole work count x
+            // instances is at or above MOST_DRAW (2^23) is no draw of the
+            // title's (the captured run res7-1 read a kind-1 indexed draw
+            // record, IndexCount 6 x InstanceCount 3,866,984 = 23,201,904
+            // vertex instances, args VA 0x132fce70, host list 1070); it runs
+            // empty and its job is counted in the review cut word. The
+            // instance cap above bounds the product by 2^26, so this cannot
+            // overflow.
+            if (cost >= 1u << 23) {
+                uint told;
+                budget.InterlockedAdd(24, 1u, told);
+                record[0] = 0;
+                record[1] = 0;
+                cost = 0;
+            }
+#endif
         } else if (kind == 2) {
-            uint3 g = uint3(record[0], record[1], record[2]);
-            uint asked_groups = groups_asked(g);
+            // The group counts as the job's record holds them, before any
+            // bound (the VICTORY_INDIRECT_EMPTY_ABSURD rule below reads these).
+            uint3 original = uint3(record[0], record[1], record[2]);
+            uint asked_groups = groups_asked(original);
             if (asked_groups > 0) {
                 uint was;
                 InterlockedMax(largest_dispatch_asked, asked_groups, was);
             }
-            g = min(g, uint3(g.x <= WIDEST ? WIDEST : 65535u, 65535u, 65535u));
+#if EMPTY_ABSURD
+            // VICTORY_INDIRECT_EMPTY_ABSURD (on by default; =0 is the control arm), as in the one-record clamp: a
+            // group count above what this card runs (above WIDEST in x, where
+            // x in (65,535, WIDEST] legitimately runs as asked on a wide card;
+            // 65,535 elsewhere; or above 65,535 in y or z) is no request of
+            // the title's (the captured run corr3-3 read a 12-byte dispatch
+            // record asking 1,307,762,304 groups in x, [0x4dfa5a80, 1, 1],
+            // clamped to a legal-looking 65,535 and executed). It runs empty,
+            // counted in the budget's sixth word (the review cap's "records
+            // cut"; the clamp-notes line reads it with
+            // VICTORY_INDIRECT_CARD_BUDGET=0).
+            if (original.x > WIDEST || original.y > 65535u || original.z > 65535u) {
+                uint told;
+                budget.InterlockedAdd(24, 1u, told);
+                original = uint3(0, 0, 0);
+            }
+#endif
+            uint3 g = min(original, uint3(original.x <= WIDEST ? WIDEST : 65535u, 65535u, 65535u));
             if ((g.y != 0 && g.x > GROUPS / g.y) || (g.z != 0 && g.x * g.y > GROUPS / g.z)) {
                 g = uint3(0, 0, 0);
             }
@@ -201,6 +293,33 @@ void main(uint3 id : SV_DispatchThreadID, uint gi : SV_GroupIndex) {
     for (uint s = 0; s < words; s++) {
         dst_args.Store(job.z + s * 4, record[s]);
     }
+#if WATCH
+    // The job's ring entry: its source words, the words it clamped them to,
+    // its one record, and the check written last (crate::indirect::clamp_ring).
+    uint seq = job.w;
+    if (seq != 0u) {
+        seq = seq - 1u;
+        uint at = (seq & (WATCH_SLOTS - 1u)) * 48u;
+        ring.Store4(at, uint4(raw[0], raw[1], raw[2], raw[3]));
+        ring.Store4(at + 16u, uint4(raw[4], record[0], record[1], record[2]));
+        ring.Store2(at + 32u, uint2(record[3], record[4]));
+        ring.Store(at + 40u, 1u);
+        // The check last: a reader that has it has the ten words before it.
+        DeviceMemoryBarrier();
+        uint h = 2166136261u;
+        h = fnv_word(h, raw[0]);
+        h = fnv_word(h, raw[1]);
+        h = fnv_word(h, raw[2]);
+        h = fnv_word(h, raw[3]);
+        h = fnv_word(h, raw[4]);
+        h = fnv_word(h, record[0]);
+        h = fnv_word(h, record[1]);
+        h = fnv_word(h, record[2]);
+        h = fnv_word(h, record[3]);
+        h = fnv_word(h, record[4]);
+        ring.Store(at + 44u, seq ^ h);
+    }
+#endif
 }
 "#;
 
@@ -229,6 +348,12 @@ pub(crate) struct Table {
     times: Vec<u32>,
     /// The job of a record (source, offset, kind).
     known: std::collections::HashMap<(u32, u32, u32), u32>,
+    /// With the clamp ring (`VICTORY_INDIRECT_CLAMP_RING=1`): whether the
+    /// pass recorded over the table is the watched one.
+    watching: bool,
+    /// Each job's ring seq, when it has one (`None`: that job is not
+    /// captured).
+    seqs: Vec<Option<u32>>,
 }
 
 impl Table {
@@ -249,6 +374,48 @@ impl Table {
     /// there is none. `None` if the pass cannot read that copy or has no
     /// room for another job.
     pub(crate) fn place(&mut self, id: u64, offset: u64, kind: u32) -> Option<u64> {
+        self.place_ring(id, offset, kind, 0, 0, |_, _, _| None).map(|(place, _)| place)
+    }
+
+    /// The table's pass watches the clamp ring: its jobs need seqs, which
+    /// [`Table::place_watched`] takes.
+    pub(crate) fn watching(mut self, watching: bool) -> Table {
+        self.watching = watching;
+        self
+    }
+
+    /// Whether the pass recorded over this table is the watched one.
+    pub(crate) fn is_watching(&self) -> bool {
+        self.watching
+    }
+
+    /// [`Table::place`] for a table whose pass watches the clamp ring: a job
+    /// added now is reserved in the ring by `ring` (its kind, stride and title
+    /// address), and the place and seq are returned. A job already in the
+    /// table keeps its seq. `None` as [`Table::place`]'s.
+    pub(crate) fn place_watched(
+        &mut self,
+        id: u64,
+        offset: u64,
+        kind: u32,
+        stride: u32,
+        addr: u64,
+        ring: impl FnMut(u32, u32, u64) -> Option<u32>,
+    ) -> Option<(u64, Option<u32>)> {
+        self.place_ring(id, offset, kind, stride, addr, ring)
+    }
+
+    /// [`Table::place`] with, on a job added now, a seq from `ring` when the
+    /// table watches.
+    fn place_ring(
+        &mut self,
+        id: u64,
+        offset: u64,
+        kind: u32,
+        stride: u32,
+        addr: u64,
+        mut ring: impl FnMut(u32, u32, u64) -> Option<u32>,
+    ) -> Option<(u64, Option<u32>)> {
         let source = self.sources.iter().position(|&s| s == id)? as u32;
         let offset = u32::try_from(offset).ok().filter(|o| o.is_multiple_of(4))?;
         offset.checked_add(words(kind)? * 4)?;
@@ -261,13 +428,15 @@ impl Table {
             self.times[i as usize] += 1;
             // SAFETY: the job's own word of the table ([`Table::new`]).
             unsafe { table.add(4 + 4 * i as usize).write_volatile(job(source, kind, self.times[i as usize])) };
-            return Some(place(i));
+            return Some((place(i), self.seqs.get(i as usize).copied().flatten()));
         }
         let i = self.times.len() as u32;
         if i == JOBS {
             return None;
         }
+        let seq = if self.watching { ring(kind, stride, addr) } else { None };
         self.times.push(1);
+        self.seqs.push(seq);
         self.known.insert(key, i);
         // SAFETY: inside the table: fewer than [`JOBS`] jobs before it.
         unsafe {
@@ -275,10 +444,12 @@ impl Table {
             to.write_volatile(job(source, kind, 1));
             to.add(1).write_volatile(offset);
             to.add(2).write_volatile(self.base + i * SLOT);
-            to.add(3).write_volatile(0);
+            // The watched pass reads the job's seq here: seq + 1, so 0 means
+            // "this job is not captured".
+            to.add(3).write_volatile(seq.map_or(0, |seq| seq.wrapping_add(1)));
             table.write_volatile(i + 1);
         }
-        Some(place(i))
+        Some((place(i), seq))
     }
 }
 
@@ -331,6 +502,12 @@ impl WriteLog {
 /// which is in state `before` and left in `INDIRECT_ARGUMENT`: after every
 /// earlier shader write (the title's argument passes) if `wait`, before
 /// what reads the clamped records.
+///
+/// With `ring` (`c` the watched pass, `VICTORY_INDIRECT_CLAMP_RING=1`) the
+/// pass's u2 root argument is the clamp ring: it writes each job's record at
+/// the seq in the job's fourth table word ([`Table::place_watched`], design
+/// section 143 option (b); `crate::indirect::clamp_ring`). With it `None` the
+/// stock pass records the same bytes as before.
 pub(super) fn record(
     c: &Clamp,
     l: &ID3D12GraphicsCommandList,
@@ -339,6 +516,7 @@ pub(super) fn record(
     sources: [u64; SOURCES],
     jobs: u64,
     wait: bool,
+    ring: Option<u64>,
 ) {
     let after = transition(
         dst,
@@ -362,6 +540,9 @@ pub(super) fn record(
         l.SetComputeRootShaderResourceView(SOURCES as u32, jobs);
         l.SetComputeRootUnorderedAccessView(SOURCES as u32 + 1, dst.GetGPUVirtualAddress());
         l.SetComputeRootUnorderedAccessView(SOURCES as u32 + 2, budget);
+        if let Some(ring) = ring {
+            l.SetComputeRootUnorderedAccessView(SOURCES as u32 + 3, ring);
+        }
         l.Dispatch(JOBS.div_ceil(64), 1, 1);
         // Nothing else the pass writes is read before the next full wait
         // (the budget, by the next pass): only the records have to be there.

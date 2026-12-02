@@ -2,7 +2,11 @@
 //! submission was prepared (`VICTORY_SEND_OWN`, on by default; `0`: as
 //! before).
 //!
-//! The sends were copies out of the copies' CPU sides, which the card makes
+//! Since stage S4.2 the shipping copy in the card's memory has no CPU side: a title-address
+//! copy's sends read title memory at prepare ([`Shadow::title_sends`]), into the submission's own
+//! memory, under the same submission lock as every other send.
+//!
+//! History: the sends used to be copies out of the copies' CPU sides, which the card makes
 //! when it comes to the submission. By then later submissions are prepared
 //! (two frames of them with `VICTORY_RELAY`), and their refreshes have
 //! written the same CPU sides: the earlier submission's shaders then read a
@@ -13,11 +17,14 @@
 //! it" in one submission and the same with another value in the next is
 //! ordinary, and both draws read the second value.
 //!
-//! So each submission's bytes are taken out of the CPU sides into memory of
-//! the submission's own when they are taken from the dirty lists, and the
-//! card copies them from there. Runs of a few words, which a refresh that
-//! sends only what changed makes many of, go as pairs of offset and value,
-//! stored by one dispatch per copy; the others as a copy each.
+//! The CPU-side send path is retained only for the two-sided by-address arena
+//! (`VICTORY_ARENA_ONE=0`, the documented A/B control): there each submission's
+//! bytes are taken out of its own CPU side into memory of the submission's own
+//! when they are taken from the dirty lists, and the card copies them from
+//! there. Runs of a few words, which a refresh that sends only what changed
+//! makes many of, go as pairs of offset and value, stored by one dispatch per
+//! copy; the others as a copy each. The shipping path's runs are whole ranges
+//! copied from title memory.
 
 use super::*;
 use crate::shadow::Shadow;
@@ -155,13 +162,26 @@ pub(super) struct Memory {
     buffer: ID3D12Resource,
     data: usize,
     size: u64,
+    /// The number ([STARTED]'s) of the submission whose card work the
+    /// memory's last use needed, stamped when [give_back] pools it (0: not
+    /// pooled yet): the buffer-reuse check compares it with [FINISHED] when
+    /// the memory is handed out again, and the review fix keeps the memory
+    /// out of [SPARE] until FINISHED reaches it.
+    number: u64,
 }
 
 // SAFETY: a D3D12 object (free-threaded) and its mapping, with one owner.
 unsafe impl Send for Memory {}
 
-/// What submissions that have run gave back.
+/// What submissions that have run gave back, each stamped with the number of
+/// the submission whose card work used it ([Memory::number]).
 static SPARE: Mutex<Vec<Memory>> = Mutex::new(Vec::new());
+
+/// Memories given back while [FINISHED] had not reached the submission whose
+/// card work used them (`VICTORY_SCRATCH_KEEP_IN_FLIGHT=1`): kept out of
+/// [SPARE] until a landing reaches that number ([drain_reuse]). Only filled
+/// with the switch on.
+static PENDING: Mutex<Vec<(u64, Memory)>> = Mutex::new(Vec::new());
 
 /// At most this much is kept (of the card's memory, with [`on_card`]); a
 /// fraction of it on a small host: these sit in L0, and with under 24 GiB of
@@ -213,12 +233,38 @@ fn writeback() -> bool {
 }
 
 fn memory(host: &Host, size: u64) -> Option<Memory> {
-    {
-        let mut spare = SPARE.lock().unwrap_or_else(|e| e.into_inner());
-        let fit = spare.iter().enumerate().filter(|(_, m)| m.size >= size).min_by_key(|(_, m)| m.size).map(|(i, _)| i);
-        if let Some(i) = fit {
-            return Some(spare.swap_remove(i));
+    loop {
+        let taken = {
+            let mut spare = SPARE.lock().unwrap_or_else(|e| e.into_inner());
+            let fit = spare.iter().enumerate().filter(|(_, m)| m.size >= size).min_by_key(|(_, m)| m.size).map(|(i, _)| i);
+            fit.map(|i| spare.swap_remove(i))
+        };
+        let Some(memory) = taken else { break };
+        if !reuse_stamp() {
+            return Some(memory);
         }
+        note_reuse_check(1);
+        let finished = FINISHED.load(Ordering::Acquire);
+        if !reuse_too_early(memory.number, finished) {
+            return Some(memory);
+        }
+        note_reuse_found(
+            1,
+            format!(
+                "send memory {:#x} of submission {} handed out while FINISHED was {finished}",
+                memory.buffer.as_raw() as usize,
+                memory.number
+            ),
+        );
+        if !scratch_keep_in_flight() {
+            return Some(memory);
+        }
+        note_reuse_kept(1, 1);
+        // (One that reached the pool anyway: retired behind the submissions
+        // running now - as a batch buffer a reset holds back is - rather than
+        // handed to a recording whose clamp could run beside the card's read
+        // of it.)
+        retire(memory);
     }
     // By doubles, so that the next of about this size finds it: what
     // submissions send differs from frame to frame.
@@ -236,11 +282,12 @@ fn memory(host: &Host, size: u64) -> Option<Memory> {
         buffer,
         data: data as usize,
         size,
+        number: 0,
     })
 }
 
-/// The submission has run.
-pub(super) fn give_back(memory: Memory) {
+/// `memory` into [SPARE], past its cap.
+fn pool(memory: Memory) {
     let mut spare = SPARE.lock().unwrap_or_else(|e| e.into_inner());
     spare.push(memory);
     spare.sort_by_key(|m| std::cmp::Reverse(m.size));
@@ -249,8 +296,49 @@ pub(super) fn give_back(memory: Memory) {
     }
 }
 
-/// Since the last frame-rate line: bytes copied, runs copied, words stored,
-/// microseconds of taking them out of the CPU sides.
+/// The submission `number` ([STARTED]'s) that used `memory` has run:
+/// stamped and pooled, or - when [FINISHED] has not reached that number and
+/// `VICTORY_SCRATCH_KEEP_IN_FLIGHT=1` - held out of [SPARE] until a landing
+/// reaches it. The card-work read of the memory is over either way; the stamp
+/// records which submission that was, so a hand-out can be checked against
+/// FINISHED exactly.
+pub(super) fn give_back(memory: Memory, number: u64) {
+    let mut memory = memory;
+    if reuse_stamp() {
+        memory.number = number;
+        if scratch_keep_in_flight() && reuse_too_early(number, FINISHED.load(Ordering::Acquire)) {
+            note_reuse_kept(1, 1);
+            PENDING.lock().unwrap_or_else(|e| e.into_inner()).push((number, memory));
+            return;
+        }
+    }
+    pool(memory);
+}
+
+/// Gives back the memories [PENDING] held until FINISHED reached their
+/// numbers. Called by `host::bury` at a landing, after FINISHED moved.
+pub(super) fn drain_reuse(finished: u64) {
+    let ready: Vec<Memory> = {
+        let mut pending = PENDING.lock().unwrap_or_else(|e| e.into_inner());
+        let mut ready = Vec::new();
+        let mut i = 0;
+        while i < pending.len() {
+            if reuse_too_early(pending[i].0, finished) {
+                i += 1;
+            } else {
+                ready.push(pending.swap_remove(i).1);
+            }
+        }
+        ready
+    };
+    for memory in ready {
+        pool(memory);
+    }
+}
+
+/// Since the last frame-rate line: bytes copied (title memory's for the shipping path, a CPU
+/// side's for the two-sided control path), runs copied, words stored, microseconds of taking them
+/// out.
 pub(super) static STATS: [std::sync::atomic::AtomicU64; 4] = [const { std::sync::atomic::AtomicU64::new(0) }; 4];
 
 /// One copy's sends: ranges copied (offset in the copy, in the memory,
@@ -258,8 +346,8 @@ pub(super) static STATS: [std::sync::atomic::AtomicU64; 4] = [const { std::sync:
 struct Copy {
     runs: Vec<(usize, u64, usize)>,
     pairs: (u64, u32),
-    /// The ranges' bytes are read from title memory (a copy with no CPU side yet), not from the
-    /// copy's CPU side at `Shadow::card_data()`.
+    /// The ranges' bytes are read from title memory ([`Shadow::title_sends`]), not from a CPU side
+    /// at `Shadow::card_data()`: every title-address copy in the card's memory since stage S4.2.
     title: bool,
 }
 
@@ -330,9 +418,10 @@ fn pack_copy_tasks(moves: &[(usize, usize, usize)]) -> (Vec<(usize, usize, usize
     (pieces, tasks)
 }
 
-/// Takes what `dirty` sends up out of the CPU sides. A copy with no CPU side yet
-/// (`VICTORY_NO_MIRROR`) sends what title memory holds: the send reads it here, at prepare, under
-/// the same submission lock as every other send, and into the submission's own memory.
+/// Takes what `dirty` sends up: out of title memory for a title-address copy (every copy in the
+/// card's memory since stage S4.2), out of its own CPU side for the two-sided by-address arena's.
+/// The shipping send reads title memory here, at prepare, under the same submission lock as every
+/// other send, and into the submission's own memory.
 pub(super) fn take(host: &Host, dirty: &[(std::sync::Arc<Shadow>, crate::shadow::DirtyRanges)]) -> Option<Own> {
     let began = std::time::Instant::now();
     pass(host)?;
@@ -347,18 +436,9 @@ pub(super) fn take(host: &Host, dirty: &[(std::sync::Arc<Shadow>, crate::shadow:
     let mut total_moves = 0usize;
     let mut total_pair_words = 0u64;
     for (dirty_idx, (shadow, ranges)) in dirty.iter().enumerate() {
-        // A class copy with a dense promotion normally sends from its mirror; `VICTORY_SEND_TITLE=1`
-        // makes it read title memory as a sparse one does (the send-source bisect, design section 120),
-        // and counts the sends it forces so the run proves the switch had effect.
-        let forced = crate::toggled!("VICTORY_SEND_TITLE") && shadow.class_no_mirror() && !shadow.title_sends();
-        if forced {
-            super::FORCED_TITLE_SENDS[0].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-            super::FORCED_TITLE_SENDS[1].fetch_add(
-                ranges.iter().map(|&(a, b)| (b - a) as u64).sum(),
-                std::sync::atomic::Ordering::Relaxed,
-            );
-        }
-        let title = shadow.title_sends() || forced;
+        // Stage S4.2: a title-address copy in the card's memory always sends from title memory;
+        // only a two-sided by-address arena's copy sends its own CPU side's bytes.
+        let title = shadow.title_sends();
         let mut runs = Vec::new();
         let mut words = 0usize;
         let mut chunk_start = 0usize;
@@ -439,15 +519,24 @@ pub(super) fn take(host: &Host, dirty: &[(std::sync::Arc<Shadow>, crate::shadow:
     }
     let memory = memory(host, at)?;
     let mut moves: Vec<(usize, usize, usize)> = Vec::with_capacity(total_moves);
-    let mut title_moves: Vec<(usize, usize, usize)> = Vec::new();
-    for ((shadow, _), copy) in dirty.iter().zip(&copies) {
+    // The title reads, with the index of the copy each is for: a chunk kept from a read is kept for
+    // the copy it is in.
+    let mut title_moves: Vec<(usize, usize, usize, usize)> = Vec::new();
+    for (copy_idx, ((shadow, _), copy)) in dirty.iter().zip(&copies).enumerate() {
         if copy.runs.is_empty() {
             continue;
         }
-        let from = if copy.title { shadow.span().0 as usize } else { shadow.card_data() as usize };
-        let to = if copy.title { &mut title_moves } else { &mut moves };
-        to.extend(copy.runs.iter().map(|&(a, to, n)| (from + a, memory.data + to as usize, n)));
+        if copy.title {
+            let from = shadow.span().0 as usize;
+            title_moves.extend(copy.runs.iter().map(|&(a, to, n)| (from + a, memory.data + to as usize, n, copy_idx)));
+        } else {
+            let from = shadow.card_data() as usize;
+            moves.extend(copy.runs.iter().map(|&(a, to, n)| (from + a, memory.data + to as usize, n)));
+        }
     }
+    let checked = super::send_unmapped();
+    let mut title_run_count = 0usize;
+    let mut unmapped_bytes = 0u64;
     if !title_moves.is_empty() {
         // Contiguous runs are one read: the dirty ranges arrive page by page, and a `copy_mapped` a
         // page is overhead enough to show (design section 56: the class's title sends cost 459-597 ms
@@ -456,10 +545,12 @@ pub(super) fn take(host: &Host, dirty: &[(std::sync::Arc<Shadow>, crate::shadow:
             title_moves.sort_unstable();
             let mut at = 0usize;
             for i in 1..title_moves.len() {
-                let (from, to, len) = title_moves[at];
-                let (next_from, next_to, next_len) = title_moves[i];
-                if from + len == next_from && to + len == next_to {
-                    title_moves[at] = (from, to, len + next_len);
+                let (from, to, len, copy) = title_moves[at];
+                let (next_from, next_to, next_len, next_copy) = title_moves[i];
+                // (A checked read's kept chunks belong to one copy, so those reads stop at a copy's
+                // span; the control arm's reads join across spans as before.)
+                if from + len == next_from && to + len == next_to && (!checked || copy == next_copy) {
+                    title_moves[at] = (from, to, len + next_len, copy);
                 } else {
                     at += 1;
                     title_moves[at] = title_moves[i];
@@ -467,18 +558,89 @@ pub(super) fn take(host: &Host, dirty: &[(std::sync::Arc<Shadow>, crate::shadow:
             }
             title_moves.truncate(at + 1);
         }
-        // Title memory's pages are read fault-safe, as the refresh reads them.
-        let one = |i: usize| {
-            let (from, to, len) = title_moves[i];
-            crate::host::copy_mapped(to as *mut u8, from as *const u8, len, false);
-        };
-        if title_moves.len() > 1 {
-            crate::land::each_under(title_moves.len(), &one);
+        if !checked {
+            // The A/B control arm (`VICTORY_SEND_UNMAPPED=0`): read everything and keep every run,
+            // zeros where a source page is not mapped, as before.
+            let one = |i: usize| {
+                let (from, to, len, _) = title_moves[i];
+                crate::host::copy_mapped(to as *mut u8, from as *const u8, len, false);
+            };
+            if title_moves.len() > 1 {
+                crate::land::each_under(title_moves.len(), &one);
+            } else {
+                one(0);
+            }
+            title_run_count = title_moves.len();
         } else {
-            one(0);
+            // The shipping default (`VICTORY_SEND_UNMAPPED`, on): each read is validated at 64 KiB
+            // granularity, and a chunk whose source pages are not mapped is left out of the plan, so
+            // the card keeps its own bytes for it instead of receiving zeros over them - the property
+            // the dense pre-state side had before S4.2 (its last valid bytes). The skipped bytes and
+            // chunks are counted for `host::log_send_unmapped` (design section 155's round-136
+            // hypothesis).
+            let kept: Mutex<Vec<Vec<(usize, usize, usize)>>> = Mutex::new(vec![Vec::new(); title_moves.len()]);
+            let one = |i: usize| {
+                let (from, to, len, _) = title_moves[i];
+                let mut runs = Vec::new();
+                for (chunk_at, chunk_end) in super::chunks(from, from + len) {
+                    let chunk_len = chunk_end - chunk_at;
+                    let at = to + (chunk_at - from);
+                    // SAFETY: the destination is the submission's own memory at this run's planned
+                    // offset (the layout reserved the whole run), and the source is title memory the
+                    // copy's span was recorded for. The checked read reports an unmapped source page
+                    // instead of reading it as zeros.
+                    if super::copy_mapped_checked(at as *mut u8, chunk_at as *const u8, chunk_len) {
+                        runs.push((chunk_at, at, chunk_len));
+                    } else {
+                        super::SEND_UNMAPPED_BYTES.fetch_add(chunk_len as u64, Ordering::Relaxed);
+                        super::SEND_UNMAPPED_CHUNKS.fetch_add(1, Ordering::Relaxed);
+                    }
+                }
+                let mut slots = kept.lock().unwrap_or_else(|e| e.into_inner());
+                slots[i] = runs;
+            };
+            if title_moves.len() > 1 {
+                crate::land::each_under(title_moves.len(), &one);
+            } else {
+                one(0);
+            }
+            // The plan's runs are the chunks that were read, joined where they are contiguous in the
+            // copy and in the memory, so the card is copied exactly those bytes and keeps its own
+            // for the rest. The memory layout is not repacked (the dropped chunks' offsets are left
+            // unused), so every kept run keeps the offset it was planned at.
+            let mut kept = kept.into_inner().unwrap_or_else(|e| e.into_inner());
+            let mut kept_runs: Vec<Vec<(usize, usize, usize)>> = vec![Vec::new(); copies.len()];
+            for (i, runs) in kept.iter_mut().enumerate() {
+                kept_runs[title_moves[i].3].append(runs);
+            }
+            for (i, copy) in copies.iter_mut().enumerate() {
+                if !copy.title {
+                    continue;
+                }
+                let candidate = copy.runs.iter().map(|&(_, _, n)| n as u64).sum::<u64>();
+                let start = dirty[i].0.span().0 as usize;
+                let mut runs: Vec<(usize, u64, usize)> = Vec::with_capacity(kept_runs[i].len());
+                for &(from, to, len) in &kept_runs[i] {
+                    let a = from - start;
+                    let at = (to - memory.data as usize) as u64;
+                    if let Some(last) = runs.last_mut()
+                        && last.0 + last.2 == a
+                        && last.1 + last.2 as u64 == at
+                    {
+                        last.2 += len;
+                        continue;
+                    }
+                    runs.push((a, at, len));
+                }
+                unmapped_bytes += candidate.saturating_sub(runs.iter().map(|&(_, _, n)| n as u64).sum::<u64>());
+                copy.runs = runs;
+            }
+            title_run_count = copies.iter().filter(|c| c.title).map(|c| c.runs.len()).sum();
         }
-        // (The pre-state is filled by the refresh now - design section 71 - so a send has nothing
-        // to do here for it.)
+        // (The pre-state is filled by the refresh - design section 71 - so a send has nothing to
+        // do here for it. History: the off-by-default I-B candidate filled the sparse reference
+        // from the sent bytes and checked it afterwards; both switches and their code were
+        // removed by the S4.3 residual cleanup.)
     }
     let work: Vec<(usize, &[(usize, usize)], usize)> = chunk_plans
         .into_iter()
@@ -506,8 +668,9 @@ pub(super) fn take(host: &Host, dirty: &[(std::sync::Arc<Shadow>, crate::shadow:
             }
         }
     };
+    total_run_bytes = total_run_bytes.saturating_sub(unmapped_bytes);
     STATS[0].fetch_add(total_run_bytes, Ordering::Relaxed);
-    STATS[1].fetch_add((moves.len() + title_moves.len()) as u64, Ordering::Relaxed);
+    STATS[1].fetch_add((moves.len() + title_run_count) as u64, Ordering::Relaxed);
     let beside = beside();
     let parallelize_copies =
         !beside && !moves.is_empty() && (!work.is_empty() || total_run_bytes >= PARALLEL_COPY_MIN_BYTES);
@@ -626,11 +789,30 @@ impl Own {
                 state = Some(write);
             }
             let hashed = shadow.card_has_before();
+            let has_writes = !copy.runs.is_empty() || copy.pairs.1 > 0;
+            // Bytes this copy writes (runs, and pairs as 8-byte words).
+            let wrote = copy.runs.iter().map(|&(_, _, n)| n as u64).sum::<u64>() + u64::from(copy.pairs.1) * 8;
             if let Some(was) = state
-                && hashed
-                && (!copy.runs.is_empty() || copy.pairs.1 > 0)
+                && has_writes
             {
-                last.push(transition(&shadow.buffer, was, read));
+                if hashed {
+                    last.push(transition(&shadow.buffer, was, read));
+                } else {
+                    // A copy with no "before" hash is left in COPY_DEST (runs)
+                    // or UNORDERED_ACCESS (pairs) with no closing transition,
+                    // where a shader of this submission may read it as an SRV -
+                    // the indirect clamp reads the title's argument buffer: the
+                    // D3D12 copy -> shader-read visibility hazard of round 122's
+                    // hot window. Counted always; the transition is recorded only
+                    // with VICTORY_SEND_BARRIER=1 (opt-in: the confirmation
+                    // block's first pair reversed the hot-window separation).
+                    note_send_without_before(wrote);
+                    note_send_transition_who(shadow, wrote);
+                    if send_barrier() {
+                        last.push(transition(&shadow.buffer, was, read));
+                        note_send_closed_after(wrote);
+                    }
+                }
             }
         }
         // SAFETY: the caller's; live objects.

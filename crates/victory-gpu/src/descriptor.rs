@@ -128,9 +128,10 @@ pub(crate) fn heap<'a>(this: This) -> &'a Heap {
 }
 
 impl Heap {
-    /// Whether this is a sampler heap.
+    /// Whether this is a sampler heap (the bounded kind or the console's unbounded kind 4, whose
+    /// descriptors are 16 bytes like the bounded ones - design 178).
     pub(crate) fn samplers(&self) -> bool {
-        self.desc.kind == SAMPLERS
+        matches!(self.desc.kind, SAMPLERS | SAMPLERS_UNBOUNDED)
     }
 
     /// The host heap, made on first use from what the title wrote so far.
@@ -141,7 +142,8 @@ impl Heap {
         if let Some(h) = self.host.get() {
             return h.as_ref();
         }
-        if self.desc.flags & SHADER_VISIBLE == 0 || !matches!(self.desc.kind, VIEWS_KIND | SAMPLERS)
+        if self.desc.flags & SHADER_VISIBLE == 0
+            || !matches!(self.desc.kind, VIEWS_KIND | SAMPLERS | SAMPLERS_UNBOUNDED)
         {
             return None;
         }
@@ -181,6 +183,8 @@ impl Heap {
 
 const VIEWS_KIND: u32 = 0;
 const SAMPLERS: u32 = 1;
+/// The console's fifth heap type: the Xbox sampler-unbounded heap (16-byte descriptors, design 178).
+const SAMPLERS_UNBOUNDED: u32 = 4;
 const SHADER_VISIBLE: u32 = 1;
 
 /// Shader-visible heaps by address range, for mirroring descriptor writes:
@@ -1183,10 +1187,20 @@ impl Drop for Heap {
     }
 }
 
-/// Bytes per descriptor, by heap type (views, samplers, render targets,
-/// depth).
+/// Bytes per descriptor, by heap type (views, samplers, render targets, depth) - the console
+/// storage the title's handles are strided by (design 172 / `docs/research/d3d12x-abi-calibration.md`
+/// D1: the console stores an RTV in 7 owords = 112 bytes, not the 128 this returned before the
+/// official-header calibration; views 32 and samplers 16 and depth 128 were already right).
+/// The host heap strides are the HOST device's own (`descriptor/host.rs`, `GetDescriptorHandleIncrementSize`),
+/// not this value; this one is title-visible through the device slot 0x78 and through the guest
+/// descriptor copies and placement-size recognition.
 fn increment(kind: u32) -> Option<u32> {
-    [32, 16, 128, 128].get(kind as usize).copied()
+    // Type 4 is the console's fifth heap - the Xbox sampler-unbounded heap, 16-byte descriptors
+    // like the bounded sampler heap (design 178 / `docs/research/gdkx-residual-decisions.md` D2;
+    // header-calibrated). It is supported so a title that uses it is not refused; its unbounded
+    // count semantics are still UNKNOWN and the heap slot 0x58 (GetSamplerBorderColorTableX) stays
+    // unanswered.
+    [32, 16, 112, 128, 16].get(kind as usize).copied()
 }
 
 /// Device method. Never inlined: small enough that a release build may give
@@ -2569,7 +2583,8 @@ pub(crate) extern "system" fn create_heap(
             Err(hr) => return hr,
         }
     };
-    let visible = desc.flags & SHADER_VISIBLE != 0 && matches!(desc.kind, VIEWS_KIND | SAMPLERS);
+    let visible =
+        desc.flags & SHADER_VISIBLE != 0 && matches!(desc.kind, VIEWS_KIND | SAMPLERS | SAMPLERS_UNBOUNDED);
     let heap = Box::new(Heap {
         object: Object::new(&FUNCTIONS),
         desc,
@@ -2618,7 +2633,9 @@ extern "system" fn start(this: This) -> u64 {
     heap(this).start
 }
 
-/// IUnknown 3, object 4, device child 1, heap 3.
+/// IUnknown 3, object 4, device child 1, heap 4: `GetDesc` 0x40, the
+/// CPU and GPU handle starts 0x48/0x50, and `GetSamplerBorderColorTableX`
+/// 0x58, which is left unanswered.
 static FUNCTIONS: Table<24> = {
     let mut f = object::d3d12_object(object::missing_table::<DESCRIPTOR_HEAP, 24>());
     f[0] = query as *const ();
@@ -2844,6 +2861,105 @@ mod tests {
         assert_eq!(create(bad, none, &mut h), E_INVALIDARG);
     }
 
+    /// The console's descriptor storage, by heap type: views 32, samplers
+    /// 16, render targets 112 (7 owords), depth/stencil 128 (docs/research/d3d12x-abi-calibration.md
+    /// sections 2.1 and 2.2). D1 was fixed in design 172: the layer answered 128
+    /// for render targets before the official-header calibration. The console's
+    /// fifth heap type, the Xbox sampler-unbounded heap at 16 bytes, is still
+    /// not supported: defect candidate D2.
+    #[test]
+    fn descriptor_increment_is_the_console_descriptor_storage() {
+        let null = std::ptr::null();
+        assert_eq!(increment(0), Some(32), "CBV/SRV/UAV heap");
+        assert_eq!(increment(1), Some(16), "sampler heap");
+        // D1: console 112 (7 x 16); the layer still answers 128.
+        assert_eq!(increment(2), Some(112), "RTV heap: the console's 7-oword storage (D1 fixed, design 172)");
+        assert_eq!(increment(3), Some(128), "depth/stencil heap");
+        // D2 fixed in design 178: the console's fifth heap, the Xbox sampler-unbounded heap, has
+        // 16-byte descriptors like the bounded sampler heap, and is now accepted (its unbounded
+        // count semantics stay UNKNOWN; the heap slot 0x58 is still unanswered).
+        assert_eq!(increment(4), Some(16), "sampler-unbounded heap (D2, design 178)");
+        for kind in 5..=9 {
+            assert_eq!(increment(kind), None, "kind {kind}");
+        }
+        assert_eq!(increment_size(null, 0), 32);
+        assert_eq!(increment_size(null, 1), 16);
+        assert_eq!(increment_size(null, 2), 112, "the ABI answer is the console storage (D1)");
+        assert_eq!(increment_size(null, 3), 128);
+        assert_eq!(increment_size(null, 4), 16, "the ABI answer for heap type 4 (D2)");
+        for kind in [5, 9, u32::MAX] {
+            assert_eq!(increment_size(null, kind), 0, "kind {kind}");
+        }
+    }
+
+    /// Two render-target records written at the console's descriptor stride:
+    /// one at the heap's start and one 112 bytes in, each found with its
+    /// own resource. The records are looked up by the handle the title passes,
+    /// so this pins that the console stride works as the handle arithmetic says
+    /// (D1 fixed in design 172: the increment now matches, and the placement
+    /// below is the console's 224 bytes for two descriptors).
+
+    /// The console's fifth heap type (Xbox sampler-unbounded, 16-byte descriptors) is accepted
+    /// now (design 178, D2): a two-descriptor placement of exactly 32 bytes is the title's own
+    /// memory and the heap's handle stride is 16. The unbounded count semantics remain UNKNOWN.
+    #[test]
+    fn the_sampler_unbounded_heap_type_is_accepted_at_sixteen_bytes() {
+        #[repr(align(64))]
+        struct Memory([u8; 64]);
+        let mut memory = Memory([0; 64]);
+        let desc = HeapDesc { kind: 4, count: 2, flags: 0, nodes: 1 };
+        let placement = Placement { address: memory.0.as_mut_ptr() as u64, size: 32 };
+        let mut heap: This = std::ptr::null();
+        assert_eq!(create(desc, placement, &mut heap), S_OK);
+        let start = slot::<extern "system" fn(This) -> u64>(heap, 0x48)(heap);
+        assert_eq!(start, placement.address, "two 16-byte descriptors are 32 bytes");
+        let this = unsafe { &*heap.cast::<Heap>() };
+        assert_eq!(this.handle(1), Some(placement.address + 16), "the stride is the console's 16");
+    }
+
+    #[test]
+    fn render_target_records_are_found_at_the_console_descriptor_stride() {
+        #[repr(align(64))]
+        struct Memory([u8; 256]);
+        let mut memory = Memory([0; 256]);
+        let desc = HeapDesc { kind: 2, count: 2, flags: 0, nodes: 1 };
+        let placement = Placement {
+            address: memory.0.as_mut_ptr() as u64,
+            size: u64::from(increment(2).unwrap()) * 2,
+        };
+        let mut heap: This = std::ptr::null();
+        assert_eq!(create(desc, placement, &mut heap), S_OK);
+        let start = slot::<extern "system" fn(This) -> u64>(heap, 0x48)(heap);
+        assert_eq!(start, placement.address);
+        let first: This = std::ptr::dangling();
+        let second: This = 0x1000usize as *const crate::object::Object;
+        create_rtv(std::ptr::null(), first, std::ptr::null(), start);
+        create_rtv(std::ptr::null(), second, std::ptr::null(), start + 112);
+        assert_eq!(rtv_record(start).map(|r| r.resource), Some(first));
+        assert_eq!(rtv_record(start + 112).map(|r| r.resource), Some(second));
+    }
+    /// The console's render-target heap for two descriptors is 224 bytes (2 x 112), not the 256
+    /// the layer recognised before the D1 fix: a placement of exactly 224 bytes must be taken as
+    /// the title's own memory, and a 256-byte one must not (design 172).
+    #[test]
+    fn a_placement_is_recognised_at_the_console_render_target_stride() {
+        #[repr(align(64))]
+        struct Memory([u8; 256]);
+        let desc = HeapDesc { kind: 2, count: 2, flags: 0, nodes: 1 };
+        for (size, placed) in [(224u64, true), (256, false)] {
+            let mut memory = Memory([0; 256]);
+            let placement = Placement { address: memory.0.as_mut_ptr() as u64, size };
+            let mut heap: This = std::ptr::null();
+            assert_eq!(create(desc, placement, &mut heap), S_OK, "size {size}");
+            let start = slot::<extern "system" fn(This) -> u64>(heap, 0x48)(heap);
+            if placed {
+                assert_eq!(start, placement.address, "the console's 2 x 112 placement is the title's own memory");
+            } else {
+                assert_ne!(start, placement.address, "256 bytes is not the console's two-descriptor heap");
+            }
+        }
+    }
+
     /// A descriptor copied into a placed heap as bytes is mirrored before
     /// the next submission, even though no descriptor method saw the copy.
     #[cfg(windows)]
@@ -2983,6 +3099,35 @@ mod tests {
         assert_eq!(view(at), Some(View::Shader(0, None)));
         create_cbv(null, std::ptr::null(), at);
         assert_eq!(view(at), Some(View::Constant(0, 0)));
+    }
+
+    /// A per-lane CBV row is 16 bytes while a CBV/SRV/UAV heap slot is 32.
+    /// The console's individual constant buffer view description is 4 owords
+    /// - address low, address high, size, unused - and the CBV/SRV/UAV heap
+    /// stores one descriptor per 2 owords (docs/research/d3d12x-abi-calibration.md
+    /// section 2.1: individual CBV 16 B, heap storage 32 B). The layer takes
+    /// exactly the 16-byte description at `create_cbv` and leaves a 12-byte
+    /// record in the title's memory, so two per-lane rows 16 bytes apart -
+    /// the stride the shader lowering assumes at
+    /// crates/victory-shader/src/emit/lower.rs:12885 (shortcut audit section 3
+    /// item 28, shortlist item 10) - stay distinct; a heap slot is 32.
+    #[test]
+    fn a_per_lane_cbv_row_is_sixteen_bytes_and_a_heap_slot_is_thirty_two() {
+        let null = std::ptr::null();
+        // Calibration 2.1: individual CBV 16 B, CBV/SRV/UAV heap storage 32 B.
+        assert_eq!(increment(0), Some(32), "CBV/SRV/UAV heap storage");
+        assert_eq!(size_of::<[u32; 4]>(), 16, "individual CBV description: 4 owords");
+        assert_eq!(size_of::<[u32; 3]>(), 12, "the record the layer leaves in the title's memory");
+        // Two rows of the title's per-lane CBV table, 16 bytes apart. The
+        // fourth oword is not read (host padding in the description).
+        let mut slots = [0u64; 4];
+        let base = slots.as_mut_ptr() as u64;
+        create_cbv(null, &[0x2000, 1, 256, 0xdead_beef], base);
+        create_cbv(null, &[0x4000, 2, 512, 0], base + 16);
+        assert_eq!(view(base), Some(View::Constant(0x1_0000_2000, 256)));
+        assert_eq!(view(base + 16), Some(View::Constant(0x2_0000_4000, 512)));
+        // A 12-byte record: the next row cannot begin 8 bytes on.
+        assert_eq!(view(base + 8), None);
     }
 
     #[test]

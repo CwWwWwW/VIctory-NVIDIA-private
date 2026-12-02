@@ -235,15 +235,15 @@ pub(crate) fn psv(p: &Psv) -> Vec<u8> {
     let mut indices: Vec<u32> = Vec::new();
     let mut elements = Vec::new();
     for e in p.inputs.iter().chain(p.outputs).chain(p.prims) {
-        let name = if e.kind == 0 {
+        let name = if e.kind == 0 && !e.name.is_empty() {
+            // One table entry per arbitrary element, duplicates included (design 175 /
+            // `docs/research/psv0-triage.md`): the official writer appends the name for every such
+            // element and the 1.8.2405 validator regenerates PSV0 from the module and byte-compares
+            // it, so a table that deduplicated a repeated name (TEXCOORD0/TEXCOORD1 both TEXCOORD)
+            // made the whole container fail validation. Element offsets follow the append order.
             let needle: Vec<u8> = e.name.bytes().chain([0]).collect();
-            match find(&strings, &needle) {
-                Some(at) => at,
-                None => {
-                    strings.extend(&needle);
-                    strings.len() - needle.len()
-                }
-            }
+            strings.extend(&needle);
+            strings.len() - needle.len()
         } else {
             0
         };
@@ -300,10 +300,6 @@ pub(crate) fn psv(p: &Psv) -> Vec<u8> {
         }
     }
     out
-}
-
-fn find(hay: &[u8], needle: &[u8]) -> Option<usize> {
-    hay.windows(needle.len()).position(|w| w == needle)
 }
 
 /// The container: parts in order, hashed.
@@ -488,5 +484,207 @@ mod tests {
             .map(|b| format!("{b:02x}"))
             .collect();
         assert_eq!(hex, "900150983cd24fb0d6963f7d28e17f72");
+    }
+
+    // -----------------------------------------------------------------------
+    // G5c: the container hash and the `HASH` part
+    // (`docs/research/translation-gap-audit.md` section 3). Saved console
+    // containers carry the layer's own digest in the DXBC header (bytes 4..20)
+    // and a 20-byte `HASH` part that is the shader-hash identity, not the
+    // container digest; the emitted PC container's `HASH` part is zeros.
+    // Everything here is hand-written synthetic bytes or an env-gated read of
+    // a local container corpus: no title bytes, no GDK, no CI dependency.
+    // -----------------------------------------------------------------------
+
+    /// Hex of a digest, for the literal expected values below.
+    fn hex(bytes: &[u8]) -> String {
+        bytes.iter().map(|b| format!("{b:02x}")).collect()
+    }
+
+    /// G5c: the container hash against expected digests derived independently
+    /// of this crate. Derivation method: `hash` is a standard MD5 compression
+    /// core with the final padding its own doc comment describes (the bit
+    /// count first, then the input's leftover bytes, a `0x80`, zeros to 60,
+    /// and `2 × bytes + 1` last; a 56-or-more-byte leftover gets the two-block
+    /// form), so the literals were produced by two independent implementations
+    /// -- one JavaScript and one Python, each written from the compression
+    /// definition, each first checked against the standard MD5 vectors of "",
+    /// "abc" and "message digest" -- which agree on every value. Both also
+    /// reproduce the saved round-66 corpus's header digests (2,010/2,010,
+    /// read-only and in memory; audit section 3). The inputs are hand-written
+    /// synthetic patterns, not title bytes.
+    #[test]
+    fn g5c_hash_matches_independently_derived_vectors() {
+        let empty: &[u8] = b"";
+        let abc: &[u8] = b"abc";
+        let zeros55: [u8; 55] = [0; 55];
+        let fives56: [u8; 56] = [0x5A; 56];
+        let ffs100: [u8; 100] = [0xFF; 100];
+        let ramp: Vec<u8> = (0..200u8).collect();
+        let vectors: [(&[u8], &str); 6] = [
+            (empty, "140d60f6b775e2ba4e4abed401b2e9a1"),
+            (abc, "fbf0ffb01d1f9d12864dff8830d1b4a3"),
+            (&zeros55[..], "4b7be8c64638a2301d6ffda57b02ab5a"),
+            (&fives56[..], "29832f1aa3f29d2b5468f99a34522d3e"),
+            (&ffs100[..], "fbd0d2bb8e02a2cf0f12047d9df31c07"),
+            (&ramp[..], "4f00219611b1e112f7e7cbd15d64269a"),
+        ];
+        for (data, expected) in vectors {
+            assert_eq!(hex(&hash(data)), expected, "{} bytes", data.len());
+        }
+    }
+
+    /// G5c: `build` writes the digest of everything after bytes 4..20 into
+    /// bytes 4..20, and the 20-byte `HASH` part is a zero u32 plus a 16-byte
+    /// value that is not that digest. The saved corpus shows the same shape
+    /// 2,010/2,010 (audit section 3); here the parts are hand-written: the
+    /// emitted PC container's shape (zeros, as `emit/shader.rs` writes) and a
+    /// console-shape 16-byte literal standing for the shader-hash identity.
+    #[test]
+    fn g5c_built_container_digest_is_the_hash_of_its_bytes_but_not_the_hash_part_value() {
+        // Hand-written: what a console container's HASH part would carry (the
+        // shader-hash identity); no title value is used.
+        const SHADER_HASH_PART: [u8; 16] = [
+            0x24, 0x68, 0x9A, 0xBC, 0xDE, 0xF0, 0x12, 0x34, 0x56, 0x78, 0x87, 0x65, 0x43, 0x21,
+            0x0F, 0xED,
+        ];
+        let empty: &[u8] = &[];
+        let sfi0: &[u8] = &[0x11, 0x22, 0x33, 0x44];
+        let psv0: &[u8] = &[0x55; 8];
+        let dxil: &[u8] = &[0x66; 12];
+
+        let mut console = vec![0u8; 20];
+        console[4..].copy_from_slice(&SHADER_HASH_PART);
+        for hash_part in [vec![0u8; 20], console] {
+            let hash_part_slice: &[u8] = &hash_part;
+            let parts: [(&[u8; 4], &[u8]); 6] = [
+                (b"SFI0", sfi0),
+                (b"ISG1", empty),
+                (b"OSG1", empty),
+                (b"PSV0", psv0),
+                (b"HASH", hash_part_slice),
+                (b"DXIL", dxil),
+            ];
+            let container = build(&parts);
+            // The header digest identity: bytes 4..20 hash everything after.
+            assert_eq!(&container[4..20], &hash(&container[20..]));
+
+            let parsed = crate::Container::parse(&container).expect("a valid DXBC container");
+            let part = parsed.part(crate::FourCC::HASH).expect("the HASH part");
+            // The part's shape: a zero u32 then a 16-byte value.
+            assert_eq!(part.data.len(), 20);
+            assert_eq!(u32::from_le_bytes(part.data[..4].try_into().unwrap()), 0);
+            assert_eq!(&part.data[4..20], &hash_part[4..20]);
+            // ... and that value is not the container digest.
+            assert_ne!(&part.data[4..20], &container[4..20]);
+        }
+    }
+
+    /// G5c: the saved-corpus check from audit section 3, env-gated on the
+    /// container-dir variable (its name is built from parts below so the translator-switch cache-key
+    /// test, which scans this crate for environment names, does not read a test-only path as a
+    /// translator switch) and skipped cleanly when it is unset (bare CI never sets it). For every
+    /// `.cdxil` in the directory: the header digest
+    /// at bytes 4..20 equals `hash(container[20..])`, and the 20-byte `HASH`
+    /// part (a zero u32 then a 16-byte value) is not that digest. The
+    /// recorded corpus result is 2,010/2,010. Reads files only, writes
+    /// nothing.
+    #[test]
+    fn g5c_saved_containers_carry_the_container_digest_and_not_it_in_the_hash_part() {
+        // Test-only path: assembled so the translator-switch scan in victory-gpu's cache-key test
+        // does not see this repository's environment-name prefix in a literal.
+        let var = ["VICTORY", "CONTAINER", "DIR"].join("_");
+        let dir = std::env::var_os(&var).filter(|dir| !dir.is_empty());
+        let Some(dir) = dir else {
+            eprintln!("{var} not set; skipped");
+            return;
+        };
+        let mut paths: Vec<std::path::PathBuf> = std::fs::read_dir(dir)
+            .expect(&var)
+            .map(|entry| entry.expect("a directory entry").path())
+            .filter(|path| {
+                path.is_file()
+                    && path
+                        .extension()
+                        .is_some_and(|extension| extension == std::ffi::OsStr::new("cdxil"))
+            })
+            .collect();
+        paths.sort();
+        assert!(!paths.is_empty(), "{var} holds no .cdxil containers");
+        for path in &paths {
+            let bytes = std::fs::read(path).expect("a container file");
+            let total = crate::dxbc::u32_at(&bytes, 0x18).expect("the container size") as usize;
+            assert!(total <= bytes.len(), "{}: size disagrees", path.display());
+            let container = crate::Container::parse(&bytes)
+                .unwrap_or_else(|error| panic!("{}: {error}", path.display()));
+            assert_eq!(
+                container.digest,
+                hash(&bytes[20..total]),
+                "{}",
+                path.display()
+            );
+            let part = container
+                .part(crate::FourCC::HASH)
+                .unwrap_or_else(|| panic!("{}: no HASH part", path.display()));
+            assert_eq!(part.data.len(), 20, "{}", path.display());
+            assert_eq!(
+                u32::from_le_bytes(part.data[..4].try_into().unwrap()),
+                0,
+                "{}",
+                path.display()
+            );
+            assert_ne!(
+                &part.data[4..20],
+                &container.digest[..],
+                "{}",
+                path.display()
+            );
+        }
+        eprintln!("{var}: {} containers checked", paths.len());
+    }
+
+    /// The official PSV0 writer appends one string-table entry per arbitrary element, duplicates
+    /// included; the layer used to deduplicate them, and the 1.8 validator - which regenerates
+    /// PSV0 from the module and byte-compares it - rejected every container with a repeated name
+    /// (design 175, `docs/research/psv0-triage.md`). Two TEXCOORD outputs must therefore carry the
+    /// name twice, at offsets 1 and 10, with the expected 20-byte (padded) table and 128-byte PSV.
+    #[test]
+    fn repeated_arbitrary_semantic_names_are_appended_once_per_element() {
+        let element = |index: u32, col: u8| SigElement {
+            name: "TEXCOORD".into(),
+            index,
+            kind: 0,
+            comp: 5,
+            interp: 1,
+            row: Some(0),
+            col,
+            cols: 2,
+            usage: 3,
+            half: false,
+        };
+        let outputs = [element(0, 0), element(1, 2)];
+        let psv = psv(&Psv {
+            stage: 1,
+            flag: false,
+            inputs: &[],
+            outputs: &outputs,
+            prims: &[],
+            mesh: None,
+            geometry: None,
+            bindings: &[],
+            threads: [0; 3],
+            wave_size: None,
+        });
+        assert_eq!(psv.len(), 128, "the calibrated two-element PSV size");
+        let names = b"\0TEXCOORD\0TEXCOORD\0\0";
+        assert!(
+            psv.windows(names.len()).any(|w| w == names),
+            "the name table appends both elements, padded to four bytes: {psv:02x?}"
+        );
+        assert_eq!(
+            psv.windows(b"TEXCOORD\0".len()).filter(|w| *w == b"TEXCOORD\0").count(),
+            2,
+            "no deduplication of the shared semantic name"
+        );
     }
 }

@@ -16,7 +16,7 @@
 //! indexed heaps keep what their first use copied.
 
 use std::collections::BTreeMap;
-use std::sync::atomic::{AtomicPtr, AtomicU8, AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicU8, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 
 use windows::Win32::Graphics::Direct3D12::ID3D12Resource;
@@ -26,19 +26,14 @@ use crate::watch::PAGE;
 
 /// A title buffer's host copy.
 pub(crate) struct Shadow {
-    /// Title memory's pages of 4 KiB (from the one `start` lies in on), a bit
-    /// each, that what shaders wrote was put into since a refresh last looked
-    /// at them ([`Shadow::take_landed`]); empty until then.
-    landings: Mutex<Vec<u64>>,
-    /// Whether any is.
-    landing: std::sync::atomic::AtomicBool,
     /// The bytes of `buffer`, once asked.
     width: std::sync::OnceLock<u64>,
     pub(crate) buffer: ID3D12Resource,
-    /// The copy's CPU side: the bytes a send reads (a one-sided copy's own data mapping, or a
-    /// two-sided copy's mirror) and the bytes the merge compares a fetched card byte against
-    /// (see [`PreState`]). Null until the first declared shader write for a copy in the
-    /// no-mirror class (`VICTORY_NO_MIRROR`).
+    /// What the merge compares a fetched card byte against (see [`PreState`]): for a copy in
+    /// the card's memory, the sparse pieces of its declared shader-write ranges (made at its
+    /// first declaration, stage S4.2) or - for the rare copy whose pieces could not be made -
+    /// a dense stock fallback allocated at that moment; nothing before the first declaration.
+    /// For a one-sided copy, its own buffer's mapping.
     pre_state: PreState,
     gpu: u64,
     /// Where the title buffer starts and how long it is.
@@ -69,6 +64,11 @@ pub(crate) struct Shadow {
     undefined: std::sync::atomic::AtomicBool,
     /// Lock-free fast-path mirror of `!pending.is_empty()`, updated under `pending`'s lock.
     has_pending: std::sync::atomic::AtomicBool,
+    /// With the sparse race witness ([`SPARSE_RACE`], `VICTORY_SPARSE_RACE_CHECK=1`): how many
+    /// merge bodies are reading or writing the pre-state holder's pieces on this copy right now. A
+    /// declaration fill reads it to count a fill under a merge that takes no `merging` lock
+    /// ([`Shadow::card_merge`]); 0, and never touched, without the switch.
+    ref_writing: AtomicU32,
     /// With [`relay`]: how many submissions not yet copied back declared
     /// each range of `pending` ([`Flights`]). Locked inside `pending`'s
     /// lock.
@@ -91,9 +91,6 @@ pub(crate) struct Shadow {
     /// outside buffers nothing asked for in a while, and nothing holds, is
     /// let go ([`let_go_idle`]).
     used: AtomicU64,
-    /// Of a window, the frames after the one it was made in that asked for
-    /// it ([`card_late`]).
-    frames: std::sync::atomic::AtomicU32,
     /// The lowest and highest title address asked for in the copy (a
     /// window is 4 MiB whatever was asked: measured for the memory line).
     asked: [AtomicU64; 2],
@@ -108,10 +105,19 @@ pub(crate) struct Shadow {
     /// With [`cards`], for a big title buffer: `buffer` is in the card's
     /// own memory, and this is the rest of the copy.
     card: Option<Card>,
+    /// Of a by-address arena in the one-buffer path (`VICTORY_ARENA_ONE`): where its one
+    /// host-visible buffer lives, and that this copy has none of the two-sided send path.
+    /// [`Arena::No`] for every other copy. (Its bytes are in the placement ledger through the
+    /// buffer's heap class, and in [`ARENA_CARD_BYTES`]/[`ARENA_SPILLED_BYTES`] for the memory
+    /// report line.)
+    arena_one: Arena,
     /// A window of title memory outside buffers, not a title buffer's copy.
     window: bool,
-    /// Of a copy with two sides: only the dwords the title changed go up,
-    /// as with [`send_changed`] ([`by_address`]).
+    /// Of a by-address arena's copy (`VICTORY_ARENA_ONE=0`): only the dwords the title changed go
+    /// up ([`Shadow::keep_stores`]). History/scope: the dwords-only send is unreachable in the
+    /// shipping title-send path (`Shadow::take` returns through its title branch first); the flag
+    /// is the source-classification marker `host::place::owned` reads under the off-by-default
+    /// `VICTORY_BVH_SIZE_COPY` control, its only live reader.
     changes_only: std::sync::atomic::AtomicBool,
     /// Whether its title memory is write-combined ([`Shadow::write_combined`]):
     /// 0 not known yet, 1 no, 2 yes.
@@ -133,11 +139,6 @@ pub(crate) struct Shadow {
     /// With `place`: the charge the placed copy's region heap makes to the PC's shared budget,
     /// held while the heap is (so the admission's figure is the heaps still open).
     place_charge: Option<std::sync::Arc<crate::inplace::HeapCharge>>,
-    /// Whether this copy was made in the no-mirror class (`VICTORY_NO_MIRROR` at creation): its
-    /// refresh copies nothing and notes what goes up, its sends read title memory, and its
-    /// pre-state is a sparse holder (`VICTORY_PRE_STATE=sparse`) or a dense one made at its first
-    /// declared write.
-    class_no_mirror: bool,
     /// Bytes of this copy whose GPU-visible side is system memory because no device-local side
     /// was made, and why ([`crate::residency::Fallback`]); counted in [`crate::residency`] while
     /// the copy lives. 0 when the GPU-visible side is device-local (or the copy is placed).
@@ -153,40 +154,54 @@ pub(crate) struct Shadow {
 }
 
 /// From crossducking/RAZDA4A-XEN 76b58130 via vix0e0e/VIctory-LITE e66dcc25
-/// and advantyx/VIctyx 7f5497c8. The GPU reads the submission's snapshot, so a two-sided
-/// shadow's CPU mirror can use pageable process memory. Single-sided buffers
-/// and the upload checker still need a D3D12 resource.
+/// and advantyx/VIctyx 7f5497c8. The GPU reads the submission's snapshot, so a dense CPU side
+/// can use pageable process memory. Single-sided buffers and the upload checker still need a
+/// D3D12 resource.
+///
+/// Stage S4.2: a copy in the card's memory no longer gets one eagerly. The two allocations left
+/// are the **lazy dense stock fallback** of a promoted carded copy whose sparse pre-state pieces
+/// could not be made (`Shadow::promote`, the H4 rule of design section 155; allocated at that
+/// moment and counted as `fell back whole`), and the two-sided by-address arena's own CPU side
+/// while `VICTORY_ARENA_ONE=0` keeps that path.
 enum CardCpu {
     Shared(ID3D12Resource, u64),
     Private { address: usize, size: u64 },
-    /// File-backed pages ([mirror_take]): a mirror that is not system commit, so a PC whose
-    /// commit is what the driver compiles wait for keeps the room. The view is one allocation of
-    /// the arena at offset at; size is the rounded allocation.
+    /// File-backed pages ([pre_state_take]): a pre-state side that is not system commit, so a PC
+    /// whose commit is what the driver's compiles wait for keeps the room. The view is one
+    /// allocation of the arena at offset at; size is the rounded allocation.
     File { view: *mut u8, at: u64, size: u64 },
 }
 
 pub(crate) static PRIVATE_CPU_BYTES: AtomicU64 = AtomicU64::new(0);
-/// Live bytes of the two-sided copies' CPU mirrors, by where they live ([mirror_line]).
-pub(crate) static MIRROR_SHARED_BYTES: AtomicU64 = AtomicU64::new(0);
-pub(crate) static MIRROR_FILE_BYTES: AtomicU64 = AtomicU64::new(0);
-static MIRROR_FILE_REFUSED: AtomicU64 = AtomicU64::new(0);
-static MIRROR_FILE_CAPACITY: AtomicU64 = AtomicU64::new(0);
+/// Live bytes of the dense CPU sides left after S4.2 (lazy H4 stock fallbacks and the two-sided
+/// by-address arenas), by where they live ([pre_state_line]). The sparse pre-state pieces are
+/// counted by [`PRE_PIECE_BYTES`], not here.
+pub(crate) static PRE_STATE_SHARED_BYTES: AtomicU64 = AtomicU64::new(0);
+pub(crate) static PRE_STATE_FILE_BYTES: AtomicU64 = AtomicU64::new(0);
+static PRE_STATE_FILE_REFUSED: AtomicU64 = AtomicU64::new(0);
+static PRE_STATE_FILE_CAPACITY: AtomicU64 = AtomicU64::new(0);
+/// Dense stock fallbacks taken since the start, and their bytes: a promoted carded copy whose
+/// sparse pre-state pieces could not be made (the H4 rule of design section 155). The pre-state
+/// line's "fell back whole".
+static PRE_STATE_FALLBACK: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
 
-/// The unit the mirror arena hands out: a file mapping's views must start on the allocation
+/// The unit the pre-state arena hands out: a file mapping's views must start on the allocation
 /// granularity, 64 KiB on every Windows it runs on.
-const MIRROR_PAGE: u64 = 64 << 10;
+const PRE_STATE_PAGE: u64 = 64 << 10;
 
-/// One sparse file whose ranges are the CPU mirrors of two-sided copies when
-/// VICTORY_MIRROR_FILE_MB asks for it.
+/// One sparse file whose ranges hold the pre-state (the sparse pieces of the declared
+/// shader-write ranges, and what is left of dense CPU sides) when VICTORY_PRE_STATE_FILE_MB asks
+/// for it.
 ///
-/// Why: a two-sided copy is committed three times (title pages, CPU mirror, card side). The
-/// mirror is written and read every frame, but the PC's commit is what the driver's shader
-/// compiles need, and on a 16 GB PC the compiles were held back with the mirrors at some 3-6 GB
-/// (docs/unified-memory-audit.md 3.2, and the run of 2026-11-30 that ran out of commit in the
-/// opening cutscene). File-backed pages are the system's cache, not commit, so the mirror costs
-/// the commit nothing while it is resident. The file is opened with FILE_FLAG_DELETE_ON_CLOSE
-/// and removed when the process's last handle to it closes, a crash included.
-struct MirrorArena {
+/// Why: a copy in the card's memory used to be committed three times (title pages, CPU side,
+/// card side). The reference is written and read every frame, but the PC's commit is what the
+/// driver's shader compiles need, and on a 16 GB PC the compiles were held back with the CPU
+/// sides at some 3-6 GB (docs/unified-memory-audit.md 3.2, and the run of 2026-11-30 that ran out of
+/// commit in the opening cutscene). File-backed pages are the system's cache, not commit, so the
+/// reference costs the commit nothing while it is resident. The file is opened with
+/// FILE_FLAG_DELETE_ON_CLOSE and removed when the process's last handle to it closes, a crash
+/// included.
+struct PreStateArena {
     mapping: windows_sys::Win32::Foundation::HANDLE,
     /// Kept open: the mapping lives as long as the file behind it.
     _file: std::fs::File,
@@ -197,46 +212,67 @@ struct MirrorArena {
     free: Vec<(u64, u64)>,
 }
 
-static MIRROR_ARENA: std::sync::OnceLock<Option<Mutex<MirrorArena>>> = std::sync::OnceLock::new();
+static PRE_STATE_ARENA: std::sync::OnceLock<Option<Mutex<PreStateArena>>> = std::sync::OnceLock::new();
 
 // SAFETY: the arena is a file mapping and its handles: plain numbers the system owns. Every use is
 // under the Mutex it is stored in, and a file mapping's pages may be read and written by any
-// thread; the mirrors they hold are handed to one copy each.
-unsafe impl Send for MirrorArena {}
+// thread; the pre-state views they hold are handed to one copy each.
+unsafe impl Send for PreStateArena {}
 
-/// The arena, made on first use from [`mirror_budget_mb`]: a file's pages for the two-sided copies'
-/// CPU mirrors, by default on a host of 20 GB of RAM or less (the stock D3D12 system-memory mirror
-/// on a larger one, which has the commit to keep it). VICTORY_MIRROR_FILE_DIR names the folder, the
-/// process's temp folder by default.
-fn mirror_arena() -> Option<&'static Mutex<MirrorArena>> {
-    MIRROR_ARENA
+/// The arena's two switches, by their stage-S4.3 names: `VICTORY_PRE_STATE_FILE_*` wins, and the
+/// old `VICTORY_MIRROR_FILE_*` names are read as one-release aliases so the S2/S3 logs stay
+/// readable (design section 155, S4.3). **Removal boundary:** the aliases stay for the release
+/// after the 2026-12-02 A/B release and are removed in the first release after it (they are
+/// documented, not removed, while the S2/S3 logs are still the evidence base). Pure over the reads,
+/// for the test.
+fn pre_state_file_switch(now: Option<std::ffi::OsString>, old: Option<std::ffi::OsString>) -> Option<std::ffi::OsString> {
+    now.or(old)
+}
+
+/// The arena, made on first use from [`pre_state_budget_mb`]: a file's pages for the pre-state (the
+/// sparse pieces and the dense CPU sides), by default on a host of 20 GB of RAM or less (the stock
+/// D3D12 system-memory sides on a larger one, which has the commit to keep them).
+/// `VICTORY_PRE_STATE_FILE_DIR` names the folder, the process's temp folder by default; the old
+/// `VICTORY_MIRROR_FILE_*` names are read as one-release aliases (stage S4.3; the dated removal
+/// boundary is on [`pre_state_file_switch`]).
+fn pre_state_arena() -> Option<&'static Mutex<PreStateArena>> {
+    PRE_STATE_ARENA
         .get_or_init(|| {
-            let asked = std::env::var_os("VICTORY_MIRROR_FILE_MB");
+            // History: the old names are one-release aliases; the dated removal boundary is on
+            // [`pre_state_file_switch`].
+            let asked = pre_state_file_switch(
+                std::env::var_os("VICTORY_PRE_STATE_FILE_MB"),
+                std::env::var_os("VICTORY_MIRROR_FILE_MB"),
+            );
             let small = crate::residency::small_host_ram();
-            let dir = std::env::var_os("VICTORY_MIRROR_FILE_DIR").map_or_else(std::env::temp_dir, std::path::PathBuf::from);
+            let dir = pre_state_file_switch(
+                std::env::var_os("VICTORY_PRE_STATE_FILE_DIR"),
+                std::env::var_os("VICTORY_MIRROR_FILE_DIR"),
+            )
+            .map_or_else(std::env::temp_dir, std::path::PathBuf::from);
             let volume_free_mb = crate::residency::volume_free_mb(&dir);
-            let mb = mirror_budget_mb(asked.as_deref(), small, volume_free_mb);
+            let mb = pre_state_budget_mb(asked.as_deref(), small, volume_free_mb);
             // A test run is not a host: a six-gigabyte sparse file made for every test binary
-            // would only make the tests about copies slower and stranger. The file mirrors are
-            // tested where they are asked for by name.
+            // would only make the tests about copies slower and stranger. The file-backed arenas
+            // are tested where they are asked for by name.
             if mb == 0 || (cfg!(test) && asked.is_none()) {
                 return None;
             }
-            let size = mb.saturating_mul(1 << 20).next_multiple_of(MIRROR_PAGE);
-            match mirror_arena_make(size) {
+            let size = mb.saturating_mul(1 << 20).next_multiple_of(PRE_STATE_PAGE);
+            match pre_state_arena_make(size) {
                 Some(arena) => {
-                    MIRROR_FILE_CAPACITY.store(size, Ordering::Relaxed);
+                    PRE_STATE_FILE_CAPACITY.store(size, Ordering::Relaxed);
                     tracing::info!(
                         mb = size >> 20,
                         small_host = small,
-                        "a two-sided copy's CPU mirror is file-backed (VICTORY_MIRROR_FILE_MB; on by default on a small host): its pages are the file cache, not commit"
+                        "the pre-state is file-backed (VICTORY_PRE_STATE_FILE_MB; on by default on a small host): its pages are the file cache, not commit"
                     );
                     Some(Mutex::new(arena))
                 }
                 None => {
                     tracing::warn!(
                         mb,
-                        "VICTORY_MIRROR_FILE_MB asked for file-backed mirrors and the file could not be made: the stock mirrors stay"
+                        "VICTORY_PRE_STATE_FILE_MB asked for a file-backed pre-state and the file could not be made: the stock CPU sides stay"
                     );
                     None
                 }
@@ -246,20 +282,23 @@ fn mirror_arena() -> Option<&'static Mutex<MirrorArena>> {
 }
 
 
-/// How many MB of file pages the two-sided copies' CPU mirrors may use: `VICTORY_MIRROR_FILE_MB`
-/// when named (0: the stock D3D12 system-memory mirrors); else 12288 MB on a small host - the
-/// repo's one classification of one, `crate::residency::small_host_ram` - and 0 on a larger one. A two-sided copy is committed three times - title pages, CPU mirror,
-/// card side - and the mirror is the one that is only ever written and read by the CPU, so on the
-/// small hosts whose commit is what the driver's compiles need its pages are the file cache, not
-/// commit (sections 11 and 18 of docs/pc-native-memory.md). A larger host has the commit to keep
-/// the stock mirror, which is faster than a file's pages.
+/// How many MB of file pages the pre-state may use: `VICTORY_PRE_STATE_FILE_MB` when named (0: the
+/// stock D3D12 system-memory CPU sides; the old `VICTORY_MIRROR_FILE_MB` is a one-release alias -
+/// its dated removal boundary is on [`pre_state_file_switch`]);
+/// else 12288 MB on a small host - the repo's one classification of one,
+/// `crate::residency::small_host_ram` - and 0 on a larger one. A two-sided copy is committed three
+/// times - title pages, CPU side, card side - and the CPU side is the one that is only ever
+/// written and read by the CPU, so on the small hosts whose commit is what the driver's compiles
+/// need its pages are the file cache, not commit (sections 11 and 18 of
+/// docs/pc-native-memory.md). A larger host has the commit to keep the stock CPU side, which is
+/// faster than a file's pages.
 ///
 /// The reserve is virtual on NTFS (the file is sparse-flagged, section 40): only the pages handed
 /// out and written cost clusters. A filesystem that does not keep the flag allocates it whole, and
 /// the reserve would then be as real as the disk is: so the resolver never asks for more than half
-/// of what the volume holding the mirror file has free above 4 GiB, and keeps the measured 6144 MB
+/// of what the volume holding the pre-state file has free above 4 GiB, and keeps the measured 6144 MB
 /// where the volume's free space cannot be read.
-fn mirror_budget_mb(asked: Option<&std::ffi::OsStr>, small_host: bool, volume_free_mb: Option<u64>) -> u64 {
+fn pre_state_budget_mb(asked: Option<&std::ffi::OsStr>, small_host: bool, volume_free_mb: Option<u64>) -> u64 {
     if let Some(asked) = asked {
         return asked.to_str().and_then(|v| v.trim().parse::<u64>().ok()).unwrap_or(0);
     }
@@ -268,10 +307,10 @@ fn mirror_budget_mb(asked: Option<&std::ffi::OsStr>, small_host: bool, volume_fr
     }
     /// The reserve a small host gets when the disk can carry it.
     const WANT_MB: u64 = 12288;
-    /// Left on the volume whatever the mirror reserve asks for.
+    /// Left on the volume whatever the pre-state reserve asks for.
     const KEEP_MB: u64 = 4096;
-    /// Below this a file mirror saves little and can fail at the first large copy; the stock
-    /// mirror is the safer side there.
+    /// Below this a file-backed pre-state saves little and can fail at the first large copy; the
+    /// stock CPU side is the safer one there.
     const LEAST_MB: u64 = 1024;
     match volume_free_mb {
         Some(free) => WANT_MB.min((free.saturating_sub(KEEP_MB) / 2).max(LEAST_MB)),
@@ -280,24 +319,38 @@ fn mirror_budget_mb(asked: Option<&std::ffi::OsStr>, small_host: bool, volume_fr
 }
 
 #[cfg(test)]
-mod mirror_budget_tests {
-    use super::mirror_budget_mb;
+mod pre_state_budget_tests {
+    use super::pre_state_budget_mb;
     use std::ffi::OsStr;
 
     #[test]
-    fn the_mirror_budget_is_the_switch_else_twelve_gigabytes_on_a_small_host() {
-        assert_eq!(mirror_budget_mb(None, true, Some(200_000)), 12288, "a small host's mirrors are file pages by default");
-        assert_eq!(mirror_budget_mb(None, true, Some(8192)), 2048, "a small volume halves what it has above 4 GiB");
-        assert_eq!(mirror_budget_mb(None, true, Some(5000)), 1024, "the least reserve is 1024 MB");
-        assert_eq!(mirror_budget_mb(None, true, None), 6144, "an unknown volume keeps the measured reserve");
-        assert_eq!(mirror_budget_mb(None, false, Some(200_000)), 0, "a large host keeps the stock mirrors");
-        assert_eq!(mirror_budget_mb(Some(OsStr::new("0")), true, Some(200_000)), 0, "the switch turns it off");
-        assert_eq!(mirror_budget_mb(Some(OsStr::new("2048")), false, Some(1)), 2048, "and sets its size anywhere");
+    fn the_pre_state_budget_is_the_switch_else_twelve_gigabytes_on_a_small_host() {
+        assert_eq!(pre_state_budget_mb(None, true, Some(200_000)), 12288, "a small host's pre-state is file pages by default");
+        assert_eq!(pre_state_budget_mb(None, true, Some(8192)), 2048, "a small volume halves what it has above 4 GiB");
+        assert_eq!(pre_state_budget_mb(None, true, Some(5000)), 1024, "the least reserve is 1024 MB");
+        assert_eq!(pre_state_budget_mb(None, true, None), 6144, "an unknown volume keeps the measured reserve");
+        assert_eq!(pre_state_budget_mb(None, false, Some(200_000)), 0, "a large host keeps the stock CPU sides");
+        assert_eq!(pre_state_budget_mb(Some(OsStr::new("0")), true, Some(200_000)), 0, "the switch turns it off");
+        assert_eq!(pre_state_budget_mb(Some(OsStr::new("2048")), false, Some(1)), 2048, "and sets its size anywhere");
         assert_eq!(
-            mirror_budget_mb(Some(OsStr::new("not a number")), true, Some(200_000)),
+            pre_state_budget_mb(Some(OsStr::new("not a number")), true, Some(200_000)),
             0,
-            "a value that is not a number is the stock mirror"
+            "a value that is not a number is the stock CPU side"
         );
+    }
+
+    /// Stage S4.3: the new switch name wins over the old `VICTORY_MIRROR_FILE_*` alias, and the
+    /// alias is still read when the new name is absent (one release).
+    #[test]
+    fn the_new_pre_state_file_switch_name_wins_over_the_old_alias() {
+        use super::pre_state_file_switch;
+        use std::ffi::OsString;
+        assert_eq!(
+            pre_state_file_switch(Some(OsString::from("2048")), Some(OsString::from("0"))),
+            Some(OsString::from("2048"))
+        );
+        assert_eq!(pre_state_file_switch(None, Some(OsString::from("0"))), Some(OsString::from("0")));
+        assert_eq!(pre_state_file_switch(None, None), None);
     }
 
     /// The handed-out bytes are `next` minus what the free list gave back, never negative.
@@ -312,10 +365,10 @@ mod mirror_budget_tests {
     }
 }
 
-/// Marks the mirror file sparse (`FSCTL_SET_SPARSE`): the arena's clusters then follow the written
-/// mirrors, not the virtual reserve (measured without the flag: 6144 MB allocated against 995 MB
+/// Marks the pre-state file sparse (`FSCTL_SET_SPARSE`): the arena's clusters then follow the
+/// written pre-state pages, not the virtual reserve (measured without the flag: 6144 MB allocated against 995 MB
 /// handed out, section 40). Filesystems without sparse support ignore it; the allocation line in
-/// [`mirror_line`] shows the result.
+/// [`pre_state_line`] shows the result.
 fn set_sparse(file: &std::fs::File) {
     use std::os::windows::io::AsRawHandle;
     use windows_sys::Win32::System::IO::DeviceIoControl;
@@ -336,14 +389,20 @@ fn set_sparse(file: &std::fs::File) {
     }
 }
 
-fn mirror_arena_make(size: u64) -> Option<MirrorArena> {
+fn pre_state_arena_make(size: u64) -> Option<PreStateArena> {
     use std::os::windows::fs::OpenOptionsExt;
     use std::os::windows::io::AsRawHandle;
     use windows_sys::Win32::Foundation::HANDLE;
     use windows_sys::Win32::Storage::FileSystem::{FILE_FLAG_DELETE_ON_CLOSE, FILE_SHARE_READ, FILE_SHARE_WRITE};
     use windows_sys::Win32::System::Memory::{CreateFileMappingW, PAGE_READWRITE};
-    let dir = std::env::var_os("VICTORY_MIRROR_FILE_DIR").map_or_else(std::env::temp_dir, std::path::PathBuf::from);
-    let path = dir.join(format!("victory-mirrors-{}.bin", std::process::id()));
+    // History: the old names are one-release aliases; the dated removal boundary is on
+    // [`pre_state_file_switch`].
+    let dir = pre_state_file_switch(
+        std::env::var_os("VICTORY_PRE_STATE_FILE_DIR"),
+        std::env::var_os("VICTORY_MIRROR_FILE_DIR"),
+    )
+    .map_or_else(std::env::temp_dir, std::path::PathBuf::from);
+    let path = dir.join(format!("victory-pre-state-{}.bin", std::process::id()));
     let file = std::fs::OpenOptions::new()
         .read(true)
         .write(true)
@@ -362,17 +421,17 @@ fn mirror_arena_make(size: u64) -> Option<MirrorArena> {
     if mapping.is_null() {
         return None;
     }
-    Some(MirrorArena { mapping, _file: file, size, next: 0, free: Vec::new() })
+    Some(PreStateArena { mapping, _file: file, size, next: 0, free: Vec::new() })
 }
 
-/// One mirror from the arena: its offset in the file and the view of it. None: not asked for, or
-/// the arena is full or the view was refused (MIRROR_FILE_REFUSED); the caller then makes the
-/// stock D3D12 mirror.
-fn mirror_take(size: u64) -> Option<(u64, *mut u8)> {
+/// One pre-state allocation from the arena: its offset in the file and the view of it. None: not
+/// asked for, or the arena is full or the view was refused (`PRE_STATE_FILE_REFUSED`); the caller
+/// then makes the stock D3D12 CPU side.
+fn pre_state_take(size: u64) -> Option<(u64, *mut u8)> {
     use windows_sys::Win32::System::Memory::{FILE_MAP_READ, FILE_MAP_WRITE, MapViewOfFile};
-    let arena = mirror_arena()?;
+    let arena = pre_state_arena()?;
     let mut arena = arena.lock().unwrap_or_else(|e| e.into_inner());
-    let size = size.max(1).next_multiple_of(MIRROR_PAGE);
+    let size = size.max(1).next_multiple_of(PRE_STATE_PAGE);
     let at = if let Some(i) = arena.free.iter().position(|&(_, len)| len >= size) {
         let (start, len) = arena.free[i];
         if len == size {
@@ -386,45 +445,51 @@ fn mirror_take(size: u64) -> Option<(u64, *mut u8)> {
         arena.next += size;
         at
     } else {
-        MIRROR_FILE_REFUSED.fetch_add(1, Ordering::Relaxed);
+        PRE_STATE_FILE_REFUSED.fetch_add(1, Ordering::Relaxed);
         return None;
     };
     // SAFETY: inside the arena's file, at a 64 KiB-aligned offset, for size bytes.
     let view = unsafe { MapViewOfFile(arena.mapping, FILE_MAP_READ | FILE_MAP_WRITE, (at >> 32) as u32, at as u32, size as usize) };
     if view.Value.is_null() {
-        MIRROR_FILE_REFUSED.fetch_add(1, Ordering::Relaxed);
+        PRE_STATE_FILE_REFUSED.fetch_add(1, Ordering::Relaxed);
         arena.free.push((at, size));
         return None;
     }
-    MIRROR_FILE_BYTES.fetch_add(size, Ordering::Relaxed);
+    PRE_STATE_FILE_BYTES.fetch_add(size, Ordering::Relaxed);
     Some((at, view.Value.cast()))
 }
 
-/// A mirror back to the arena.
-fn mirror_give(view: *mut u8, at: u64, size: u64) {
+/// A pre-state allocation back to the arena.
+fn pre_state_give(view: *mut u8, at: u64, size: u64) {
     use windows_sys::Win32::System::Memory::{MEMORY_MAPPED_VIEW_ADDRESS, UnmapViewOfFile};
-    let size = size.max(1).next_multiple_of(MIRROR_PAGE);
+    let size = size.max(1).next_multiple_of(PRE_STATE_PAGE);
     // SAFETY: the view of an arena allocation, given back once.
     unsafe { UnmapViewOfFile(MEMORY_MAPPED_VIEW_ADDRESS { Value: view.cast() }) };
-    MIRROR_FILE_BYTES.fetch_sub(size, Ordering::Relaxed);
-    if let Some(arena) = mirror_arena() {
+    PRE_STATE_FILE_BYTES.fetch_sub(size, Ordering::Relaxed);
+    if let Some(arena) = pre_state_arena() {
         let mut arena = arena.lock().unwrap_or_else(|e| e.into_inner());
         arena.free.push((at, size));
     }
 }
 
 impl CardCpu {
+    /// `VICTORY_CARD_CPU_HEAP`: a dense CPU side in private pages of ours, gated on
+    /// `VICTORY_SEND_OWN` (and not the up-copy check). That is only the **two-sided by-address
+    /// arena's dense CPU side** (`VICTORY_ARENA_ONE=0`, the documented A/B control path): the
+    /// `own_sends()` coupling is from the send-from-the-CPU-side era. The shipping one-buffer
+    /// path's pre-state is sparse pieces (or the lazy dense H4 fallback), so this switch never asks
+    /// for a dense CPU side there - leave the gate as the control path's arm.
     fn private_enabled() -> bool {
         crate::asked_for!("VICTORY_CARD_CPU_HEAP") && crate::host::own_sends() && !crate::host::upcheck::on()
     }
 
     fn allocate(size: u64) -> Option<(Self, *mut u8)> {
         use windows_sys::Win32::System::Memory::{MEM_COMMIT, MEM_RESERVE, PAGE_READWRITE, VirtualAlloc};
-        if let Some((at, view)) = mirror_take(size) {
+        if let Some((at, view)) = pre_state_take(size) {
             return Some((Self::File { view, at, size }, view));
         }
         if Self::private_enabled() {
-            // SAFETY: fresh, zero-filled process pages owned until this mirror drops.
+            // SAFETY: fresh, zero-filled process pages owned until this CPU side drops.
             let data = unsafe { VirtualAlloc(std::ptr::null(), usize::try_from(size).ok()?, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE) };
             if !data.is_null() {
                 PRIVATE_CPU_BYTES.fetch_add(size, Ordering::Relaxed);
@@ -432,7 +497,7 @@ impl CardCpu {
             }
         }
         let (buffer, data) = host()?.shared_buffer(size)?;
-        MIRROR_SHARED_BYTES.fetch_add(size, Ordering::Relaxed);
+        PRE_STATE_SHARED_BYTES.fetch_add(size, Ordering::Relaxed);
         Some((Self::Shared(buffer, size), data))
     }
 
@@ -449,50 +514,93 @@ impl Drop for CardCpu {
         match self {
             Self::Private { address, size } => {
                 use windows_sys::Win32::System::Memory::{MEM_RELEASE, VirtualFree};
-                // SAFETY: the base of this mirror's VirtualAlloc reservation, released once.
+                // SAFETY: the base of this CPU side's VirtualAlloc reservation, released once.
                 unsafe { VirtualFree(*address as *mut _, 0, MEM_RELEASE) };
                 PRIVATE_CPU_BYTES.fetch_sub(*size, Ordering::Relaxed);
             }
             Self::Shared(_, size) => {
-                MIRROR_SHARED_BYTES.fetch_sub(*size, Ordering::Relaxed);
+                PRE_STATE_SHARED_BYTES.fetch_sub(*size, Ordering::Relaxed);
             }
-            Self::File { view, at, size } => mirror_give(*view, *at, *size),
+            Self::File { view, at, size } => pre_state_give(*view, *at, *size),
         }
     }
 }
 
-/// The CPU mirrors of the two-sided copies that live now, by where they live, and - for the
-/// file-backed ones - the difference the sparse-file design is about: the *virtual reserve* of the
-/// arena, the *handed-out* bytes (the live mirrors, the logical use) and the file's *allocation* on
-/// disk (the backing a non-sparse file keeps whether its pages are touched or not). The resident
-/// set is the system's page cache while the pages are only written and read, and the process's
-/// working-set line already counts what is resident; this line is what the design can save.
-pub(crate) fn mirror_line() -> String {
-    let offered = MIRROR_FILE_CAPACITY.load(Ordering::Relaxed);
-    let (reserved, handed) = match mirror_arena() {
+/// One dense CPU side for the lazy H4 fallback ([`Shadow::dense_fallback`]): [`CardCpu::allocate`],
+/// or the test seam below, so a device-less test can drive the fallback deterministically.
+fn dense_fallback_allocate(size: u64) -> Option<(CardCpu, *mut u8)> {
+    #[cfg(test)]
+    if fallback_seams().1 {
+        return dense_pages_for_test(size);
+    }
+    CardCpu::allocate(size)
+}
+
+// A test's seam for the H4 fallback (`fallback_seams_for_test`): (refuse the sparse pieces,
+// allocate the dense fallback in private pages). Thread-local, so a test that sets it cannot
+// steer a copy another test's thread promotes.
+#[cfg(test)]
+thread_local! {
+    static FALLBACK_SEAM: std::cell::Cell<(bool, bool)> = const { std::cell::Cell::new((false, false)) };
+}
+
+#[cfg(test)]
+pub(crate) fn fallback_seams_for_test(refuse_pieces: bool, dense_pages: bool) {
+    FALLBACK_SEAM.with(|seam| seam.set((refuse_pieces, dense_pages)));
+}
+
+#[cfg(test)]
+fn fallback_seams() -> (bool, bool) {
+    FALLBACK_SEAM.with(std::cell::Cell::get)
+}
+
+/// The fallback's storage in a test: private pages of ours, owned by the returned [`CardCpu`].
+#[cfg(test)]
+fn dense_pages_for_test(size: u64) -> Option<(CardCpu, *mut u8)> {
+    use windows_sys::Win32::System::Memory::{MEM_COMMIT, MEM_RESERVE, PAGE_READWRITE, VirtualAlloc};
+    // SAFETY: fresh, zero-filled process pages owned by this fallback until it drops.
+    let data = unsafe { VirtualAlloc(std::ptr::null(), usize::try_from(size).ok()?, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE) };
+    if data.is_null() {
+        return None;
+    }
+    PRIVATE_CPU_BYTES.fetch_add(size, Ordering::Relaxed);
+    Some((CardCpu::Private { address: data as usize, size }, data.cast()))
+}
+
+/// The pre-state store as the ledger reports it: the dense CPU sides that still live - the lazy
+/// H4 stock fallbacks of promoted copies whose sparse pieces could not be made, and the two-sided
+/// by-address arenas of `VICTORY_ARENA_ONE=0` - by where they live, the sparse pre-state pieces,
+/// and the figures on the file-backed storage the design is about: the *virtual reserve* of the arena, the *handed-out* bytes and the file's
+/// *allocation* on disk. The resident set is the system's page cache while the pages are only
+/// written and read; this line is what the design can save.
+pub(crate) fn pre_state_line() -> String {
+    let offered = PRE_STATE_FILE_CAPACITY.load(Ordering::Relaxed);
+    let (reserved, handed) = match pre_state_arena() {
         Some(arena) => {
             let arena = arena.lock().unwrap_or_else(|e| e.into_inner());
             arena_occupancy(arena.size, arena.next, &arena.free)
         }
-        None => (offered, MIRROR_FILE_BYTES.load(Ordering::Relaxed)),
+        None => (offered, PRE_STATE_FILE_BYTES.load(Ordering::Relaxed)),
     };
-    let allocated = mirror_file_allocation();
+    let allocated = pre_state_file_allocation();
     format!(
-        "CPU mirrors of two-sided copies, alive: shared {} MB, private {} MB, file-backed {} MB of {} MB offered ({} MB handed out of {} MB reserved, file allocation {}; {} allocations refused the file); copies with no CPU side yet (VICTORY_NO_MIRROR): {} copies {} MB, {} promoted ({} MB)",
-        MIRROR_SHARED_BYTES.load(Ordering::Relaxed) >> 20,
+        "dense CPU sides alive (lazy H4 fallbacks and the two-sided by-address arenas): shared {} MB, private {} MB, file-backed {} MB of {} MB offered ({} MB handed out of {} MB reserved, file allocation {}; {} allocations refused the file); copies with no pre-state yet: {} copies {} MB, {} promoted ({} MB), {} fell back whole ({} MB)",
+        PRE_STATE_SHARED_BYTES.load(Ordering::Relaxed) >> 20,
         PRIVATE_CPU_BYTES.load(Ordering::Relaxed) >> 20,
-        MIRROR_FILE_BYTES.load(Ordering::Relaxed) >> 20,
+        PRE_STATE_FILE_BYTES.load(Ordering::Relaxed) >> 20,
         offered >> 20,
         handed >> 20,
         reserved >> 20,
         allocated.map_or_else(|| "not known".to_string(), |bytes| format!("{} MB", bytes >> 20)),
-        MIRROR_FILE_REFUSED.load(Ordering::Relaxed),
-        NO_MIRROR_COPIES.load(Ordering::Relaxed),
-        NO_MIRROR_BYTES.load(Ordering::Relaxed) >> 20,
+        PRE_STATE_FILE_REFUSED.load(Ordering::Relaxed),
+        PRE_STATE_NONE_COPIES.load(Ordering::Relaxed),
+        PRE_STATE_NONE_BYTES.load(Ordering::Relaxed) >> 20,
         PROMOTIONS.load(Ordering::Relaxed),
         PROMOTED_BYTES.load(Ordering::Relaxed) >> 20,
+        PRE_STATE_FALLBACK[0].load(Ordering::Relaxed),
+        PRE_STATE_FALLBACK[1].load(Ordering::Relaxed) >> 20,
     ) + &format!(
-        "; pre-state holders (VICTORY_PRE_STATE): {} pieces {} MB in {} copies, {} misses",
+        "; pre-state pieces (VICTORY_PRE_STATE; the shipping holder): {} pieces {} MB in {} copies, {} misses",
         pre_state_stats()[0],
         pre_state_stats()[1] >> 20,
         pre_state_stats()[2],
@@ -505,16 +613,30 @@ pub(crate) fn mirror_line() -> String {
         )
     } else {
         String::new()
+    } + &if sparse_echo_stats_on() {
+        // Printed even with every figure at zero: a run's report then says the check was armed.
+        let e = sparse_echo_stats();
+        format!(
+            "; sparse pre-state fallbacks (VICTORY_SPARSE_ECHO_STATS): unsynchronized sparse writers: {} declaration fills while merging was locked, {} merges while a declaration fill was in progress; {} private pre-state pieces made",
+            e[0], e[1], e[2]
+        )
+    } else {
+        String::new()
+    } + &if sparse_race_check() {
+        // Printed even with every figure at zero: a run's report then says the witness was armed.
+        sparse_race_line()
+    } else {
+        String::new()
     }
 }
 
 /// Bytes the arena's file has allocated on disk (an NTFS non-sparse file keeps its clusters whether
-/// the pages are touched or not), for [`mirror_line`]. None when the arena was never made or the
+/// the pages are touched or not), for [`pre_state_line`]. None when the arena was never made or the
 /// query fails.
-fn mirror_file_allocation() -> Option<u64> {
+fn pre_state_file_allocation() -> Option<u64> {
     use std::os::windows::io::AsRawHandle;
     use windows_sys::Win32::Storage::FileSystem::{FILE_STANDARD_INFO, FileStandardInfo, GetFileInformationByHandleEx};
-    let arena = mirror_arena()?;
+    let arena = pre_state_arena()?;
     let arena = arena.lock().unwrap_or_else(|e| e.into_inner());
     let mut info = FILE_STANDARD_INFO::default();
     // SAFETY: a handle the arena keeps open, and a struct of the class the call fills.
@@ -531,18 +653,18 @@ fn mirror_file_allocation() -> Option<u64> {
 
 /// (reserved, handed out) of the arena: its size, and what the allocator has given out - `next`
 /// grown minus the byte ranges given back. The logical use the design would replace with the
-/// declared pieces; the file's allocation is a separate number ([`mirror_file_allocation`]).
+/// declared pieces; the file's allocation is a separate number ([`pre_state_file_allocation`]).
 fn arena_occupancy(size: u64, next: u64, free: &[(u64, u64)]) -> (u64, u64) {
     let free_sum: u64 = free.iter().map(|&(_, len)| len).sum();
     (size, next.saturating_sub(free_sum))
 }
 
 
-/// The read-only title buffers' class: one buffer in card memory the CPU maps, no mirror, no
+/// The read-only title buffers' class: one buffer in card memory the CPU maps, no CPU side, no
 /// send, and (shaders cannot write it) no copy-back (`VICTORY_MAPPED_READONLY=1`; budget
 /// `VICTORY_MAPPED_READONLY_MB`, 4096 MB by default).
 ///
-/// Why: a buffer shaders only read is copied title -> mirror -> card today, two host buffers and a
+/// Why: a buffer shaders only read is copied title -> CPU side -> card today, two host buffers and a
 /// GPU copy after the CPU's. In card memory the CPU maps the refresh is one CPU copy into the
 /// mapping and the card side is the buffer itself. The class is for resources the title made
 /// without ALLOW_UNORDERED_ACCESS, which D3D12 keeps shaders from writing; the layer's own copies
@@ -554,7 +676,7 @@ static MAPPED_READONLY_WRITTEN: AtomicU64 = AtomicU64::new(0);
 fn mapped_readonly_on() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     // On by default: a buffer shaders only read is one host buffer in card memory the CPU maps,
-    // instead of a CPU mirror, a send, and a copy-back class that never has anything to copy back.
+    // instead of a CPU side, a send, and a copy-back class that never has anything to copy back.
     // `VICTORY_MAPPED_READONLY=0` turns it off; hosts whose card cannot take it are refused by
     // `mapped_readonly_for` and fall through to the stock copy.
     *ON.get_or_init(|| crate::toggled!("VICTORY_MAPPED_READONLY"))
@@ -602,98 +724,170 @@ pub(crate) fn mapped_readonly_line() -> String {
     )
 }
 
-/// The two sides of a title buffer's host copy: the GPU side when the card has room
-/// (make_card), and the CPU side. The CPU side is a mirror only when there is a GPU side to
-/// mirror; it is made through [`CardCpu::allocate`] like every other mirror, so the file-backed
-/// mirrors (VICTORY_MIRROR_FILE_MB) cover the buffer copies too, not just their late windows.
-/// Whether two-sided copies are made with no CPU side until their first declared shader write
-/// (`VICTORY_NO_MIRROR=0` turns it off): the mirror is allocated and filled at that declaration
-/// ([Shadow::promote]) instead of at the copy, and until then the copy's sends read title memory.
-/// On by default: the copy that never declares a shader write never needs the third buffer.
-/// Not with `VICTORY_SEND_CHANGED` (its sends diff the mirror), the picked-write experiment (its
-/// undeclared ranges need the mirror's reference), or the at-rest upload check (it compares the
-/// mirror with the card).
-pub(crate) fn no_mirror() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| {
-        crate::toggled!("VICTORY_NO_MIRROR")
-            && !send_changed()
-            && !crate::picked::on()
-            // The at-rest check wants the mirror as its reference, unless it is asked to use its own
-            // sparse adapter for the class (`VICTORY_UPCOPY_NO_MIRROR=1`, design section 110).
-            && (!crate::host::upcheck::on() || crate::host::upcheck::no_mirror_gate())
-    })
-}
-
-/// Live bytes and copies of the carded copies that have no CPU side yet, and the promotions out
-/// of that class since the start: the mirror line's report of `VICTORY_NO_MIRROR`.
-pub(crate) static NO_MIRROR_BYTES: AtomicU64 = AtomicU64::new(0);
-static NO_MIRROR_COPIES: AtomicU64 = AtomicU64::new(0);
+/// Live bytes and copies of the copies in the card's memory that have no pre-state yet, and the
+/// holders installed since the start (`PROMOTIONS`/`PROMOTED_BYTES`): every promotion moves a copy
+/// out of the no-pre-state figures, whether it got the sparse pieces or the lazy dense fallback.
+pub(crate) static PRE_STATE_NONE_BYTES: AtomicU64 = AtomicU64::new(0);
+static PRE_STATE_NONE_COPIES: AtomicU64 = AtomicU64::new(0);
 static PROMOTIONS: AtomicU64 = AtomicU64::new(0);
 static PROMOTED_BYTES: AtomicU64 = AtomicU64::new(0);
 
-/// The no-mirror class's figures, for the frame line: copies and bytes that have no CPU side
-/// yet (alive), and the promotions out of the class since the start: how many and their bytes.
-pub(crate) fn no_mirror_stats() -> [u64; 4] {
+/// Those figures, for the memory report: copies and bytes that have no pre-state yet (alive), and
+/// the holders installed since the start: how many and their bytes.
+pub(crate) fn pre_state_none_stats() -> [u64; 4] {
     [
-        NO_MIRROR_COPIES.load(Ordering::Relaxed),
-        NO_MIRROR_BYTES.load(Ordering::Relaxed),
+        PRE_STATE_NONE_COPIES.load(Ordering::Relaxed),
+        PRE_STATE_NONE_BYTES.load(Ordering::Relaxed),
         PROMOTIONS.load(Ordering::Relaxed),
         PROMOTED_BYTES.load(Ordering::Relaxed),
     ]
 }
 
-/// Whether a promoted no-mirror copy keeps its pre-state as sparse 64 KiB pieces instead of a dense
-/// mirror. Read when the first shader write is declared, so it takes a fresh start. **Off by
-/// default**: the phase-4 S3 sparse flip was attempted and reverted (design section 113) - with it
-/// default on, the title lost the device in both same-stage runs (`s3-sparse-r100` before the world,
-/// `s3-sparse-r102` after it), while the dense control (`VICTORY_PRE_STATE=full`, `s3-dense-r101`) was
-/// clean; the sparse path's own defect must be fixed first. `VICTORY_PRE_STATE=sparse` asks for the
-/// sparse holder; unset, `full` and `dense` keep the dense one.
+/// Whether a promoted copy keeps its pre-state as sparse 64 KiB pieces (the shipping holder since
+/// stage S4.2) instead of taking the lazy dense stock fallback. Read when the first shader write is
+/// declared, so it takes a fresh start.
+///
+/// **Shipping shape: sparse, in a title build and under test alike.** S4.2 deleted the eager dense
+/// mirror from the carded-copy path (design section 155), so this is the holder a carded copy gets;
+/// `VICTORY_PRE_STATE=full|dense|0` still names the dense fallback explicitly, a review/test arm,
+/// and that allocation is lazy too - it happens at the first declaration, never at the copy.
 static PRE_STATE_SPARSE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
 
 fn pre_state_sparse() -> bool {
-    *PRE_STATE_SPARSE
-        .get_or_init(|| std::env::var("VICTORY_PRE_STATE").is_ok_and(|v| v.trim().eq_ignore_ascii_case("sparse")))
+    // The test-shape change of S4.2: no `cfg!(test)` dense default any more, the suite pins the
+    // shipping shape. A test that needs the dense holder forces it per copy, or runs the whole
+    // binary with VICTORY_PRE_STATE=full as a review arm.
+    *PRE_STATE_SPARSE.get_or_init(|| pre_state_sparse_choice(std::env::var("VICTORY_PRE_STATE").ok().as_deref(), true))
 }
 
-/// A test takes the sparse holder without an environment (the switch is read once).
+/// The switch's decision from what `VICTORY_PRE_STATE` holds, with `sparse_when_unset` choosing the
+/// unset default (always `true` now: the shipping shape). `full`, `dense` and `0` opt out.
+fn pre_state_sparse_choice(asked: Option<&str>, sparse_when_unset: bool) -> bool {
+    match asked.map(str::trim) {
+        None | Some("") => sparse_when_unset,
+        Some(v) => !(v.eq_ignore_ascii_case("full") || v.eq_ignore_ascii_case("dense") || v == "0"),
+    }
+}
+
+#[cfg(test)]
+mod pre_state_switch_tests {
+    use super::pre_state_sparse_choice;
+
+    /// S4.2: the shipping shape is the sparse holder, with `full`, `dense` and `0` as the explicit
+    /// opt-out to the dense fallback. The unset default is the same in a title build and under test
+    /// now, so the suite pins the shape a run has.
+    #[test]
+    fn the_pre_state_default_is_sparse_with_full_and_dense_as_opt_outs() {
+        assert!(pre_state_sparse_choice(None, true), "the shipping default is sparse");
+        for ask in ["sparse", " sparse ", "SPARSE"] {
+            assert!(pre_state_sparse_choice(Some(ask), true), "{ask}");
+        }
+        for ask in ["full", " dense ", "DENSE", "0"] {
+            assert!(!pre_state_sparse_choice(Some(ask), true), "{ask}");
+        }
+    }
+}
+
+/// A test takes the sparse holder (the shipping shape; the switch is read once per process).
 #[cfg(test)]
 pub(crate) fn sparse_pre_state_for_test() {
     let _ = PRE_STATE_SPARSE.set(true);
 }
 
+/// Whether the by-address arenas keep one host-visible buffer per arena
+/// (`VICTORY_ARENA_ONE`): on by default since the stage-S4.1 A/B (design section 155: two-sided
+/// control 0/2 removals and one-buffer 0/2 in the same window, one-buffer arena in the mapped
+/// class, the arena report line's look/bring-up figures not pathological); `VICTORY_ARENA_ONE=0`
+/// keeps the two-sided path (house style, as `toggled!`). Read once, at the first arena.
+static ARENA_ONE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+
+pub(crate) fn arena_one() -> bool {
+    *ARENA_ONE.get_or_init(|| arena_one_switch(std::env::var("VICTORY_ARENA_ONE").ok().as_deref()))
+}
+
+/// The switch's decision from what `VICTORY_ARENA_ONE` holds: on unless it is exactly `0`, the
+/// house `toggled!` style (unset and every other value are on; the A/B ran on `=1` before the
+/// default flipped). Pure, for testing.
+fn arena_one_switch(asked: Option<&str>) -> bool {
+    asked.is_none_or(|v| v.trim() != "0")
+}
+
+/// Where a one-buffer arena's one buffer lives.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum ArenaOne {
+    /// The card's own memory the CPU maps (a `GPU_UPLOAD` heap): the BAR and room allow it.
+    Mapped,
+    /// The PC's shared memory: what shaders read over the bus, and what the CPU writes.
+    Shared,
+}
+
+/// Which one buffer an arena takes ([ArenaOne]) from what the host offers: the mapped VRAM class
+/// only when the device supports GPU upload heaps, the card's budget has the room, and
+/// [`ARENA_CARD_BYTES`] has the room for it; the PC's shared memory otherwise. Pure, for testing.
+fn arena_one_where(mapped_supported: bool, room: bool, under_cap: bool) -> ArenaOne {
+    if mapped_supported && room && under_cap {
+        ArenaOne::Mapped
+    } else {
+        ArenaOne::Shared
+    }
+}
+
+#[cfg(test)]
+mod arena_one_switch_tests {
+    use super::{ArenaOne, arena_one_switch, arena_one_where};
+
+    /// The S4.1 switch is on by default: unset and every value but exactly `0` take the one
+    /// buffer; `0` keeps the two-sided path (the A/B control).
+    #[test]
+    fn the_arena_one_switch_is_on_unless_zero() {
+        for on in [None, Some(""), Some("1"), Some(" 1 "), Some("true"), Some("on"), Some("yes"), Some("2")] {
+            assert!(arena_one_switch(on), "{on:?} takes the one buffer");
+        }
+        for off in [Some("0"), Some(" 0 ")] {
+            assert!(!arena_one_switch(off), "{off:?} keeps the two-sided path");
+        }
+    }
+
+    /// The one buffer is the card's mapped memory only when the BAR, the card's room and the
+    /// arena budget all allow it; every other case takes the PC's shared memory.
+    #[test]
+    fn the_one_buffer_is_mapped_only_when_the_bar_the_room_and_the_cap_allow() {
+        assert_eq!(arena_one_where(true, true, true), ArenaOne::Mapped);
+        assert_eq!(arena_one_where(false, true, true), ArenaOne::Shared, "no GPU upload heaps");
+        assert_eq!(arena_one_where(true, false, true), ArenaOne::Shared, "no room on the card");
+        assert_eq!(arena_one_where(true, true, false), ArenaOne::Shared, "the arena budget is full");
+    }
+}
+
 /// What a new copy's host side is ([buffer_sides]).
 enum Sides {
-    /// The card's own buffer and the CPU mirror.
-    Two(ID3D12Resource, *mut u8, CardCpu),
-    /// The card's own buffer only: a copy of the no-mirror class, whose CPU side is made at its
-    /// first declared shader write.
-    CardOnly(ID3D12Resource),
-    /// One host buffer in the PC's memory, which the GPU reads over the bus.
+    /// The card's own buffer only: shaders see the copy there, and the CPU's side is the
+    /// pre-state, made at the copy's first declared shader write (or never).
+    Card(ID3D12Resource),
+    /// One host buffer in the PC's memory, which the GPU reads over the bus: a copy whose card
+    /// side was refused or not wanted.
     One(ID3D12Resource, *mut u8),
 }
 
-fn buffer_sides(size: u64, make_card: fn(u64) -> Option<ID3D12Resource>, counted: &AtomicU64) -> Option<Sides> {
+/// The host sides of a new copy in the card's memory (stage S4.2): one buffer - the card's own
+/// when the policy allows it (plus a [`Card`], and no CPU side: the pre-state is made lazily at
+/// the first declared shader write), else one system-memory buffer which is both sides. The eager
+/// dense CPU mirror is gone from this path; only a promoted copy whose sparse pieces could not be
+/// made gets a dense fallback, at that moment ([`Shadow::promote`]).
+fn buffer_sides(size: u64, make_card: fn(u64) -> Option<ID3D12Resource>) -> Option<Sides> {
     let host = host()?;
     if let Some(gpu) = make_card(size) {
-        if no_mirror() {
-            return Some(Sides::CardOnly(gpu));
-        }
-        match CardCpu::allocate(size) {
-            Some((cpu, data)) => return Some(Sides::Two(gpu, data, cpu)),
-            None => {
-                // The card's side is made and the mirror is not: the card side goes back to
-                // the count that reserved it, and the copy is the one-sided system copy.
-                counted.fetch_sub(size, Ordering::Relaxed);
-                let (buffer, data) = host.shared_buffer(size)?;
-                return Some(Sides::One(buffer, data));
-            }
-        }
+        return Some(Sides::Card(gpu));
     }
     let (buffer, data) = host.shared_buffer(size)?;
     Some(Sides::One(buffer, data))
 }
+
+/// The sparse pre-state's figures are process-wide: the test modules that assert on them - and on
+/// the H4 fallback counters - hold this for their whole test, so a sparse holder another test makes
+/// meanwhile cannot blur the deltas.
+#[cfg(test)]
+pub(crate) static SPARSE_SERIAL: Mutex<()> = Mutex::new(());
 
 /// Stats for the sparse pre-state: pieces alive, their bytes, and copies holding one.
 static PRE_PIECES: AtomicU64 = AtomicU64::new(0);
@@ -775,14 +969,14 @@ pub(crate) fn sparse_decl_stats() -> [u64; 6] {
     ]
 }
 
-/// The class's figures for one line: promotions, bytes promoted, copies still with no CPU side,
-/// their bytes.
+/// The class's figures for one line: holders installed, their bytes, copies still with no pre-state
+/// yet, their bytes.
 pub(crate) fn promotion_stats() -> [u64; 4] {
     [
         PROMOTIONS.load(Ordering::Relaxed),
         PROMOTED_BYTES.load(Ordering::Relaxed),
-        NO_MIRROR_COPIES.load(Ordering::Relaxed),
-        NO_MIRROR_BYTES.load(Ordering::Relaxed),
+        PRE_STATE_NONE_COPIES.load(Ordering::Relaxed),
+        PRE_STATE_NONE_BYTES.load(Ordering::Relaxed),
     ]
 }
 
@@ -796,13 +990,23 @@ pub(crate) fn pre_state_stats() -> [u64; 4] {
     ]
 }
 
-/// One 64 KiB piece of a sparse pre-state: a view of the mirror arena's file (section 11/18), and
+/// The copies whose pre-state fell back whole to the lazy dense holder since the start, and their
+/// bytes (the H4 rule's figure, the pre-state line's "fell back whole").
+pub(crate) fn pre_state_fallback_stats() -> [u64; 2] {
+    [PRE_STATE_FALLBACK[0].load(Ordering::Relaxed), PRE_STATE_FALLBACK[1].load(Ordering::Relaxed)]
+}
+
+/// One 64 KiB piece of a sparse pre-state: a view of the pre-state arena's file (section 11/18), and
 /// in a test process, where the arena is not made, private pages of ours.
 struct PrePiece {
     at: u64,
     view: *mut u8,
     bytes: usize,
     private: bool,
+    /// The sparse race witness's generation of the piece's bytes: writer tag in the top byte and a
+    /// process-wide sequence below it ([`next_gen`]); 0 means never stamped. Only ever written or
+    /// read with `VICTORY_SPARSE_RACE_CHECK=1` ([`Sparse::stamp`]).
+    generation: AtomicU64,
 }
 
 // SAFETY: the mapping belongs to this piece; every use is under its Sparse's Mutex, and the
@@ -811,15 +1015,18 @@ unsafe impl Send for PrePiece {}
 
 impl PrePiece {
     fn new() -> Option<PrePiece> {
-        // `VICTORY_SPARSE_PRIVATE=1` (review switch, design section 141): pieces in private pages of
-        // ours instead of views of the mirror file's arena - tells the file-view-per-piece mechanism
-        // apart from the sparse holder's semantics.
-        if !crate::asked_for!("VICTORY_SPARSE_PRIVATE")
-            && let Some((at, view)) = mirror_take(PIECE as u64)
-        {
+        // The test seam for the H4 fallback: a test forces the pieces to be refused so
+        // `Shadow::promote` takes the lazy dense path deterministically (`fallback_seams_for_test`).
+        #[cfg(test)]
+        if fallback_seams().0 {
+            return None;
+        }
+        // Views of the pre-state arena's file by default; a piece the arena refuses (full, file
+        // refused, no commit) falls back to private pages of ours below.
+        if let Some((at, view)) = pre_state_take(PIECE as u64) {
             PRE_PIECES.fetch_add(1, Ordering::Relaxed);
             PRE_PIECE_BYTES.fetch_add(PIECE as u64, Ordering::Relaxed);
-            return Some(PrePiece { at, view, bytes: PIECE, private: false });
+            return Some(PrePiece { at, view, bytes: PIECE, private: false, generation: AtomicU64::new(0) });
         }
         #[cfg(windows)]
         {
@@ -829,7 +1036,10 @@ impl PrePiece {
             if !view.is_null() {
                 PRE_PIECES.fetch_add(1, Ordering::Relaxed);
                 PRE_PIECE_BYTES.fetch_add(PIECE as u64, Ordering::Relaxed);
-                return Some(PrePiece { at: 0, view, bytes: PIECE, private: true });
+                // A private piece: the arena refused this one. Counted so the memory line says how
+                // much of the sparse holder is not file-backed ([`SPARSE_ECHO`]'s last figure).
+                SPARSE_ECHO[2].fetch_add(1, Ordering::Relaxed);
+                return Some(PrePiece { at: 0, view, bytes: PIECE, private: true, generation: AtomicU64::new(0) });
             }
         }
         None
@@ -849,20 +1059,58 @@ impl Drop for PrePiece {
             }
             return;
         }
-        mirror_give(self.view, self.at, PIECE as u64);
+        pre_state_give(self.view, self.at, PIECE as u64);
     }
 }
 
 /// Time the sparse holder's operations cost, for the preparing time the sparse pre-state was
-/// measured to add (design section 70): (calls, microseconds) for fill, bytes/bytes_mut, write and
-/// ptr - the busy wait-free dense holder has none of this.
-pub(crate) static SPARSE_TIME: [std::sync::atomic::AtomicU64; 8] =
-    [const { std::sync::atomic::AtomicU64::new(0) }; 8];
+/// measured to add (design section 70): (calls, microseconds) for bytes/bytes_mut and the
+/// refresh's fill from title memory - the busy wait-free dense holder has none of this.
+pub(crate) static SPARSE_TIME: [std::sync::atomic::AtomicU64; 4] =
+    [const { std::sync::atomic::AtomicU64::new(0) }; 4];
 
 /// Adds one sparse operation's time to [`SPARSE_TIME`].
 fn sparse_took(slot: usize, began: std::time::Instant) {
     SPARSE_TIME[slot].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     SPARSE_TIME[slot + 1].fetch_add(began.elapsed().as_micros() as u64, std::sync::atomic::Ordering::Relaxed);
+}
+
+
+/// The writer tags of the sparse race witness's per-piece generation stamp ([`Sparse::stamp`]): the
+/// top byte of a stamp names the path that last wrote the piece's bytes, the low 56 bits are a
+/// process-wide sequence, and 0 means the piece was never stamped. A writer stamps after it writes
+/// the bytes, so a reader that reads the stamp before and after its own read or merge sees a writer
+/// that stamped it meanwhile.
+const W_DECL: u64 = 1;
+const W_REFRESH: u64 = 2;
+const W_WRITE: u64 = 3;
+// (4 was the send-reference fill's `W_FILL`, removed with the S4.3 residual cleanup; 5 was the
+// landing echo's writer tag, `W_TAKE_LANDED`, removed with the echo's read site in stage S4.3 -
+// the tags only need to differ, so the gaps stay.)
+const W_CARD_MERGE: u64 = 6;
+const W_RELAY: u64 = 7;
+const W_LAND_CARD: u64 = 8;
+const W_UNDER: u64 = 9;
+
+/// The low bits of a generation ([`next_gen`]): a process-wide sequence of stamps.
+const GEN_SEQ_MASK: u64 = (1 << 56) - 1;
+
+/// The last sequence handed out to a stamp: any stamp with a higher sequence was made after the
+/// reader that saw this value began (the declaration fill's "after a newer declaration" test).
+static GEN_SEQ: AtomicU64 = AtomicU64::new(0);
+
+/// The generation of a piece a writer stamps next: `writer` in the top byte, a fresh sequence below
+/// it (never 0).
+fn next_gen(writer: u64) -> u64 {
+    ((writer & 0xff) << 56) | ((GEN_SEQ.fetch_add(1, Ordering::Relaxed) + 1) & GEN_SEQ_MASK)
+}
+
+/// The writer tag and the sequence a generation packs.
+fn gen_writer(generation: u64) -> u64 {
+    generation >> 56
+}
+fn gen_seq(generation: u64) -> u64 {
+    generation & GEN_SEQ_MASK
 }
 
 /// The sparse holder: only the 64 KiB pieces a copy ever declares shader-written
@@ -896,6 +1144,32 @@ impl Sparse {
     /// The piece that holds offset `at`.
     fn index(&self, at: usize) -> usize {
         pieces_of(self.start as usize, at, at + 1).start
+    }
+
+    /// The race witness's stamp of the piece holding `at`: None when the piece does not exist or was
+    /// never stamped. Read under the pieces' mutex, so the answer is a piece that exists now.
+    fn stamp_of(&self, at: usize) -> Option<u64> {
+        let index = self.index(at);
+        let pieces = self.pieces.lock().unwrap_or_else(|e| e.into_inner());
+        let generation = pieces.get(&index)?.generation.load(Ordering::Acquire);
+        (generation != 0).then_some(generation)
+    }
+
+    /// Stamps every existing piece holding `[at, at + n)` with a fresh generation of `writer`'s,
+    /// after the caller wrote the bytes ([`next_gen`]). Returns the generation.
+    fn stamp(&self, at: usize, n: usize, writer: u64) -> u64 {
+        let generation = next_gen(writer);
+        if n == 0 {
+            return generation;
+        }
+        let (first, last) = (self.index(at), self.index(at + n - 1));
+        let pieces = self.pieces.lock().unwrap_or_else(|e| e.into_inner());
+        for index in first..=last {
+            if let Some(piece) = pieces.get(&index) {
+                piece.generation.store(generation, Ordering::Release);
+            }
+        }
+        generation
     }
 
     /// Whether the piece holding `at` exists (the holder has bytes there).
@@ -946,7 +1220,7 @@ impl Sparse {
         }
         let pieces = self.pieces.lock().unwrap_or_else(|e| e.into_inner());
         let piece = pieces.get(&index)?;
-        sparse_took(2, began);
+        sparse_took(0, began);
         // SAFETY: inside the piece's mapping, as above.
         Some(unsafe { std::slice::from_raw_parts(piece.view.add(at - lo).cast_const(), n) })
     }
@@ -978,35 +1252,15 @@ impl Sparse {
             unsafe { std::ptr::copy_nonoverlapping(bytes.as_ptr().add(done), piece.view.add(at + done - lo), n) };
             done += n;
         }
+        // (The race witness's stamp of this write is taken by the caller, `Shadow::placed_copy`,
+        // after it has read the piece's generation: a writer must not count its own stamp.)
         true
     }
 
-    /// Copies `[at, at + n)` from `src` into the pieces that exist, leaving the ones that do not
-    /// (a range no shader write has declared keeps no pre-state). Returns the bytes copied.
-    fn fill(&self, src: *const u8, at: usize, n: usize) -> usize {
-        let began = std::time::Instant::now();
-        let (first, last) = (self.index(at), self.index(at + n - 1));
-        let mut pieces = self.pieces.lock().unwrap_or_else(|e| e.into_inner());
-        let mut copied = 0;
-        for index in first..=last {
-            let (lo, hi) = self.span(index);
-            let (from, to) = ((at.max(lo)), (at + n).min(hi));
-            if from >= to {
-                continue;
-            }
-            let Some(piece) = pieces.get_mut(&index) else {
-                continue;
-            };
-            // SAFETY: inside the piece's mapping and inside the caller's source range.
-            unsafe { std::ptr::copy_nonoverlapping(src.add(from - at), piece.view.add(from - lo), to - from) };
-            copied += to - from;
-        }
-        sparse_took(0, began);
-        copied
-    }
-
     /// Fills the existing pieces of `[at, at + n)` from title memory at the copy's own addresses:
-    /// the refresh's copy of title bytes into the pieces (design section 71).
+    /// the refresh's copy of title bytes into the pieces (design section 71). (The race witness's
+    /// stamp of this write, `W_REFRESH`, is taken by the caller [`Shadow::copy`] after it has read
+    /// the piece's generation, so the witness never counts the refresh's own write.)
     fn fill_from_title(&self, at: usize, n: usize) -> usize {
         if n == 0 {
             return 0;
@@ -1030,7 +1284,7 @@ impl Sparse {
             };
             copied += end - from;
         }
-        sparse_took(4, began);
+        sparse_took(2, began);
         copied
     }
     /// The existing pieces' copy offsets, for the up-copy check's sparse adapter (design section 78).
@@ -1045,10 +1299,11 @@ impl Sparse {
 
 /// Where a carded copy keeps the bytes the merge compares a fetched card byte against: the state
 /// the copy sent, which the card's side held when the flight's shaders started
-/// (docs/pc-native-memory.md section 21). Two holders: dense - the whole copy, `Card::staging`, the
-/// bytes `Shadow::data` maps, the stock holder - or sparse, only the 64 KiB pieces the copy's
-/// shaders were ever declared to write (VICTORY_PRE_STATE=sparse, docs section 45). One holder at a
-/// time; a copy with neither has no CPU side yet (the no-mirror class before its first declaration).
+/// (docs/pc-native-memory.md section 21). Two holders: dense - the whole copy in the lazy H4
+/// fallback's storage (`Card::dense_side`; `Shadow::data` has no pointer for a carded copy) - or
+/// sparse, only the 64 KiB pieces the copy's shaders were ever declared to write (the shipping
+/// holder, docs section 45). One holder at a time; a copy with neither has no pre-state yet (a copy
+/// in the card's memory before its first declared shader write, or one that never declares).
 struct PreState {
     /// The dense reference: `len` bytes of ours; null while a copy has no dense side.
     dense: std::sync::atomic::AtomicPtr<u8>,
@@ -1066,20 +1321,14 @@ impl PreState {
         }
     }
 
-    /// A copy with no CPU side yet: `len` bytes of which none are there until
-    /// [`PreState::set`] publishes them (the no-mirror class's promotion).
-    fn none(len: u64) -> PreState {
-        PreState::dense(std::ptr::null_mut(), len)
-    }
-
     /// The dense storage's first byte: the whole copy's reference; null while there is none or
     /// while the sparse holder is the one.
     fn base(&self) -> *mut u8 {
         self.dense.load(Ordering::Acquire)
     }
 
-    /// Whether the dense holder has a store (a promoted class copy's mirror, or any two-sided
-    /// copy's CPU side).
+    /// Whether the dense holder has a store (a promoted copy's lazy H4 fallback, or a two-sided
+    /// by-address arena's CPU side).
     fn has_dense(&self) -> bool {
         !self.base().is_null()
     }
@@ -1102,12 +1351,38 @@ impl PreState {
         self.base().is_null() && self.sparse.get().is_some()
     }
 
+    /// The race witness's generation of the sparse piece holding offset `at` ([`Sparse::stamp_of`]):
+    /// None for a dense holder, which has no pieces to stamp - so the witness's counters only fire
+    /// for the sparse holder - or for a piece that was never stamped.
+    fn stamp_of(&self, at: usize) -> Option<u64> {
+        if !self.base().is_null() {
+            return None;
+        }
+        self.sparse.get().and_then(|sparse| sparse.stamp_of(at))
+    }
+
+    /// Stamps the sparse pieces holding `[at, at + n)` with a fresh generation of `writer`'s
+    /// ([`Sparse::stamp`]): None for a dense holder.
+    fn stamp(&self, at: usize, n: usize, writer: u64) -> Option<u64> {
+        if !self.base().is_null() {
+            return None;
+        }
+        self.sparse.get().map(|sparse| sparse.stamp(at, n, writer))
+    }
+
     /// The sparse holder's existing piece spans (copy offsets), for the up-copy check's sparse
-    /// adapter (design section 78). None for a copy without a sparse holder.
+    /// adapter (design section 78). None for a copy whose holder is the dense fallback: its
+    /// bytes are the whole copy and the adapter reads them through [`PreState::bytes`].
     fn sparse_pieces(&self) -> Option<Vec<(usize, usize)>> {
+        if self.has_dense() {
+            return None;
+        }
         self.sparse.get().map(|sparse| sparse.spans())
     }
     /// Publishes the dense store a promoted copy was given: its bytes are in place before this.
+    /// (Only the tests install a dense holder directly since S4.2; the runtime path is
+    /// [`Shadow::dense_fallback`], through `demote_to_dense`.)
+    #[cfg(test)]
     fn set(&self, dense: *mut u8) {
         self.dense.store(dense, Ordering::Release);
     }
@@ -1132,28 +1407,26 @@ impl PreState {
         }
     }
 
-    /// Copies `[at, at + n)` from `src` into the reference: the dense holder's own bytes, or the
-    /// sparse holder's pieces that exist (a range no write declared keeps no piece). Returns the
-    /// bytes copied.
-    fn fill(&self, src: *const u8, at: usize, n: usize) -> usize {
+    /// Fills the holder's bytes of `[at, at + n)` from title memory (the refresh, design section
+    /// 71): the sparse holder's existing pieces, or the dense fallback's whole copy. The bytes a
+    /// send is about to read from title memory are exactly what the merge must compare the card's
+    /// bytes against, so both holders take the refresh the same way.
+    /// `title` points at the copy's byte 0 of offset `at`'s title memory (`at` bytes before it is
+    /// `title - at`); the caller has it as the refresh's own address.
+    fn fill_from_title(&self, title: *const u8, at: usize, n: usize) -> usize {
+        if n == 0 {
+            return 0;
+        }
         let dense = self.base();
         if !dense.is_null() {
-            // SAFETY: inside the dense reference (the copy's `len` bytes) and the caller's source.
-            unsafe { std::ptr::copy_nonoverlapping(src, dense.add(at), n) };
+            // SAFETY: inside the dense reference (the copy's `len` bytes) and title memory is read
+            // fault-safe, as the refresh reads it.
+            unsafe { crate::host::copy_mapped(dense.add(at), title, n, false) };
             return n;
         }
         match self.sparse.get() {
-            Some(sparse) if n > 0 => sparse.fill(src, at, n),
-            _ => 0,
-        }
-    }
-
-    /// Fills the sparse holder's existing pieces of `[at, at + n)` from title memory (the refresh,
-    /// design section 71). Nothing for a dense holder (the refresh copies into it directly).
-    fn fill_from_title(&self, at: usize, n: usize) -> usize {
-        match self.sparse.get() {
-            Some(sparse) if n > 0 => sparse.fill_from_title(at, n),
-            _ => 0,
+            Some(sparse) => sparse.fill_from_title(at, n),
+            None => 0,
         }
     }
     /// Gives the dense holder back to a copy whose sparse pieces could not be made: the sparse
@@ -1227,11 +1500,13 @@ impl PreState {
 /// What a copy in the card's memory ([`cards`]) has beside the buffer
 /// shaders see.
 struct Card {
-    /// The CPU mirror, once the copy has one: the storage `Shadow::data` points into, into which
-    /// title memory is copied as into any copy and whose changes go to the card's side before the
-    /// next submission. Empty while the copy is in the no-mirror class and no shader write has been
-    /// declared yet (`VICTORY_NO_MIRROR`); the first declaration fills it ([Shadow::promote]).
-    staging: std::sync::OnceLock<CardCpu>,
+    /// The lazy dense H4 fallback's storage: a promoted copy's whole CPU side, allocated at its
+    /// first declared shader write when its sparse pre-state pieces could not be made (never eagerly
+    /// with the copy), and also the two-sided by-address arena's own CPU side while
+    /// `VICTORY_ARENA_ONE=0` keeps that path. Those are the only two uses: [`Shadow::data`] has no
+    /// pointer for a carded copy, and every other copy's pre-state is the sparse holder, or nothing
+    /// before its first declaration.
+    dense_side: std::sync::OnceLock<CardCpu>,
     /// What the card's side held when the submission's shaders started, as
     /// a hash of each 64 KiB piece ([`card_hash_bytes`]: 16 bytes a piece,
     /// not the bytes themselves), in the card's memory too, with its cached
@@ -1289,9 +1564,10 @@ enum Arena {
 ///
 /// With the switch, a title buffer of [`card_limits`]' size or more has two
 /// sides. Shaders see `Shadow::buffer`, in the card's memory. The CPU's
-/// side (`Card::staging`, what `Shadow::data` maps) takes title memory as
-/// before, and the ranges that changed in it are copied to the card's side
-/// before each submission (`Host::card_before`). What shaders wrote is
+/// side (the copy's pre-state: the sparse holder, or the lazy dense fallback's
+/// `Card::dense_side`) takes title memory as before, and the ranges that changed
+/// in it are copied to the card's side before each submission
+/// (`Host::card_before`). What shaders wrote is
 /// found on the card: after the submission's lists a compute pass of ours
 /// compares each declared range, by 64 KiB piece, with the card side's
 /// bytes from before (`Card::before`), and only the pieces that differ are
@@ -1405,9 +1681,6 @@ fn card_limits() -> (u64, u64) {
         {
             min_bytes = kib << 10;
         }
-        if card_all() {
-            min_bytes = 0;
-        }
         tracing::info!(
             vram_budget_mb = vram_budget.map(|b| b >> 20),
             card_buffers_min_kb = min_bytes >> 10,
@@ -1491,11 +1764,11 @@ static TOUCHED: Mutex<Vec<std::sync::Weak<Shadow>>> = Mutex::new(Vec::new());
 /// doubled since that was last done.
 /// A one-line description of what the copy is, for the up-copy check's history instrument (design
 /// section 84): span, card size, whether shaders were declared to write it, whether only changed
-/// stores go up, whether its sends read title memory, and whether it is in the no-mirror class.
+/// stores go up, whether its sends read title memory, and whether it has no pre-state yet.
 pub(crate) fn upcheck_info(shadow: &Shadow) -> String {
     let card = shadow.card.as_ref().map_or(0, |c| c.size);
     format!(
-        "{:#x}+{:#x} id={} buffer={:?} card={card} class={:?} written={} changes_only={} title_sends={} no_mirror={}",
+        "{:#x}+{:#x} id={} buffer={:?} card={card} class={:?} written={} changes_only={} title_sends={} no_pre_state={}",
         shadow.start,
         shadow.len,
         shadow.id,
@@ -1504,7 +1777,7 @@ pub(crate) fn upcheck_info(shadow: &Shadow) -> String {
         shadow.written(),
         shadow.changes_only.load(Ordering::Relaxed),
         shadow.title_sends(),
-        shadow.class_no_mirror,
+        shadow.pre_state.is_none(),
     )
 }
 /// Whether `shadow` is the one copy the per-copy event log traces (design section 86):
@@ -1744,32 +2017,7 @@ pub(crate) fn card_hash_bytes(size: u64) -> u64 {
 /// [`card_limits`] and below 1 GiB (the compare counts in 32 bits), and the
 /// host has what it takes (`Host::card_ready`).
 fn card_for(size: u64) -> Option<ID3D12Resource> {
-    let there = card_room_for(size);
-    if there.is_some() || !card_all() || size >= 1 << 30 {
-        return there;
-    }
-    // Two sides all the same, the card's in the PC's memory.
-    let host = host()?;
-    if !cards() || !host.card_ready() {
-        return None;
-    }
-    let (buffer, _) = host.shared_buffer(size)?;
-    CARD_BYTES[0].fetch_add(size, Ordering::Relaxed);
-    Some(buffer)
-}
-
-/// Whether every title buffer's copy has two sides, however small
-/// (`VICTORY_CARD_ALL=1`; off by default).
-///
-/// A copy with one side, in the PC's memory, is what the card reads while
-/// our refreshes write it: a submission that is prepared changes it under
-/// the ones in the air ahead of it. The title's CPU does not write what they
-/// still read, but its own buffer copies are done by us at preparing
-/// (`crate::host::send` has the order of those right for copies with two
-/// sides), and so are the bytes put in beside shaders' writes.
-fn card_all() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("VICTORY_CARD_ALL").is_some_and(|v| v == "1"))
+    card_room_for(size)
 }
 
 fn card_copy_size_allowed(size: u64, least: u64) -> bool {
@@ -1786,7 +2034,7 @@ fn reserve_card_copy_bytes(bytes: &AtomicU64, size: u64, most: u64) -> bool {
 
 /// Whether a title buffer's copy of `size` bytes is to have a device-local side, before one is
 /// allocated ([`card_room_for`]): exactly the checks `card_for` makes, without allocating. `Err`
-/// is why not: the copy then stays in system memory (or gets `VICTORY_CARD_ALL`'s second side),
+/// is why not: the copy then stays in system memory, its one buffer the PC's shared memory,
 /// counted in [`crate::residency`].
 fn card_admission(size: u64) -> Result<(), crate::residency::Fallback> {
     use crate::residency::Fallback;
@@ -2042,21 +2290,10 @@ fn take_under(counter: &AtomicU64, len: u64, most: u64) -> bool {
 }
 
 /// A buffer in the card's memory for a window of `size` bytes, if it is to
-/// be there ([`window_card_most`]).
+/// be there ([`window_card_most`]): the copy's only host side then, the CPU's
+/// side being its pre-state, made at its first declared shader write.
 fn window_card_for(size: u64) -> Option<ID3D12Resource> {
-    let there = window_room_for(size);
-    if there.is_some() || !windows_own() || !cards() {
-        return there;
-    }
-    // Two sides all the same, the card's in the PC's memory.
-    let host = host()?;
-    if !host.card_ready() {
-        return None;
-    }
-    // The second side is system memory: it is counted in the placement ledger, not against
-    // the windows' device-local budget.
-    let (buffer, _) = host.shared_buffer(size)?;
-    Some(buffer)
+    window_room_for(size)
 }
 
 /// The most bytes of windows outside buffers that lie in the card's memory
@@ -2119,15 +2356,6 @@ fn window_mapped_for(size: u64) -> Option<(ID3D12Resource, *mut u8)> {
     made
 }
 
-/// Whether windows outside buffers have two sides too, so that submissions
-/// in the air read the bytes they were prepared with (`VICTORY_WINDOWS_OWN=1`;
-/// off by default: it takes the windows' bytes again, 3.3 GB in capture
-/// replay2, and what changes in them under submissions in the air is what the
-/// title's CPU writes, which it does not while they read it).
-fn windows_own() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("VICTORY_WINDOWS_OWN").is_some_and(|v| v == "1"))
-}
 
 /// [`window_card_for`] in the card's own memory.
 fn window_room_for(size: u64) -> Option<ID3D12Resource> {
@@ -2171,145 +2399,11 @@ fn window_room_for(size: u64) -> Option<ID3D12Resource> {
 
 pub(crate) type DirtyRanges = Arc<Vec<(usize, usize)>>;
 
-/// Windows get their side in the card's own memory ([`window_room_for`])
-/// only once asked for in this many frames after the one they were made in,
-/// those asked for in the most frames first (`VICTORY_CARD_WINDOWS_LATE`;
-/// "1" is 2 frames, another number that many; unset or 0, when made, as
-/// before). Made with the window, the room went to whichever came first,
-/// and many windows are read in one frame only.
-fn card_late() -> u32 {
-    static FRAMES: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
-    *FRAMES.get_or_init(|| {
-        match std::env::var("VICTORY_CARD_WINDOWS_LATE").ok().and_then(|v| v.trim().parse::<u32>().ok()) {
-            Some(1) => 2,
-            Some(frames) => frames,
-            None => 0,
-        }
-    })
-}
-
-/// Most windows [`card_late_windows`] moves at one submission: each is a
-/// buffer made on the card, and its window copied again and sent up whole.
-const LATE_AT_ONCE: usize = 8;
-
-/// Gives the windows due ([`card_late`]) their side on the card. The window
-/// becomes a new copy whose CPU's side is the old copy's buffer, with the
-/// same bytes: slots made earlier still show that buffer, and as the new
-/// copy is brought up to date there they read what they read before, over
-/// the bus. Slots made after, root views and the copy's own refreshes take
-/// the new copy and its card side.
-///
-/// Only windows that only the table holds (no list, no pass), that were
-/// asked for in the last frame, that shaders never wrote, and with no side
-/// of their own. The buffers are made with no lock held; a window handed
-/// out in the meantime stays as it is. Called by [`let_go_idle`].
-fn card_late_windows() {
-    let late = card_late();
-    if late == 0 || !cards() || WINDOW_CARD_BYTES.load(Ordering::Relaxed) >= window_card_most() {
-        return;
-    }
-    let frame = crate::host::moment() >> 32;
-    let mut due: Vec<((u64, u64), Arc<Shadow>)> = {
-        let map = LOOSE.read().unwrap_or_else(|e| e.into_inner());
-        map.iter()
-            .filter(|(_, s)| {
-                s.window
-                    && s.card.is_none()
-                    && s.place.is_none()
-                    && !s.mapped
-                    && !s.written.load(Ordering::Relaxed)
-                    && s.frames.load(Ordering::Relaxed) >= late
-                    && frame.saturating_sub(s.used.load(Ordering::Relaxed) >> 32) <= 1
-                    && Arc::strong_count(s) == 1
-            })
-            .map(|(key, s)| (*key, s.clone()))
-            .collect()
-    };
-    if due.is_empty() {
-        return;
-    }
-    due.sort_unstable_by_key(|(_, s)| std::cmp::Reverse(s.frames.load(Ordering::Relaxed)));
-    due.truncate(LATE_AT_ONCE);
-    let mut made = Vec::new();
-    for (key, old) in due {
-        let Some(on_card) = window_room_for(old.len) else {
-            #[cfg(feature = "diagnostics")]
-            crate::copystat::add(crate::copystat::C::CardLateRefused, 1);
-            break;
-        };
-        let (start, len) = (old.start, old.len);
-        crate::host::name(&on_card, || format!("title memory {start:#x}+{len:#x} on the card"));
-        // SAFETY: a live buffer.
-        let gpu = unsafe { on_card.GetGPUVirtualAddress() };
-        let mut shadow = Shadow::new(on_card, old.data(), gpu, start, len);
-        shadow.window = true;
-        shadow.card = Some(Card {
-            staging: std::sync::OnceLock::from(CardCpu::Shared(old.buffer.clone(), old.len)),
-            before: std::sync::OnceLock::new(),
-            before_lock: Mutex::new(()),
-            dirty: Mutex::default(),
-            sent: Mutex::default(),
-            touched: Default::default(),
-            me: std::sync::OnceLock::new(),
-            size: len,
-            arena: Arena::No,
-        });
-        for (to, from) in [
-            (&shadow.used, &old.used),
-            (&shadow.asked[0], &old.asked[0]),
-            (&shadow.asked[1], &old.asked[1]),
-            (&shadow.unsized_asks, &old.unsized_asks),
-        ] {
-            to.store(from.load(Ordering::Relaxed), Ordering::Relaxed);
-        }
-        shadow.frames.store(old.frames.load(Ordering::Relaxed), Ordering::Relaxed);
-        made.push((key, old, Arc::new(shadow)));
-    }
-    let mut moved = Vec::new();
-    let mut unused = Vec::new();
-    {
-        let mut map = LOOSE.write().unwrap_or_else(|e| e.into_inner());
-        for (key, old, shadow) in made {
-            // Ours and the table's: nothing took it since.
-            if map.get(&key).is_some_and(|s| Arc::ptr_eq(s, &old)) && Arc::strong_count(&old) == 2 {
-                carded(&shadow);
-                map.insert(key, shadow);
-                moved.push(old);
-            } else {
-                unused.push(shadow);
-            }
-        }
-    }
-    drop(unused);
-    for old in moved {
-        #[cfg(feature = "diagnostics")]
-        {
-            crate::copystat::add(crate::copystat::C::CardLateMoved, 1);
-            crate::copystat::add(crate::copystat::C::CardLateMovedBytes, old.len);
-        }
-        crate::host::retire(old);
-    }
-}
 
 /// Windows turned away from the card's memory since the start, by its budget
 /// or by [`window_card_most`]: copies and bytes.
 static WINDOW_ROOM_REFUSED: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
 
-/// How long a window with a side in the card's memory may be held by no list
-/// and no slot before it is let go, in milliseconds
-/// (`VICTORY_CARD_WINDOWS_IDLE_MS`; 0, the default: as other windows, five
-/// minutes while the PC has RAM free).
-///
-/// Windows get card room in the order draws first ask for them, until a fifth
-/// of the card's budget is left. Most of the windows on the card can sit
-/// idle for a long time while every window made after them is read over the
-/// bus. One idle this long gives its room back to the next window made.
-fn card_windows_idle_ms() -> u64 {
-    static MS: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
-    *MS.get_or_init(|| {
-        std::env::var("VICTORY_CARD_WINDOWS_IDLE_MS").ok().and_then(|v| v.trim().parse::<u64>().ok()).unwrap_or(0)
-    })
-}
 
 /// What went up, by send: its number, and the offsets, in order and joined
 /// (a refresh sends thousands of runs of a few words).
@@ -2438,7 +2532,7 @@ pub(crate) fn stale_pages(most: usize, say: &mut dyn FnMut(&Shadow, usize, usize
             break;
         }
         // (A copy with no CPU side yet has nothing here to compare: its sends read title memory.)
-        if shadow.no_mirror() {
+        if shadow.has_no_pre_state() {
             continue;
         }
         let (start, end) = (shadow.start as usize, (shadow.start + shadow.len) as usize);
@@ -2459,8 +2553,8 @@ pub(crate) fn stale_pages(most: usize, say: &mut dyn FnMut(&Shadow, usize, usize
                 continue;
             }
             // The CPU side's bytes of this page: the dense holder's, or - of a sparse holder - only
-            // what a piece holds (design section 126). A copy in the no-mirror class with a sparse
-            // holder has no base pointer at all: taking one here was the r115/r117 crash.
+            // what a piece holds (design section 126). A carded copy has no dense base pointer at
+            // all (its reference is the sparse holder): taking one here was the r115/r117 crash.
             let Some(held) = shadow.pre_state_bytes(lo - start, hi - lo) else {
                 continue;
             };
@@ -4944,25 +5038,293 @@ fn changed_runs(now: &[u8], was: &[u8]) -> Vec<(usize, usize)> {
 /// The kernel's page.
 const KERNEL_PAGE: usize = 4096;
 
-/// Whether a refresh looks if what counts as written is only what a landing
-/// put there, and then sends nothing of it up (`VICTORY_LAND_ECHO=0`: it copies
-/// and sends it, as before).
+
+/// The sparse holder's fallback counts, since the start, printed by the memory line's switch
+/// (`VICTORY_SPARSE_ECHO_STATS=1`; unset, nothing is printed). History: the name comes from the
+/// landing echo, which belonged to the dense mirror path and was deleted with it in stage S4.2;
+/// stage S4.3 removed its dead slots, and the S4.3 residual cleanup removed the dead writer half
+/// and the two figures that counted refreshes for it. The figures still produced, in this order:
 ///
-/// What shaders wrote comes down, goes into title memory and into the CPU's
-/// side of the copy alike. In memory the kernel watches that is a write like
-/// any other (it cannot be told as the guards' blocks can, `crate::land`), and
-/// the next refresh of it copied the pages and sent them up again: in the dorm
-/// 14.4 MB a frame of one copy of 90 MB whose 263 pieces were all fetched and
-/// all sent, 28 of 72 MB over the bus in all (run submit-2). Only pages a
-/// landing was noted in are compared, 4 KiB at a time: a page that is not the
-/// same goes up whole, as before, and so does every other.
-fn land_echo() -> bool {
-    crate::toggled!("VICTORY_LAND_ECHO")
+/// 0. declaration fills ([`Shadow::ensure_declared`]) that began while another thread held the
+///    copy's `merging` lock (its try_write probe found it taken: a landing as reader, or a merge
+///    under writes as writer);
+/// 1. merges ([`Shadow::card_merge`], [`Shadow::card_merge_relay`]) that ran while such a fill was
+///    in progress on any thread - the sparse holder's unsynchronized pair;
+/// 2. private pre-state pieces made ([`PrePiece`] with `private`: no arena view, the arena
+///    refused the piece) - counted so a run says how much of the holder is not file-backed.
+///
+/// They cost atomics only, they change neither what a refresh nor what a merge does, and nothing
+/// prints them without the switch.
+static SPARSE_ECHO: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
+
+/// How many declaration fills ([`Shadow::ensure_declared`]) run now, on any thread: the sparse fill
+/// writes the holder's pieces outside the copy's `merging` lock, so a merge that reads them
+/// meanwhile is the unsynchronized pair [`SPARSE_ECHO`] counts. An atomic depth, not a lock: the
+/// count changes neither what a fill nor what a merge does.
+static DECLARING: AtomicUsize = AtomicUsize::new(0);
+
+/// One declaration fill, counted in [`DECLARING`] until it returns (early returns included).
+struct Declaring(());
+
+impl Declaring {
+    fn begin() -> Declaring {
+        DECLARING.fetch_add(1, Ordering::Relaxed);
+        Declaring(())
+    }
 }
 
-/// Since the last frame-rate line: bytes found to be a landing's alone, and
-/// bytes a landing was noted in that were the title's too.
-pub(crate) static ECHO: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+impl Drop for Declaring {
+    fn drop(&mut self) {
+        DECLARING.fetch_sub(1, Ordering::Relaxed);
+    }
+}
+
+/// [`SPARSE_ECHO`], taken.
+fn sparse_echo_stats() -> [u64; 3] {
+    [0, 1, 2].map(|i| SPARSE_ECHO[i].load(Ordering::Relaxed))
+}
+
+/// Whether [`SPARSE_ECHO`]'s figures go on the memory line (`VICTORY_SPARSE_ECHO_STATS=1`; unset,
+/// the line is the default run's and nothing is printed).
+fn sparse_echo_stats_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| crate::switch::on("VICTORY_SPARSE_ECHO_STATS"))
+}
+
+/// The sparse holder's race witness, since the start (`VICTORY_SPARSE_RACE_CHECK=1`; the next stage
+/// of design section 150: byte-level witnesses and samples of the holder's unsynchronized pieces,
+/// where [`SPARSE_ECHO`] counts only the pairs), in this order:
+///
+/// 0. GEN_CHANGED_DECL: a declaration-side write ([`Shadow::ensure_declared`]'s fill,
+///    [`Shadow::placed_copy`]'s write) whose piece generation changed under the write - another
+///    writer stamped the piece meanwhile;
+/// 1. GEN_CHANGED_MERGE: a merge or landing ([`Shadow::card_merge`], [`Shadow::card_merge_relay`],
+///    [`Shadow::land_card`], [`Shadow::merge_under_writes`]) whose piece generation changed while it
+///    read, merged or landed the piece;
+/// 2. GEN_CHANGED_REFRESH: a refresh ([`Sparse::fill_from_title`] through [`Shadow::copy`]) whose
+///    piece generation changed across its copy of title memory;
+/// 3. (retired: GEN_CHANGED_ECHO was the landing echo's stamp site, deleted with the echo in
+///    stage S4.2; stage S4.3 removed the constant and leaves the index unused);
+/// 4. FILL_UNDER_CARD_MERGE: a declaration fill ([`Shadow::ensure_declared`]) that began while a
+///    merge held the copy's [`Shadow::ref_writing`]. [`Shadow::card_merge`] and
+///    [`Shadow::card_merge_relay`] take no `merging` lock, so a fill under one of them is a pair
+///    that lock cannot exclude; the figure counts the `promote` path's locked fill too, since a card
+///    merge is outside that lock either way;
+/// 5. FILL_INTO_PENDING_RANGE: a declaration fill into a range the copy's `pending` holds while
+///    [`ranges_held_before`] named no earlier flight for it: the case that set's union would miss,
+///    and the fill that replaces a flight-in-the-air's merge reference with title bytes;
+/// 6. PIECE_GONE: a reader that found no piece where its stamp read before the access said one was
+///    ([`PreState::demote_to_dense`]'s [`Sparse::clear`], or the copy going, freed it under the
+///    reader);
+/// 7. DECL_FILL_AFTER_NEW_DECL: a declaration fill that wrote a piece a newer declaration had
+///    already filled since this fill began (a `W_DECL` stamp with a higher sequence), so the newer
+///    declaration's bytes were replaced by this one's title bytes.
+///
+/// The witness is measurement only: it adds no lock to [`Shadow::ensure_declared`] or to a merge,
+/// changes neither what a fill nor what a merge does, and none of it is written or read without the
+/// switch (with the switch off not even the pieces' stamps are stored).
+static SPARSE_RACE: [AtomicU64; 8] = [const { AtomicU64::new(0) }; 8];
+
+/// The counter indices of [`SPARSE_RACE`].
+const RACE_GEN_CHANGED_DECL: usize = 0;
+const RACE_GEN_CHANGED_MERGE: usize = 1;
+const RACE_GEN_CHANGED_REFRESH: usize = 2;
+const RACE_FILL_UNDER_CARD_MERGE: usize = 4;
+const RACE_FILL_INTO_PENDING_RANGE: usize = 5;
+const RACE_PIECE_GONE: usize = 6;
+const RACE_DECL_FILL_AFTER_NEW_DECL: usize = 7;
+
+/// Whether the race witness is taken (`VICTORY_SPARSE_RACE_CHECK=1`; off by default: the stamps,
+/// the before/after reads and the per-copy `ref_writing` count all cost atomics, and the reads
+/// take the pieces' mutex - the default run takes none of it).
+fn sparse_race_check() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    #[cfg(test)]
+    if RACE_CHECK_FOR_TEST.load(Ordering::Relaxed) {
+        return true;
+    }
+    *ON.get_or_init(|| crate::asked_for!("VICTORY_SPARSE_RACE_CHECK"))
+}
+
+/// A test takes the witness without an environment (the switch is read once); the tests take deltas
+/// under one mutex, so another test's figures cannot pass a test that takes none.
+#[cfg(test)]
+static RACE_CHECK_FOR_TEST: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+#[cfg(test)]
+pub(crate) fn sparse_race_check_for_test(on: bool) {
+    RACE_CHECK_FOR_TEST.store(on, Ordering::Relaxed);
+}
+
+/// The samples kept: the first [`RACE_SAMPLES_MAX`] witnesses (the first ones are what a failing
+/// run is read for).
+static RACE_SAMPLES: Mutex<Vec<RaceSample>> = Mutex::new(Vec::new());
+const RACE_SAMPLES_MAX: usize = 8;
+
+/// One race witness sample: which copy and which piece bytes, the generation the site read before
+/// and after its own access, and the site's name.
+#[derive(Clone, Copy)]
+struct RaceSample {
+    /// The copy's id ([`Shadow::id`]).
+    copy: u64,
+    /// The copy's title address of offset 0.
+    start: u64,
+    /// The copy offset the witness used.
+    at: u64,
+    /// The bytes the witness's access covered.
+    len: u64,
+    /// The generation before (0: no stamped piece then).
+    before: u64,
+    /// The generation after (0: no piece any more).
+    after: u64,
+    /// The site's name.
+    path: &'static str,
+}
+
+/// One witness: counts `slot`, says it once, and keeps the first samples.
+fn race_seen(slot: usize, shadow: &Shadow, at: usize, len: usize, before: Option<u64>, after: Option<u64>, path: &'static str) {
+    SPARSE_RACE[slot].fetch_add(1, Ordering::Relaxed);
+    if !RACE_WARNED[slot].swap(true, Ordering::Relaxed) {
+        tracing::warn!(
+            copy = shadow.id,
+            start = shadow.start,
+            at,
+            len,
+            before = before.unwrap_or(0),
+            after = after.unwrap_or(0),
+            path,
+            "the sparse pre-state's race witness fired"
+        );
+    }
+    let mut samples = RACE_SAMPLES.lock().unwrap_or_else(|e| e.into_inner());
+    if samples.len() < RACE_SAMPLES_MAX {
+        samples.push(RaceSample {
+            copy: shadow.id,
+            start: shadow.start,
+            at: at as u64,
+            len: len as u64,
+            before: before.unwrap_or(0),
+            after: after.unwrap_or(0),
+            path,
+        });
+    }
+}
+
+/// One witness said once per counter.
+static RACE_WARNED: [std::sync::atomic::AtomicBool; 8] = [const { std::sync::atomic::AtomicBool::new(false) }; 8];
+
+/// A test zeroes the witness's figures and samples (the tests take deltas; the line's all-zero form
+/// is a test too).
+#[cfg(test)]
+pub(crate) fn sparse_race_reset_for_test() {
+    for slot in &SPARSE_RACE {
+        slot.store(0, Ordering::Relaxed);
+    }
+    RACE_SAMPLES.lock().unwrap_or_else(|e| e.into_inner()).clear();
+}
+
+/// [`SPARSE_RACE`], taken.
+fn sparse_race_stats() -> [u64; 8] {
+    [0, 1, 2, 3, 4, 5, 6, 7].map(|i| SPARSE_RACE[i].load(Ordering::Relaxed))
+}
+
+/// The race witness's line. Printed even with every figure at zero, so a run's report says the
+/// witness was armed (`VICTORY_SPARSE_RACE_CHECK=1`); appended to [`pre_state_line`], so it appears on
+/// the periodic memory line and on "at the removal, the layer's memory" alike.
+pub(crate) fn sparse_race_line() -> String {
+    let r = sparse_race_stats();
+    format!(
+        "; sparse race witness (VICTORY_SPARSE_RACE_CHECK): {} declaration-write stamp changes, {} merge/landing stamp changes, {} refresh stamp changes, {} declaration fills under a merge write, {} fills into a pending range no earlier flight held, {} pieces gone under a reader, {} declaration fills after a newer declaration",
+        r[0], r[1], r[2], r[4], r[5], r[6], r[7]
+    )
+}
+
+/// The witness's line with the samples kept, for a removal report: the figures say a race happened,
+/// the samples say which copy, range, generations and writer paths.
+#[allow(dead_code)] // (the removal report, host.rs, asks it for a run with the switch on; the tests read it)
+pub(crate) fn sparse_race_report() -> String {
+    let mut out = sparse_race_line();
+    let samples = RACE_SAMPLES.lock().unwrap_or_else(|e| e.into_inner());
+    if samples.is_empty() {
+        return out;
+    }
+    out.push_str("; samples [copy, copy start, offset, len, stamp before, stamp after, path]:");
+    for s in samples.iter() {
+        out.push_str(&format!(" [{}, {:#x}, {:#x}, {}, {}, {}, {}]", s.copy, s.start, s.at, s.len, s.before, s.after, s.path));
+    }
+    out
+}
+
+/// A merge's hold on [`Shadow::ref_writing`]: a declaration fill reads the count to see a merge that
+/// writes the holder's pieces (a card merge takes no `merging` lock).
+struct RefWriting<'a>(&'a AtomicU32);
+
+impl<'a> RefWriting<'a> {
+    fn begin(count: &'a AtomicU32) -> RefWriting<'a> {
+        count.fetch_add(1, Ordering::Relaxed);
+        RefWriting(count)
+    }
+}
+
+impl Drop for RefWriting<'_> {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::Relaxed);
+    }
+}
+
+/// A merge's watch on one piece's generation: reads the stamp before, and on
+/// [`RaceWatch::finish`] (or drop, for an early return) reads it again and counts `slot` when it
+/// changed. The site's own stamp of the piece comes after `finish`, so a writer never counts itself.
+struct RaceWatch<'a> {
+    shadow: &'a Shadow,
+    slot: usize,
+    at: usize,
+    len: usize,
+    before: Option<u64>,
+    path: &'static str,
+    armed: bool,
+}
+
+impl<'a> RaceWatch<'a> {
+    fn new(shadow: &'a Shadow, slot: usize, at: usize, len: usize, path: &'static str) -> RaceWatch<'a> {
+        let armed = sparse_race_check();
+        let before = if armed { shadow.pre_state.stamp_of(at) } else { None };
+        RaceWatch { shadow, slot, at, len, before, path, armed }
+    }
+
+    /// The generation read before the access (None: no stamped piece then).
+    fn before(&self) -> Option<u64> {
+        self.before
+    }
+
+    /// Stops watching without counting (the caller counts a piece that is gone itself, or is about
+    /// to stamp the piece after its own write).
+    fn disarm(mut self) {
+        self.armed = false;
+    }
+
+    /// Reads the stamp again, counts a change, and stops watching: the caller's own stamp follows.
+    fn finish(mut self) {
+        self.check();
+        self.armed = false;
+    }
+
+    fn check(&mut self) {
+        if !self.armed {
+            return;
+        }
+        let after = self.shadow.pre_state.stamp_of(self.at);
+        if after != self.before {
+            race_seen(self.slot, self.shadow, self.at, self.len, self.before, after, self.path);
+        }
+    }
+}
+
+impl Drop for RaceWatch<'_> {
+    fn drop(&mut self) {
+        self.check();
+    }
+}
 
 /// Title memory the title asked for write-combined (the console's 0x400
 /// protection bit), as `[start, end)` ([`title_memory_write_combined`]).
@@ -5221,8 +5583,10 @@ fn writable_subranges(start: u64, len: u64) -> Option<Vec<(u64, u64)>> {
 /// - A page the CPU writes goes up whole from title memory (as before) and
 ///   so takes back what shaders wrote in the same 4 KiB page since: mixed
 ///   pages lose the shaders' bytes (with the write-back they were in title
-///   memory). Not the dwords alone (`send_changed`): the title writing a
-///   value it wrote before (a counter set to 0 again) would not go up.
+///   memory). Not the dwords alone (the `send_changed` dwords-only path was
+///   deleted with the dense mirror in stage S4.2; history: there the title
+///   writing a value it wrote before - a counter set to 0 again - would not
+///   go up).
 /// - Another host copy of the same bytes (a texture placed there) does not
 ///   see what shaders wrote through title memory.
 fn wc_no_back() -> bool {
@@ -5310,45 +5674,7 @@ fn wc_mapped_for(size: u64) -> Option<(ID3D12Resource, *mut u8)> {
     made
 }
 
-/// Whether a refresh of a copy in the card's memory takes, and sends up,
-/// the dwords that title memory changed and no others
-/// (`VICTORY_SEND_CHANGED=1`; off: the 64 KiB pages written since it last
-/// took them, whole). Off since run tile1-0: the room lost its indirect light
-/// and geometry exploded; run bis1-0, the same but for this, was right.
-///
-/// A page that counts as written is mostly not the title's doing, or not all
-/// of it: a word the title wrote, and around it what shaders wrote and the
-/// title never touched; or only what the relay put into title memory, which
-/// the card and the CPU's side hold already ([`Shadow::card_merge_relay`]).
-/// Sent up whole, such a page goes over whatever the card holds there that
-/// did not come back yet, or never will (a write through a view nobody
-/// declared): what stood on the card, newer, was gone.
-///
-/// What it rests on: the CPU's side is what the card's side was last known
-/// to hold, for every range no shader may be writing (no refresh touches
-/// the others). So a dword goes up only if title memory holds another value
-/// of it than the CPU's side, which then holds it too; title memory is read
-/// once, what is compared is what is stored and sent. Dwords, not bytes:
-/// no shader writes less, and the title's bytes beside a changed one in its
-/// dword are those the CPU's side holds.
-///
-/// A page never taken goes up whole as long as no shader's write was ever
-/// declared for the copy. After that it is compared as any other: the CPU's
-/// side and the card's began as zeros, both.
-///
-/// What it cannot know: that the title wrote a value over the same value.
-/// Where a shader wrote in between, through a view nobody declared, the
-/// shader's stays.
-fn send_changed() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| {
-        #[cfg(feature = "diagnostics")]
-        if crate::copystat::mode() != 0 {
-            return false;
-        }
-        std::env::var_os("VICTORY_SEND_CHANGED").is_some_and(|v| v != "0")
-    })
-}
+
 
 /// How much of title memory a refresh reads a call (`VICTORY_READ_CHUNK_KB`; 64 KiB by
 /// default; 4 = a page a time, as before). One `copy_mapped` is one `ReadProcessMemory`
@@ -5375,13 +5701,14 @@ pub(crate) fn read_chunk_kb() -> usize {
 /// Title reads by call site, since the last frame line (`VICTORY_READ_STAT=1`): calls and
 /// bytes. The refresh, the landings and the merges each read title memory their own way; this
 /// is where the 75,000-235,000 reads a frame are attributed.
-pub(crate) static READ_SITES: [[std::sync::atomic::AtomicU64; 2]; 9] =
-    [const { [const { std::sync::atomic::AtomicU64::new(0) }; 2] }; 9];
+pub(crate) static READ_SITES: [[std::sync::atomic::AtomicU64; 2]; 8] =
+    [const { [const { std::sync::atomic::AtomicU64::new(0) }; 2] }; 8];
 
-/// [`READ_SITES`]'s sites, in the frame line's order.
-pub(crate) const READ_SITE_NAMES: [&str; 9] = [
+/// [`READ_SITES`]'s sites, in the frame line's order. (The landing echo's `landed` site was removed
+/// in stage S4.3 with the echo itself - S4.2 deleted the read path - so the indices below are the
+/// ones left.)
+pub(crate) const READ_SITE_NAMES: [&str; 8] = [
     "refresh",
-    "landed",
     "copy-card",
     "copy-memory",
     "under-writes",
@@ -5391,16 +5718,15 @@ pub(crate) const READ_SITE_NAMES: [&str; 9] = [
     "land-back",
 ];
 pub(crate) const READ_SITE_REFRESH: usize = 0;
-pub(crate) const READ_SITE_LANDED: usize = 1;
-pub(crate) const READ_SITE_COPY: usize = 2;
-pub(crate) const READ_SITE_UNDER: usize = 4;
-pub(crate) const READ_SITE_CARD_MERGE: usize = 5;
-pub(crate) const READ_SITE_RELAY_MERGE: usize = 6;
-pub(crate) const READ_SITE_COPY_BACK: usize = 7;
-pub(crate) const READ_SITE_LAND_BACK: usize = 8;
+pub(crate) const READ_SITE_COPY: usize = 1;
+pub(crate) const READ_SITE_UNDER: usize = 3;
+pub(crate) const READ_SITE_CARD_MERGE: usize = 4;
+pub(crate) const READ_SITE_RELAY_MERGE: usize = 5;
+pub(crate) const READ_SITE_COPY_BACK: usize = 6;
+pub(crate) const READ_SITE_LAND_BACK: usize = 7;
 
 /// [`READ_SITE_COPY`] of a copy outside the card's memory (its CPU side is the only side).
-pub(crate) const READ_SITE_COPY_MEMORY: usize = 3;
+pub(crate) const READ_SITE_COPY_MEMORY: usize = 2;
 
 /// Counts one title read of `len` bytes at `site` (nothing when `VICTORY_READ_STAT` is off).
 pub(crate) fn read_site(site: usize, len: usize) {
@@ -5411,13 +5737,17 @@ pub(crate) fn read_site(site: usize, len: usize) {
 }
 
 /// [`READ_SITES`], taken.
-pub(crate) fn read_site_stats() -> [[u64; 2]; 9] {
+pub(crate) fn read_site_stats() -> [[u64; 2]; 8] {
     std::array::from_fn(|i| [READ_SITES[i][0].swap(0, Ordering::Relaxed), READ_SITES[i][1].swap(0, Ordering::Relaxed)])
 }
 
 /// Since the last frame-rate line, of pages taken into copies in the
-/// card's memory ([`send_changed`]): bytes compared, those of pages that
-/// held the same, bytes to go up, and the runs they are.
+/// card's memory: bytes compared, those of pages that held the same, bytes to
+/// go up, and the runs they are. Written only by the two-sided by-address
+/// arena's refresh/send path (`VICTORY_ARENA_ONE=0`, [`Shadow::take`]); the
+/// shipping one-buffer path sends from title memory and writes none of it, so
+/// the frame line's "pages taken for the card" reads zero there. History: this
+/// counted the deleted `send_changed` pages of the dense mirror.
 static SEND: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
 
 /// [`SEND`], taken.
@@ -5977,12 +6307,17 @@ impl Drop for Shadow {
         if self.mapped_own != 0 {
             MAPPED_READONLY_BYTES.fetch_sub(self.mapped_own, Ordering::Relaxed);
         }
+        if self.arena_one == Arena::OnCard {
+            ARENA_CARD_BYTES.fetch_sub(self.len, Ordering::Relaxed);
+        } else if self.arena_one == Arena::Spilled {
+            ARENA_SPILLED_BYTES.fetch_sub(self.len, Ordering::Relaxed);
+        }
         let unpromoted = self.pre_state.is_none();
         if let Some(card) = &mut self.card {
             if unpromoted {
-                // It never got its CPU side (VICTORY_NO_MIRROR): the class's live bytes go with it.
-                NO_MIRROR_BYTES.fetch_sub(card.size, Ordering::Relaxed);
-                NO_MIRROR_COPIES.fetch_sub(1, Ordering::Relaxed);
+                // It never got its pre-state: the copies-with-no-CPU-side figure goes with it.
+                PRE_STATE_NONE_BYTES.fetch_sub(card.size, Ordering::Relaxed);
+                PRE_STATE_NONE_COPIES.fetch_sub(1, Ordering::Relaxed);
             }
             if card.arena == Arena::OnCard {
                 ARENA_CARD_BYTES.fetch_sub(card.size, Ordering::Relaxed);
@@ -6189,49 +6524,6 @@ fn by_parts(runs: Vec<(usize, usize, bool)>, pages: &[(usize, u64)], parts: &[u1
 }
 
 #[cfg(test)]
-mod landing_tests {
-    use super::{KERNEL_PAGE, Shadow};
-
-    /// A page that only a landing wrote is not sent up again; one the title
-    /// wrote too is, and so is every page no landing was noted in.
-    #[test]
-    fn what_a_landing_wrote_is_not_sent_up_again() {
-        const PAGES: usize = 6;
-        let room = vec![7u8; (PAGES + 1) * KERNEL_PAGE];
-        let title = room.as_ptr() as usize;
-        let title = title.next_multiple_of(KERNEL_PAGE);
-        let mut side = vec![7u8; PAGES * KERNEL_PAGE];
-        let copy = Shadow::unbacked(title as u64, side.as_mut_ptr(), side.len() as u64, true);
-        let write = |page: usize| {
-            // SAFETY: in `room`.
-            unsafe { ((title + page * KERNEL_PAGE + 9) as *mut u8).write_volatile(8) }
-        };
-        let page = |from: usize, to: usize| (title + from * KERNEL_PAGE, title + to * KERNEL_PAGE);
-        copy.note_landing(KERNEL_PAGE, 4 * KERNEL_PAGE);
-        // Page 2: the title's too.
-        write(2);
-        let (from, to) = page(0, 6);
-        copy.take_landed(from, to);
-        let mut dirty = copy.take_dirty();
-        dirty.sort_unstable();
-        let part = |a: usize, b: usize| (a * KERNEL_PAGE, b * KERNEL_PAGE);
-        assert_eq!(super::joined(dirty), [part(0, 1), part(2, 3), part(4, 6)]);
-        assert_eq!(side[2 * KERNEL_PAGE + 9], 8);
-        // Looked at: from here on as any other.
-        let (from, to) = page(1, 2);
-        copy.take_landed(from, to);
-        assert_eq!(copy.take_dirty(), [part(1, 2)]);
-        // In part: looked at again when the rest is.
-        copy.note_landing(3 * KERNEL_PAGE, 3 * KERNEL_PAGE + 1);
-        let (from, to) = page(3, 4);
-        copy.take_landed(from, from + 100);
-        copy.take_landed(from, to);
-        assert_eq!(copy.take_dirty(), []);
-        drop(room);
-    }
-}
-
-#[cfg(test)]
 mod parts_tests {
     use super::{PAGE, by_parts};
 
@@ -6411,23 +6703,17 @@ pub(crate) fn let_go_idle() {
             return;
         }
         let idle_ms = crate::host::ram_idle_ms(crate::host::available_physical_ram());
-        let card_ms = card_windows_idle_ms();
         let idle: Vec<(u64, u64)> = map
             .iter()
             .filter(|(_, s)| {
-                let ms = if card_ms > 0 && s.card.is_some() { idle_ms.min(card_ms) } else { idle_ms };
                 Arc::strong_count(s) == 1
-                    && crate::host::long_ago(s.used.load(Ordering::Relaxed), ms, IDLE_FRAMES)
+                    && crate::host::long_ago(s.used.load(Ordering::Relaxed), idle_ms, IDLE_FRAMES)
                     && crate::host::references(&s.buffer) == 1
-                    // Slots made before a window went to the card late
-                    // show its CPU's side ([`card_late_windows`]).
-                    && s.card.as_ref().is_none_or(|c| c.staging.get().and_then(|cpu| cpu.shared()).is_none_or(|b| crate::host::references(b) == 1))
             })
             .map(|(key, _)| *key)
             .collect();
         idle.into_iter().filter_map(|key| map.remove(&key)).collect()
     };
-    card_late_windows();
     if !gone.is_empty() {
         let (went, bytes) = (gone.len(), gone.iter().map(|s| s.len).sum::<u64>());
         crate::host::trail(|| {
@@ -6525,7 +6811,19 @@ fn same_bytes() {
     }
     copies.retain(|s| s.place.is_none());
     let mapped = copies.iter().filter(|s| s.mapped).count();
-    copies.retain(|s| !s.mapped && !s.data().is_null());
+    // Stage S4.2: a carded copy has no CPU side to read; the reference is the pre-state. Report
+    // them skipped, with their pieces' bytes, instead of implying they are alike.
+    let mut carded_skipped = 0u64;
+    let mut carded_pieces = 0u64;
+    for s in &copies {
+        if s.card.is_some() {
+            carded_skipped += 1;
+            if let Some(pieces) = s.sparse_pieces() {
+                carded_pieces += pieces.iter().map(|&(lo, hi)| (hi - lo) as u64).sum::<u64>();
+            }
+        }
+    }
+    copies.retain(|s| !s.mapped && s.card.is_none() && !s.data().is_null());
 
     // Bytes: looked at, whole copies alike, pieces alike (windows,
     // buffers, card copies), pieces of zeros; then the host buffers'
@@ -6583,6 +6881,7 @@ fn same_bytes() {
     let mb = |v: u64| v >> 20;
     tracing::info!(
         "memory, the same bytes in host copies of title memory (VICTORY_DUP_CENSUS, once, {} ms): {} copies {} MB read, \
+         {carded_skipped} copies in the card's memory not read (their reference is the pre-state: {} MB of declared pieces), \
          {mapped} windows in card memory the CPU maps not read; {alike_copies} copies the same as another whole, {} MB \
          ({} MB windows, {} MB buffers, {} MB card copies); of 64 KiB pieces, the same as another: {} MB in windows, \
          {} MB in buffers, {} MB in copies in the card's memory, and {} MB all zeros ({} MB windows, {} MB buffers, \
@@ -6591,6 +6890,7 @@ fn same_bytes() {
         started.elapsed().as_millis(),
         copies.len(),
         mb(b[0]),
+        mb(carded_pieces),
         mb(b[5]),
         mb(alike_in[0]),
         mb(alike_in[1]),
@@ -6699,6 +6999,11 @@ impl Shadow {
     /// and keeps the copy alive until the list is reset.
     pub(crate) fn refresh(self: &Arc<Self>, list: &HostList, address: u64, len: u64) {
         crate::host::upcheck::note_writer_shadow("refresh", self, format!("{address:#x}+{len:#x}"));
+        // A caller keying a title address against a copy whose span is not that memory (the one-buffer
+        // arena's GPU-VA span, round-152 F1 of `docs/research/s4-residual-audit.md`) used to underflow
+        // here; the window branch that did it now asks for `window_page` instead. Fail loudly if a
+        // future caller mixes them again.
+        debug_assert!(address < self.start + self.len, "refresh at {:#x}+{:#x} past a copy spanning {:#x}+{:#x}", address, len, self.start, self.len);
         let len = len.min(self.start + self.len - address);
         #[cfg(feature = "diagnostics")]
         crate::facewatch::asked(self.face_side(), address, len);
@@ -6762,8 +7067,6 @@ impl Shadow {
         LIVE[0].fetch_add(1, Ordering::Relaxed);
         LIVE[1].fetch_add(len, Ordering::Relaxed);
         Shadow {
-            landings: Mutex::default(),
-            landing: Default::default(),
             width: Default::default(),
             buffer,
             pre_state: PreState::dense(data, len),
@@ -6777,12 +7080,12 @@ impl Shadow {
             watched: AtomicU8::new(0),
             pending: Mutex::default(),
             has_pending: std::sync::atomic::AtomicBool::new(false),
+            ref_writing: AtomicU32::new(0),
             flights: Mutex::default(),
             before: Mutex::default(),
             merging: RwLock::default(),
             kept: Mutex::default(),
             used: AtomicU64::new(crate::host::moment()),
-            frames: Default::default(),
             asked: [AtomicU64::new(u64::MAX), AtomicU64::new(0)],
             unsized_asks: AtomicU64::new(0),
             written: Default::default(),
@@ -6793,6 +7096,7 @@ impl Shadow {
                 NEXT.fetch_add(1, Ordering::Relaxed)
             },
             card: None,
+            arena_one: Arena::No,
             window: false,
             changes_only: Default::default(),
             wc: AtomicU8::new(0),
@@ -6801,7 +7105,6 @@ impl Shadow {
             place: None,
             place_keep: None,
             place_charge: None,
-            class_no_mirror: false,
             fallback: (0, crate::residency::Fallback::ViewCopy),
             before_me: Mutex::default(),
             taken_over: Default::default(),
@@ -7554,13 +7857,27 @@ impl Shadow {
             let over = std::sync::atomic::AtomicBool::new(false);
             let done = UnderSlots((0..stale.len()).map(|_| std::cell::UnsafeCell::new(PageMerge::Unread)).collect());
             let page_of = |i: usize| -> (usize, usize) { ((stale[i] * PAGE).max(a), ((stale[i] + 1) * PAGE).min(e)) };
+            // The race witness is taken once for the range's pages (VICTORY_SPARSE_RACE_CHECK; off
+            // by default, and then the pages below take none of its atomics).
+            let race = sparse_race_check();
             let one = |i: usize| {
                 let (lo, hi) = page_of(i);
                 if lo < hi && !over.load(Ordering::Relaxed) {
+                    // The race witness around this page: the stamp before, again after the merge,
+                    // the merge's own stamp of its write, and the per-copy count a declaration fill
+                    // reads. The lock held above (`merging` alone) is the write lock, but a
+                    // declaration fill takes only a try-probe of it (E6) and does not stay out by it.
+                    let _ref_writing = race.then(|| RefWriting::begin(&self.ref_writing));
+                    let off = lo - self.start as usize;
+                    let watch = RaceWatch::new(self, RACE_GEN_CHANGED_MERGE, off, hi - lo, "merge_under_writes");
                     let held = if carded {
-                        match self.pre_state.ptr(lo - self.start as usize) {
+                        match self.pre_state.ptr(off) {
                             Some(ptr) => ptr,
                             None => {
+                                if watch.before().is_some() {
+                                    race_seen(RACE_PIECE_GONE, self, off, hi - lo, watch.before(), None, "merge_under_writes");
+                                }
+                                watch.disarm();
                                 UNDER_UNREAD.fetch_add(1, Ordering::Relaxed);
                                 note_stale(4);
                                 return;
@@ -7586,6 +7903,16 @@ impl Shadow {
                             PageMerge::Over
                         }
                     };
+                    // The race witness: the stamp after the page's merge and the merge's own stamp
+                    // of the bytes it wrote into the reference.
+                    let wrote = match &outcome {
+                        PageMerge::Merged(runs, _) => !runs.is_empty(),
+                        PageMerge::Unread | PageMerge::Over => false,
+                    };
+                    watch.finish();
+                    if race && wrote {
+                        self.pre_state.stamp(off, hi - lo, W_UNDER);
+                    }
                     // SAFETY: index `i` is written exclusively by this worker.
                     unsafe { done.write(i, outcome) };
                 }
@@ -8006,23 +8333,25 @@ impl Shadow {
         if !*ON.get_or_init(|| std::env::var_os("VICTORY_REFRESH_CHECK").is_some_and(|v| v == "1")) {
             return;
         }
-        // (No CPU side yet: nothing to compare; the copy's sends read title memory.)
-        if self.data().is_null() {
-            return;
-        }
         const SAMPLE: usize = 256;
         // Blocks found differing: how many refreshes in a row.
         static DIFFERING: Mutex<Option<std::collections::HashMap<usize, u32>>> = Mutex::new(None);
         static SAID: AtomicU64 = AtomicU64::new(0);
+        static UNCHECKED: AtomicU64 = AtomicU64::new(0);
         let start = self.start as usize;
         let mut title = [0u8; SAMPLE];
         let mut at = from;
         while at < to {
             let n = SAMPLE.min(to - at);
+            // Stage S4.2: a carded copy is checked where its reference holds the block - the
+            // sparse pieces the merge trusts, or the dense fallback. A block the holder has no
+            // bytes for is not checked (the copy's sends read title memory for it); counted once.
+            let Some(copy) = self.pre_state.bytes(at - start, n) else {
+                UNCHECKED.fetch_add(1, Ordering::Relaxed);
+                at = (at / PAGE + 1) * PAGE;
+                continue;
+            };
             if crate::host::read_into(at as *const u8, &mut title[..n]) {
-                // SAFETY: `[from, to)` lies inside the buffer (`update`),
-                // so these bytes are inside the copy's mapping.
-                let copy = unsafe { std::slice::from_raw_parts(self.data().add(at - start).cast_const(), n) };
                 let mut map = DIFFERING.lock().unwrap_or_else(|e| e.into_inner());
                 let map = map.get_or_insert_with(Default::default);
                 if copy == &title[..n] {
@@ -8050,6 +8379,17 @@ impl Shadow {
             }
             // The first bytes of the next 64 KiB block.
             at = (at / PAGE + 1) * PAGE;
+        }
+        let unchecked = UNCHECKED.load(Ordering::Relaxed);
+        if unchecked > 0 {
+            static SAID_UNCHECKED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+            if !SAID_UNCHECKED.swap(true, Ordering::Relaxed) {
+                tracing::info!(
+                    unchecked,
+                    copy = self.id,
+                    "VICTORY_REFRESH_CHECK: blocks the reference holds no pre-state for are not checked (their sends read title memory)"
+                );
+            }
         }
     }
 
@@ -8170,133 +8510,26 @@ impl Shadow {
         bytes
     }
 
-    /// What shaders wrote in `[from, to)` (offsets) was put into title memory.
-    fn note_landing(&self, from: usize, to: usize) {
-        let first = self.start as usize / KERNEL_PAGE;
-        let pages = (self.start as usize + from) / KERNEL_PAGE - first..(self.start as usize + to).div_ceil(KERNEL_PAGE) - first;
-        let mut bits = self.landings.lock().unwrap_or_else(|e| e.into_inner());
-        if bits.is_empty() {
-            let all = (self.start + self.len).div_ceil(KERNEL_PAGE as u64) as usize - first;
-            bits.resize(all.div_ceil(64), 0);
-        }
-        for page in pages {
-            bits[page / 64] |= 1 << (page % 64);
-        }
-        self.landing.store(true, Ordering::Release);
-    }
-
-    /// [`Shadow::take`] of `[from, to)`, which the copy held before and which
-    /// is written since: where it may be only the landing that wrote it, the
-    /// 4 KiB that title memory and the copy's reference (the dense mirror, or
-    /// the sparse piece) have alike are left as they are, and nothing of them
-    /// is sent ([`land_echo`], design section 150).
-    fn take_landed(&self, from: usize, to: usize) -> usize {
-        thread_local! {
-            static TITLE: std::cell::RefCell<Vec<u8>> = const { std::cell::RefCell::new(Vec::new()) };
-        }
-        let start = self.start as usize;
-        let first = start / KERNEL_PAGE;
-        // Runs of pages noted, and not noted (any more).
-        let mut runs: Vec<(usize, usize, bool)> = Vec::new();
-        {
-            let mut bits = self.landings.lock().unwrap_or_else(|e| e.into_inner());
-            let mut at = from;
-            while at < to {
-                let next = ((at / KERNEL_PAGE + 1) * KERNEL_PAGE).min(to);
-                let page = at / KERNEL_PAGE - first;
-                let noted = bits.get(page / 64).is_some_and(|word| word >> (page % 64) & 1 != 0);
-                // (A page looked at in part is looked at again.)
-                if noted && next - at == KERNEL_PAGE {
-                    bits[page / 64] &= !(1 << (page % 64));
-                }
-                match runs.last_mut() {
-                    Some(last) if last.2 == noted && next - last.0 <= PAGE => last.1 = next,
-                    _ => runs.push((at, next, noted)),
-                }
-                at = next;
-            }
-        }
-        TITLE.with_borrow_mut(|title| {
-            for (from, to, noted) in runs {
-                if !noted {
-                    self.copy(from, to);
-                    continue;
-                }
-                title.resize(to - from, 0);
-                // (Pages that are not there read as zeros.)
-                crate::host::copy_mapped(title.as_mut_ptr(), from as *const u8, to - from, false);
-                read_site(READ_SITE_LANDED, to - from);
-                let mut at = from;
-                while at < to {
-                    let next = ((at / KERNEL_PAGE + 1) * KERNEL_PAGE).min(to);
-                    let part = &title[at - from..next - from];
-                    let (a, b) = (at - start, next - start);
-                    // The reference there: the dense mirror's bytes (a slice of ours, stable for
-                    // the copy's life) or the sparse piece that holds the page, if one does.
-                    let mut differed = false;
-                    let mut no_reference = false;
-                    if self.pre_state.has_dense() {
-                        // SAFETY: inside the mapping of the copy's CPU side, which nothing else
-                        // reads or writes there: no shader's range holds it, and the parts of a
-                        // refresh lie apart.
-                        let held = unsafe { std::slice::from_raw_parts_mut(self.data().add(a), next - at) };
-                        if part == held {
-                            ECHO[0].fetch_add((next - at) as u64, Ordering::Relaxed);
-                        } else {
-                            ECHO[1].fetch_add((next - at) as u64, Ordering::Relaxed);
-                            held.copy_from_slice(part);
-                            differed = true;
-                        }
-                    } else if let Some(held) = self.pre_state.bytes_mut(a, next - at) {
-                        if part == held {
-                            ECHO[0].fetch_add((next - at) as u64, Ordering::Relaxed);
-                        } else {
-                            ECHO[1].fetch_add((next - at) as u64, Ordering::Relaxed);
-                            held.copy_from_slice(part);
-                            differed = true;
-                        }
-                    } else {
-                        // No reference for the page (no piece, no mirror): it goes up whole, as
-                        // before.
-                        no_reference = true;
-                    }
-                    if differed {
-                        self.changed(a, b);
-                        self.card_changed(a, b);
-                    }
-                    if no_reference {
-                        self.copy(at, next);
-                    }
-                    at = next;
-                }
-            }
-        });
-        to - from
-    }
-
-    /// Copies title memory `[from, to)` (inside the buffer) into the copy;
-    /// `known`: the copy held it before ([`send_changed`]).
+    /// `known`: the copy held it before.
     fn take(&self, from: usize, to: usize, known: bool) -> usize {
         crate::host::upcheck::mark_if_on(7, self.id);
         if self.title_sends() {
-            // A copy whose sends read title memory has no dense CPU side: the landing echo compares
-            // against the sparse pieces instead (design section 150). Without it the whole refreshed
-            // range goes up from title memory over whatever the card holds - the configuration a
-            // dense control with VICTORY_LAND_ECHO=0 lost the device in (same window as a clean
-            // dense default run), and sparse's own loss line.
-            if known && self.card.is_some() && self.landing.load(Ordering::Acquire) && land_echo() && !crate::host::upcheck::on() {
-                return self.take_landed(from, to);
-            }
+            // A copy whose sends read title memory has no CPU side to compare against: its refresh
+            // notes the range and the send reads title memory for it, whole. (History: the landing
+            // echo that used to skip re-sending pages only a landing wrote belonged to the dense
+            // mirror path and was deleted with it in stage S4.2; its dead writer half - the
+            // `landings`/`landing` bits this branch used to read - was removed by the S4.3
+            // residual cleanup.)
             return self.copy(from, to);
         }
         thread_local! {
             /// A page of title memory, as read.
             static TITLE: std::cell::RefCell<Vec<u8>> = const { std::cell::RefCell::new(Vec::new()) };
         }
-        let Some(card) = self.card.as_ref().filter(|_| self.changes_only.load(Ordering::Relaxed) || send_changed()) else {
-            if known && self.card.is_some() && self.landing.load(Ordering::Acquire) && land_echo() && !crate::host::upcheck::on() {
-                return self.take_landed(from, to);
-            }
+        // Every copy in the card's memory whose sends do not read title memory is a two-sided
+        // by-address arena (`VICTORY_ARENA_ONE=0`): only the dwords the title changed go up, and
+        // its CPU side is its own (`Shadow::card_data`).
+        let Some(card) = self.card.as_ref().filter(|_| self.changes_only.load(Ordering::Relaxed)) else {
             return self.copy(from, to);
         };
         let whole = !known && card.before.get().is_none();
@@ -8321,7 +8554,7 @@ impl Shadow {
                     // nothing else reads or writes there (the card copies from
                     // it): no shader's range holds it, and the parts of a
                     // refresh lie apart.
-                    let held = unsafe { std::slice::from_raw_parts_mut(self.data().add(page - start), page_len) };
+                    let held = unsafe { std::slice::from_raw_parts_mut(self.cpu_side().add(page - start), page_len) };
                     let was = crate::host::upcheck::on().then(|| held.to_vec());
                     let runs = if whole {
                         held.copy_from_slice(title);
@@ -8358,23 +8591,37 @@ impl Shadow {
         let (start, end) = (self.start as usize, (self.start + self.len) as usize);
         let (from, to) = (from.max(start), to.min(end));
         if self.title_sends() {
-            // A copy whose sends read title memory: the refresh notes what must go up, and for the
-            // sparse holder it also takes the title's bytes into the pieces here, on the title's
-            // thread - the sends themselves no longer fill them under the pieces' lock (design
-            // section 71). (A promoted class copy with a dense mirror refreshes it as any two-sided
-            // copy.)
-            self.pre_state.fill_from_title(from - start, to - from);
+            // A copy whose sends read title memory: the refresh notes what must go up, and takes
+            // the title's bytes into the reference here, on the title's thread - the sends
+            // themselves do not fill it under the holder's lock (design section 71). The sparse
+            // holder fills the pieces it has; the rare dense fallback refreshes its whole copy, as
+            // the mirrors did before stage S4.2.
+            //
+            // The race witness around the refresh: the piece's generation before, the bytes, the
+            // generation after (counted when another writer stamped the piece meanwhile), and then
+            // the refresh's own stamp - so the witness never counts the refresh's own write
+            // (VICTORY_SPARSE_RACE_CHECK, [`SPARSE_RACE`] 2 and [`W_REFRESH`]).
+            let race = sparse_race_check();
+            let race_before = if race { self.pre_state.stamp_of(from - start) } else { None };
+            self.pre_state.fill_from_title(from as *const u8, from - start, to - from);
+            if race {
+                let after = self.pre_state.stamp_of(from - start);
+                if after != race_before {
+                    race_seen(RACE_GEN_CHANGED_REFRESH, self, from - start, to - from, race_before, after, "refresh");
+                }
+                self.pre_state.stamp(from - start, to - from, W_REFRESH);
+            }
             self.changed(from - start, to - start);
             self.card_changed(from - start, to - start);
             return to - from;
         }
         // SAFETY: inside the mapping (`from` and `to` are within the buffer).
-        let at = unsafe { self.data().add(from - start) };
+        let at = unsafe { self.cpu_side().add(from - start) };
         if self.card.is_some() && from < to && crate::host::upcheck::on() {
             for_pieces_of(from - start, to - start, |a, b| {
                 let was = self.card_held(a, b - a);
                 // SAFETY: inside the mapping, as above.
-                crate::host::copy_mapped(unsafe { self.data().add(a) }, (start + a) as *const u8, b - a, false);
+                crate::host::copy_mapped(unsafe { self.cpu_side().add(a) }, (start + a) as *const u8, b - a, false);
                 read_site(if self.card.is_some() { READ_SITE_COPY } else { READ_SITE_COPY_MEMORY }, b - a);
                 crate::host::upcheck::note(self.id, a, &was, &self.card_held(a, b - a));
             });
@@ -8394,14 +8641,25 @@ impl Shadow {
         self.card.is_some()
     }
 
-    /// Shaders store in it what is not declared: from here on only the dwords
-    /// the title changes go up ([`by_address`]).
+    /// Whether this is a by-address arena's one host-visible buffer (`VICTORY_ARENA_ONE`): its
+    /// CPU side is the mapping of the buffer the shaders use, so it is not refreshed from title
+    /// memory and has no send path (its start is not a title address).
+    pub(crate) fn one_buffer_arena(&self) -> bool {
+        self.arena_one != Arena::No
+    }
+
+    /// Shaders store in it what is not declared ([`by_address`], the two-sided by-address arena
+    /// control path): marks the copy's source class for a later buffer copy at its place
+    /// (`host::place::owned`). History: the dwords-only send this also changed is unreachable in
+    /// the shipping title-send path (`Shadow::take` returns through its title branch first); the
+    /// `VICTORY_BVH_SIZE_COPY` control is its only live reader.
     pub(crate) fn keep_stores(&self) {
         self.changes_only.store(true, Ordering::Relaxed);
     }
 
     /// Whether shaders store in it by address what is not declared
-    /// ([`Shadow::keep_stores`], a window by address).
+    /// ([`Shadow::keep_stores`], a window by address): the source-classification input of
+    /// `host::place::owned` under `VICTORY_BVH_SIZE_COPY` (see [`Shadow::keep_stores`]).
     pub(crate) fn stores_kept(&self) -> bool {
         self.changes_only.load(Ordering::Relaxed)
     }
@@ -8454,21 +8712,35 @@ impl Shadow {
         }
         let bytes = &bytes[self.start as usize + from - address..][..to - from];
         if self.card.is_some() && self.pre_state.is_none() {
-            // The copy is in the no-mirror class and has no declared writes this submission (a
-            // copy with them was promoted at the card work): the bytes of a buffer copy at its
-            // place still need a reference for the compare. Promote it now, before the lock.
+            // The copy has no pre-state yet and no declared writes this submission (a copy with
+            // them was promoted at the card work): the bytes of a buffer copy at its place still
+            // need a reference for the compare. Promote it now, before the lock.
             if !self.promote(&[(address + from, address + to)]) {
                 crate::host::fail(format_args!(
-                    "the CPU side of a copy with no mirror could not be made for a buffer copy at its place"
+                    "the pre-state of a copy in the card's memory could not be made for a buffer copy at its place"
                 ));
             }
         }
         let _merging = self.merging.write().unwrap_or_else(|e| e.into_inner());
         if self.card.is_some() {
+            // The race witness around the placed bytes: the declaration side's slot. The write
+            // holds the `merging` lock, which keeps the landings and merges under writes out, but a
+            // declaration fill ([`Shadow::ensure_declared`]) and a card merge (no `merging` lock)
+            // can write the same piece: the generation before and after says whether one did
+            // (VICTORY_SPARSE_RACE_CHECK, [`SPARSE_RACE`] 0).
+            let race = sparse_race_check();
+            let race_before = if race { self.pre_state.stamp_of(from) } else { None };
             // SAFETY: inside the mapping of the CPU's side, in a range no
             // refresh writes; the lock keeps the landing out.
             if !self.pre_state.write(from, bytes) {
                 note_pre_state_miss(self, from, to - from, "placed_copy");
+            }
+            if race {
+                let after = self.pre_state.stamp_of(from);
+                if after != race_before {
+                    race_seen(RACE_GEN_CHANGED_DECL, self, from, bytes.len(), race_before, after, "placed-copy");
+                }
+                self.pre_state.stamp(from, bytes.len(), W_WRITE);
             }
         } else if let Some(snapshot) = self.before.lock().unwrap_or_else(|e| e.into_inner()).as_mut() {
             // SAFETY: the snapshot's allocation holds the copy's length.
@@ -8477,15 +8749,17 @@ impl Shadow {
         self.changed(from, to);
     }
 
-    /// A shader write to this copy is declared for the first time and the copy is in the
-    /// no-mirror class: make the dense mirror the rest of its life uses, filled from title
-    /// memory for the ranges it needs - the declared ones (their refresh ran just before the
-    /// declaration, and the send that follows puts these very bytes on the card) and the ranges
-    /// whose bytes have not gone up since they were refreshed (`Card::dirty`, which is what the
-    /// send takes). Title memory is what the card receives for all of them, so the mirror is the
-    /// card side's pre-state as it is for a copy made with one.
+    /// A shader write to this copy is declared for the first time, and the copy in the card's
+    /// memory has no pre-state yet: make it. Stage S4.2: the holder is the sparse 64 KiB pieces of
+    /// the declared write ranges, filled from title memory - the bytes the send that follows puts
+    /// on the card, so the merge compares the card's fetched bytes against the state the card held
+    /// when the flight started. The rare copy whose pieces cannot be made (arena full, temp file
+    /// refused, no commit) takes the **lazy dense stock fallback** instead - allocated here, at
+    /// this moment, never eagerly with the copy (design section 155, the H4 rule) - counted as
+    /// "fell back whole" in the pre-state line. A copy that cannot even get that fails this path,
+    /// as before.
     ///
-    /// Whether the copy has a CPU side now; false when the mirror could not be made.
+    /// Whether the copy has its pre-state now; false when no holder could be made.
     pub(crate) fn promote(&self, declared: &[(usize, usize)]) -> bool {
         let Some(card) = &self.card else {
             return true;
@@ -8496,26 +8770,15 @@ impl Shadow {
         // Serialized with the merges and landings that read this copy's reference: two of the
         // title's submitting threads may declare the copy's first write at the same time, and the
         // second must find the holder the first made - not make a second one, free the first with
-        // its staging slot, and leave the published pointer to freed bytes.
+        // its storage slot, and leave the published pointer to freed bytes.
         let _merging = self.merging.write().unwrap_or_else(|e| e.into_inner());
         if !self.pre_state.is_none() {
             return true;
         }
         let size = card.size;
         if pre_state_sparse() && self.pre_state.install_sparse(self.start) {
-            NO_MIRROR_BYTES.fetch_sub(size, Ordering::Relaxed);
-            NO_MIRROR_COPIES.fetch_sub(1, Ordering::Relaxed);
-            PROMOTIONS.fetch_add(1, Ordering::Relaxed);
-            PROMOTED_BYTES.fetch_add(size, Ordering::Relaxed);
-            // `VICTORY_SPARSE_ALL_PIECES=1` (review switch, design section 143): pieces for the
-            // **whole copy**, not only its declared ranges - a sparse holder that covers the copy
-            // like a dense mirror does. It answers the coverage question: whether the sparse loss
-            // comes from pages a shader writes outside any declaration, which a declared-pieces
-            // holder has no reference for and the merge therefore never brings back to title
-            // memory.
-            let whole = [(self.start as usize, (self.start + self.len) as usize)];
-            let declared = if crate::asked_for!("VICTORY_SPARSE_ALL_PIECES") { &whole[..] } else { declared };
-            if self.ensure_declared(declared) {
+            if self.ensure_declared(declared, true) {
+                self.note_promotion(size);
                 tracing::debug!(
                     copy = self.id,
                     bytes = size,
@@ -8523,67 +8786,72 @@ impl Shadow {
                 );
                 return true;
             }
-            // The pieces could not be made: the dense holder instead, filled whole as before.
-            if let Some((staging, data)) = CardCpu::allocate(size) {
-                let start = self.start as usize;
-                let len = self.len as usize;
-                // SAFETY: the mirror maps `size` bytes, and the copy's `len` are inside it; title
-                // memory's pages are read fault-safe, as the refresh reads them.
-                crate::host::copy_mapped(unsafe { data.add(0) }, start as *const u8, len, false);
-                self.pre_state.demote_to_dense(data);
-                let _ = card.staging.set(staging);
-                tracing::warn!(
-                    copy = self.id,
-                    bytes = size,
-                    "the sparse pre-state's pieces were refused: a dense mirror instead"
-                );
+            // The pieces could not be made: the lazy dense stock fallback (H4), allocated now and
+            // not a moment earlier. `demote_to_dense` gives the partial pieces back and publishes
+            // the dense bytes as the reference.
+            tracing::warn!(
+                copy = self.id,
+                bytes = size,
+                "the sparse pre-state's pieces were refused: the lazy dense fallback instead"
+            );
+            if self.dense_fallback(size) {
+                self.note_promotion(size);
                 return true;
             }
+            // Neither holder could be made: the copy keeps no pre-state and the caller fails.
             return false;
         }
-        let Some((staging, data)) = CardCpu::allocate(size) else {
+        // `VICTORY_PRE_STATE=full|dense|0` names the dense fallback explicitly (a review arm; the
+        // shipping shape is sparse). It is the same lazy allocation, at the first declaration.
+        if self.dense_fallback(size) {
+            self.note_promotion(size);
+            return true;
+        }
+        false
+    }
+
+    /// Moves a copy out of the no-pre-state figures: it has its holder now (the sparse pieces or the
+    /// lazy dense fallback). Called once, after the holder is in place, so a promotion that fails
+    /// leaves the copy's drop to count it as never promoted.
+    fn note_promotion(&self, size: u64) {
+        PRE_STATE_NONE_BYTES.fetch_sub(size, Ordering::Relaxed);
+        PRE_STATE_NONE_COPIES.fetch_sub(1, Ordering::Relaxed);
+        PROMOTIONS.fetch_add(1, Ordering::Relaxed);
+        PROMOTED_BYTES.fetch_add(size, Ordering::Relaxed);
+    }
+
+    /// The lazy dense stock fallback (H4, design section 155): the copy's whole bytes in a dense
+    /// CPU side, allocated **now** - at its first declared shader write, never eagerly with the
+    /// copy - because its sparse pieces could not be made (or because the dense holder was asked
+    /// for explicitly). Filled from title memory and kept as the merge's reference. Counted in the
+    /// pre-state line as "fell back whole". False when even this allocation is refused.
+    fn dense_fallback(&self, size: u64) -> bool {
+        let Some(card) = &self.card else {
+            return true;
+        };
+        let Some((dense_side, data)) = dense_fallback_allocate(size) else {
             return false;
         };
-        // The whole copy is filled, not only the declared ranges: a refresh of another thread
-        // may have marked ranges (and taken their send) between its look at `no_mirror` and here,
-        // and the send reads the mirror once it is published. Title memory is what the copy's
-        // bytes are: for a range the copy has already taken, the mirror is as current as the card
-        // side; for one it has not, the next refresh of it writes the mirror from title memory
-        // before its send anyway.
-        self.promote_with(staging, data);
+        let start = self.start as usize;
+        let len = self.len as usize;
+        // SAFETY: the CPU side maps `size` bytes and the copy's `len` are inside it; title memory's
+        // pages are read fault-safe, as the refresh reads them.
+        crate::host::copy_mapped(unsafe { data.add(0) }, start as *const u8, len, false);
+        self.pre_state.demote_to_dense(data);
+        let _ = card.dense_side.set(dense_side);
+        PRE_STATE_FALLBACK[0].fetch_add(1, Ordering::Relaxed);
+        PRE_STATE_FALLBACK[1].fetch_add(size, Ordering::Relaxed);
+        tracing::warn!(
+            copy = self.id,
+            bytes = size,
+            "a copy's pre-state fell back whole to a dense CPU side: the sparse holder was refused, or asked not to be used"
+        );
         true
     }
 
-    /// [`Shadow::promote`]'s second half: fills `data` (the mirror's mapping, `card.size` bytes)
-    /// from title memory for the declared and the not-yet-sent ranges, publishes it as the copy's
-    /// CPU side, and moves the class's accounting.
-    fn promote_with(&self, staging: CardCpu, data: *mut u8) {
-        let Some(card) = &self.card else {
-            return;
-        };
-        let size = card.size;
-        let start = self.start as usize;
-        let len = self.len as usize;
-        // SAFETY: the mirror maps `size` bytes, and the copy's `len` are inside it; title
-        // memory is the copy's own buffer's. Pages that are not there read as zeros, as the
-        // refresh's own reads take them.
-        crate::host::copy_mapped(unsafe { data.add(0) }, start as *const u8, len, false);
-        self.pre_state.set(data);
-        let _ = card.staging.set(staging);
-        NO_MIRROR_BYTES.fetch_sub(size, Ordering::Relaxed);
-        NO_MIRROR_COPIES.fetch_sub(1, Ordering::Relaxed);
-        PROMOTIONS.fetch_add(1, Ordering::Relaxed);
-        PROMOTED_BYTES.fetch_add(size, Ordering::Relaxed);
-        tracing::debug!(
-            copy = self.id,
-            bytes = size,
-            "a copy with no CPU side was promoted at its first declared shader write"
-        );
-    }
-
-    /// Makes the CPU-side reference for a class copy's declared shader writes: the first call
-    /// installs the holder (sparse under `VICTORY_PRE_STATE=sparse`, dense otherwise), and every
-    /// call ensures the pieces the declared title ranges cover and fills them from title memory.
+    /// Makes the copy's reference for its declared shader writes: the first call installs the
+    /// holder (the sparse pieces, or the lazy dense fallback under `VICTORY_PRE_STATE=full`), and
+    /// every call ensures the pieces the declared title ranges cover.
     pub(crate) fn declare_pre_state(&self, declared: &[(usize, usize)]) -> bool {
         if self.card.is_none() {
             return true;
@@ -8591,7 +8859,7 @@ impl Shadow {
         if self.pre_state.is_none() && !self.promote(declared) {
             return false;
         }
-        self.ensure_declared(declared)
+        self.ensure_declared(declared, false)
     }
 
     /// The sparse holder's pieces that the declared title ranges cover: a piece the holder does not
@@ -8607,12 +8875,37 @@ impl Shadow {
     /// ranges of flights in the air alone (`Shadow::update_ranges`). The title's bytes reach the card
     /// through the refresh's send, which reads title memory itself, and the refresh fills the pieces
     /// of the free ranges it saw.
-    fn ensure_declared(&self, declared: &[(usize, usize)]) -> bool {
+    ///
+    /// `locked`: the caller holds this copy's `merging` write lock already ([`Shadow::promote`]):
+    /// the lock is this thread's, so the try_write probe below does not take it for another
+    /// thread's.
+    fn ensure_declared(&self, declared: &[(usize, usize)], locked: bool) -> bool {
         if !self.pre_state.is_sparse() {
             return true;
         }
+        // This fill writes the sparse holder's pieces outside `merging`; mark it so that a merge
+        // running meanwhile says so ([`SPARSE_ECHO`]'s merge-during-declaration figure), and probe
+        // whether another thread holds that lock now - a landing as its reader, or a merge under
+        // writes as its writer: a fill that overlaps one is the unsynchronized pair design section
+        // 150 is about. Neither probe changes what the fill or the merge does, and the guard drops
+        // on every return.
+        let _declaring = Declaring::begin();
+        if !locked && !declared.is_empty() && matches!(self.merging.try_write(), Err(std::sync::TryLockError::WouldBlock)) {
+            SPARSE_ECHO[0].fetch_add(1, Ordering::Relaxed);
+        }
         let (start, end) = (self.start as usize, (self.start + self.len) as usize);
         let check = sparse_decl_check();
+        // The sparse race witness (VICTORY_SPARSE_RACE_CHECK). This fill is the holder's writer that
+        // takes no `merging` lock: a merge writing a piece of this copy meanwhile is counted by
+        // [`Shadow::ref_writing`], and the fill's own per-piece stamps are read below. `began_seq` is
+        // the sequence before this fill, so a `W_DECL` stamp above it is a newer declaration's.
+        let race = sparse_race_check();
+        let began_seq = if race { GEN_SEQ.load(Ordering::Relaxed) } else { 0 };
+        if race && !declared.is_empty() && self.ref_writing.load(Ordering::Relaxed) != 0 {
+            let sample = declared.iter().map(|&(a, b)| (a.max(start), b.min(end))).find(|&(a, b)| a < b);
+            let (sample_at, sample_len) = sample.map_or((0, 0), |(a, b)| (a - start, b - a));
+            race_seen(RACE_FILL_UNDER_CARD_MERGE, self, sample_at, sample_len, None, None, "declare-under-merge");
+        }
         // The ranges of this copy an **earlier** flight has declared and not landed: the pieces
         // there are that flight's merge reference and must not be refilled (design sections 148 and
         // 150). The relay's per-range counts are the authority - a range this submission declares
@@ -8651,8 +8944,12 @@ impl Shadow {
                 if !self.pre_state.ensure(lo, hi - lo) {
                     return false;
                 }
+                let in_earlier = earlier.iter().any(|&(ea, eb)| ea < start + hi && start + lo < eb);
+                // The witness's stamp, read after the piece exists and before this fill's write. A
+                // `W_DECL` stamp with a sequence above this fill's start is a newer declaration's
+                // fill of the same piece, which the write below would replace.
+                let before_gen = if race { self.pre_state.stamp_of(lo) } else { None };
                 if had {
-                    let in_earlier = earlier.iter().any(|&(ea, eb)| ea < start + hi && start + lo < eb);
                     if check {
                         DECL_CHECK[1].fetch_add(1, Ordering::Relaxed);
                         if in_earlier {
@@ -8687,58 +8984,89 @@ impl Shadow {
                         continue;
                     }
                 }
+                if race
+                    && let Some(generation) = before_gen
+                    && gen_writer(generation) == W_DECL
+                    && gen_seq(generation) > began_seq
+                {
+                    race_seen(RACE_DECL_FILL_AFTER_NEW_DECL, self, lo, hi - lo, Some(generation), None, "declare-after-declare");
+                }
                 let Some(ptr) = self.pre_state.ptr(lo) else {
                     return false;
                 };
                 // SAFETY: the piece's mapping is `hi - lo` bytes, and title memory is read
                 // fault-safe; the copy's lines are inside its buffer.
                 crate::host::copy_mapped(ptr, (start + lo) as *const u8, hi - lo, false);
+                if race {
+                    let after_gen = self.pre_state.stamp_of(lo);
+                    if after_gen != before_gen {
+                        race_seen(RACE_GEN_CHANGED_DECL, self, lo, hi - lo, before_gen, after_gen, "declare");
+                    }
+                    // A fill into a range a flight in the air holds, that `ranges_held_before`
+                    // named no earlier flight for: the fill this witness exists for.
+                    if pending.iter().any(|&(pa, pb)| pa < start + hi && start + lo < pb) && !in_earlier {
+                        race_seen(RACE_FILL_INTO_PENDING_RANGE, self, lo, hi - lo, before_gen, after_gen, "declare-into-pending");
+                    }
+                    self.pre_state.stamp(lo, hi - lo, W_DECL);
+                }
             }
         }
         true
     }
 
-    /// Whether this copy was made in the no-mirror class.
-    pub(crate) fn class_no_mirror(&self) -> bool {
-        self.class_no_mirror
-    }
-
-    /// Whether this copy's sends read title memory: the no-mirror class with no dense holder (before
-    /// its first declared write, or always with the sparse holder). A class copy that has a dense
-    /// mirror - the stock promoted copy - sends from it as any two-sided copy, which keeps the
-    /// changes-only sending and the mirror current; sending from title memory for those was measured
-    /// at 459-597 ms of preparing a frame against 76-161 ms (design section 56).
+    /// Whether this copy's sends read title memory: every copy in the card's memory but the
+    /// two-sided by-address arena's (`VICTORY_ARENA_ONE=0`), whose bytes are its own CPU side's, not
+    /// title memory's. Stage S4.2: the title-memory send was measured at 459-597 ms of preparing a
+    /// frame against 76-161 ms for the old mirror sends only while the dense side was kept current
+    /// (design section 56); with the sparse holder the send reads title memory and the refresh fills
+    /// the reference, which is the shipping path.
     pub(crate) fn title_sends(&self) -> bool {
-        self.class_no_mirror && !self.pre_state.has_dense()
+        self.card.as_ref().is_some_and(|c| c.arena == Arena::No)
     }
 
-    /// The copy's CPU side: null while a copy in the no-mirror class has none
-    /// yet (`VICTORY_NO_MIRROR`, until its first declared shader write).
+    /// The copy's CPU side as a whole-copy mapping: a one-sided copy's own buffer bytes. **Null for
+    /// every copy in the card's memory** (stage S4.2): what the merge compares against is the
+    /// pre-state, reached through [`PreState`]; the two-sided by-address arena's own CPU side is
+    /// internal to its refresh/send machinery and is not a "CPU side" of a carded copy in this
+    /// sense ([`Shadow::cpu_side`] has it).
     pub(crate) fn data(&self) -> *mut u8 {
+        if self.card.is_some() {
+            return std::ptr::null_mut();
+        }
         self.pre_state.base()
     }
 
-    /// Whether this copy has no CPU side yet (the no-mirror class).
-    pub(crate) fn no_mirror(&self) -> bool {
+    /// The dense CPU side where the copy's own refresh and send machinery write it: a one-sided
+    /// copy's buffer mapping, the two-sided by-address arena's CPU side, and the pre-state's dense
+    /// fallback for a promoted copy. Not for a carded copy's sends or merges: those read the
+    /// pre-state ([`Shadow::data`] is deliberately null for every copy in the card's memory).
+    fn cpu_side(&self) -> *mut u8 {
+        self.pre_state.base()
+    }
+
+    /// Whether this copy in the card's memory has no pre-state yet (its sends read title memory).
+    pub(crate) fn has_no_pre_state(&self) -> bool {
         self.card.is_some() && self.pre_state.is_none()
     }
 
-    /// Of a copy in the card's memory: where its CPU side is; null for a copy
-    /// that has none yet.
+    /// Of a copy in the card's memory: where its own CPU side is, for the two-sided by-address
+    /// arena's send path (a title-address copy's sends read title memory: null).
     pub(crate) fn card_data(&self) -> *const u8 {
-        self.data()
+        if self.title_sends() {
+            return std::ptr::null();
+        }
+        self.pre_state.base()
     }
 
-    /// Diagnostics: of a copy in the card's memory, what its CPU side holds
-    /// at offsets `[at, at + len)` (cut to the copy).
+    /// Diagnostics: of a copy in the card's memory, what its reference holds at offsets
+    /// `[at, at + len)` (cut to the copy): the pre-state's pieces or dense fallback. Empty where the
+    /// holder has no bytes there.
     pub(crate) fn card_held(&self, at: usize, len: usize) -> Vec<u8> {
         let to = (at + len).min(self.len as usize);
-        if self.card.is_none() || self.data().is_null() || at >= to {
+        if self.card.is_none() || at >= to {
             return Vec::new();
         }
-        // SAFETY: inside the mapping; the caller holds the submission lock,
-        // under which it is written but for what is being landed.
-        unsafe { std::slice::from_raw_parts(self.data().add(at).cast_const(), to - at) }.to_vec()
+        self.pre_state.bytes(at, to - at).map_or_else(Vec::new, <[u8]>::to_vec)
     }
 
     /// Diagnostics (\`VICTORY_INDIRECT_WATCH\`): whether a flight has \`[at, at + len)\` of this copy
@@ -8759,12 +9087,13 @@ impl Shadow {
         self.card.as_ref().map_or_else(Vec::new, |c| c.dirty.lock().unwrap_or_else(|e| e.into_inner()).clone())
     }
 
-    /// Of a copy in the card's memory: the CPU's side (PC memory), the
-    /// card side's bytes from before if made yet, and their size.
+    /// Of a copy in the card's memory: the dense CPU side's resource when the copy has one (only
+    /// the lazy dense fallback can be shared; its mapping is the pre-state's bytes), the card side's
+    /// bytes from before if made yet, and their size.
     pub(crate) fn card_sides(&self) -> Option<(Option<&ID3D12Resource>, Option<&ID3D12Resource>, u64)> {
         let card = self.card.as_ref()?;
         let before = card.before.get().map(|(b, _)| b);
-        Some((card.staging.get().and_then(|cpu| cpu.shared()), before, card.size))
+        Some((card.dense_side.get().and_then(|cpu| cpu.shared()), before, card.size))
     }
 
     /// The sparse holder's existing piece spans (copy offsets), for the up-copy check's sparse
@@ -8774,11 +9103,12 @@ impl Shadow {
     }
 
     /// The CPU side's bytes at copy offsets `[at, at + n)` of the pre-state, when the holder keeps
-    /// them (the sparse pieces, or the dense mirror) - the up-copy check's sparse adapter reads the
+    /// them (the sparse pieces, or the dense fallback) - the up-copy check's sparse adapter reads the
     /// pieces through this (design section 78).
     pub(crate) fn pre_state_bytes(&self, at: usize, n: usize) -> Option<&[u8]> {
         self.pre_state.bytes(at, n)
     }
+
     /// Lock-free check for whether this card copy has its hash-comparison
     /// `before` buffer created.
     #[inline]
@@ -8923,9 +9253,29 @@ impl Shadow {
         if self.card.is_none() || at + gpu.len() > self.len as usize {
             return 0;
         }
+        // A declaration fill on another thread writes the sparse holder's piece outside the copy's
+        // `merging` lock: this merge is the reader that can overlap it, and the count says whether
+        // it happens in a run ([`SPARSE_ECHO`]'s merge-during-declaration figure). This merge takes
+        // no `merging` lock itself, which is why a declaration fill under it is counted by
+        // [`Shadow::ref_writing`] too ([`SPARSE_RACE`] 4).
+        let race = sparse_race_check();
+        let watch = RaceWatch::new(self, RACE_GEN_CHANGED_MERGE, at, gpu.len(), "card_merge");
+        let _ref_writing = race.then(|| RefWriting::begin(&self.ref_writing));
+        // The fetched piece's range in the copy, before `at`/`gpu` are cut below to the bytes that
+        // differ: the race witness's stamp is the piece's.
+        let (piece_at, piece_len) = (at, gpu.len());
+        if self.pre_state.is_sparse() && DECLARING.load(Ordering::Relaxed) != 0 {
+            SPARSE_ECHO[1].fetch_add(1, Ordering::Relaxed);
+        }
         // The reference for the fetched piece: a dense holder's slice there, or the sparse
         // holder's piece. A piece without a reference is never taken (see PRE_STATE_MISSES).
         let Some(old) = self.pre_state.bytes_mut(at, gpu.len()) else {
+            // The witness's stamp, read before the lookup, said a piece was there: it was freed
+            // under the merge (`demote_to_dense`, or the copy going).
+            if watch.before().is_some() {
+                race_seen(RACE_PIECE_GONE, self, piece_at, piece_len, watch.before(), None, "card_merge");
+            }
+            watch.disarm();
             note_pre_state_miss(self, at, gpu.len(), "card_merge");
             return 0;
         };
@@ -8966,6 +9316,12 @@ impl Shadow {
             // card wrote, as before.
             old.copy_from_slice(gpu);
         }
+        // The race witness: the stamp after the merge, the stamp of the merge's own write, and the
+        // per-copy count a declaration fill reads (VICTORY_SPARSE_RACE_CHECK).
+        watch.finish();
+        if race {
+            self.pre_state.stamp(piece_at, piece_len, W_CARD_MERGE);
+        }
         // The card's side and its "before" take the result.
         self.card_changed(at, at + n);
         written
@@ -8997,12 +9353,27 @@ impl Shadow {
         if at + gpu.len() > self.len as usize {
             return 0;
         }
+        // As [`Shadow::card_merge`]: a declaration fill for the sparse holder can run while this
+        // merge reads its piece ([`SPARSE_ECHO`]'s merge-during-declaration figure). This merge's
+        // only lock is the copy's `before`, not `merging`: a declaration fill is kept out of the
+        // bytes it compares by neither ([`SPARSE_RACE`] 1 and 4).
+        let race = sparse_race_check();
+        let watch = RaceWatch::new(self, RACE_GEN_CHANGED_MERGE, at, gpu.len(), "card_merge_relay");
+        let _ref_writing = race.then(|| RefWriting::begin(&self.ref_writing));
+        let (piece_at, piece_len) = (at, gpu.len());
+        if self.pre_state.is_sparse() && DECLARING.load(Ordering::Relaxed) != 0 {
+            SPARSE_ECHO[1].fetch_add(1, Ordering::Relaxed);
+        }
         let _side = self.before.lock().unwrap_or_else(|e| e.into_inner());
         // SAFETY: inside the mapping (checked above). The offsets are in a
         // range declared and not done with, which no refresh writes; what
         // does write it (the title's bytes put in under shader writes)
         // holds the lock held here.
         let Some(held) = self.pre_state.bytes_mut(at, gpu.len()) else {
+            if watch.before().is_some() {
+                race_seen(RACE_PIECE_GONE, self, piece_at, piece_len, watch.before(), None, "card_merge_relay");
+            }
+            watch.disarm();
             note_pre_state_miss(self, at, gpu.len(), "card_merge_relay");
             return 0;
         };
@@ -9033,6 +9404,12 @@ impl Shadow {
             // the card wrote, as before; `title` is scratch then.
             changed |= merge_piece(&gpu[a..b], &mut held[a..b], &mut title[a..b]);
         }
+        // The race witness: the stamp after the merge and the merge's own stamp of its write, even
+        // when no title byte changed (the piece's bytes were written above).
+        watch.finish();
+        if race {
+            self.pre_state.stamp(piece_at, piece_len, W_RELAY);
+        }
         if !mapped || !changed {
             return 0;
         }
@@ -9047,39 +9424,29 @@ impl Shadow {
 /// For tests: copies with no host buffer behind them.
 #[cfg(test)]
 impl Shadow {
-    /// A copy at `data` of title memory `[start, start + len)`, with a card
-    /// side if `card`. It is never let go: there is no buffer to release.
-    pub(crate) fn unbacked(start: u64, data: *mut u8, len: u64, card: bool) -> Arc<Shadow> {
+    /// A copy at `data` of title memory `[start, start + len)` with **no card side**: the
+    /// one-sided copies (role N of the phase-4 audit), whose own buffer is the `data` mapping. It is
+    /// never let go: there is no buffer to release.
+    pub(crate) fn unbacked(start: u64, data: *mut u8, len: u64) -> Arc<Shadow> {
         // SAFETY: an interface pointer nothing calls.
         let none = || unsafe { std::mem::transmute::<usize, ID3D12Resource>(8) };
-        let mut shadow = Shadow::new(none(), data, 0, start, len);
-        if card {
-            shadow.card = Some(Card {
-                staging: std::sync::OnceLock::from(CardCpu::Shared(none(), len)),
-                before: std::sync::OnceLock::new(),
-                before_lock: Mutex::new(()),
-                dirty: Mutex::default(),
-                sent: Mutex::default(),
-                touched: Default::default(),
-                me: std::sync::OnceLock::new(),
-                size: len.next_multiple_of(PIECE as u64),
-                arena: Arena::No,
-            });
-        }
-        let shadow = Arc::new(shadow);
+        let shadow = Arc::new(Shadow::new(none(), data, 0, start, len));
         std::mem::forget(shadow.clone());
         shadow
     }
 
-    /// A carded copy of title memory `[start, start + len)` as the no-mirror class makes one:
-    /// no CPU side yet, so `data` is null and the staging is empty until `promote`.
-    pub(crate) fn unbacked_lazy(start: u64, len: u64) -> Arc<Shadow> {
+    /// A carded copy of title memory `[start, start + len)` with the **lazy H4 fallback's** dense
+    /// stock side installed: the shape `VICTORY_PRE_STATE=full` and a refused sparse pre-state
+    /// produce (stage S4.2; the shipping holder is sparse, see `unbacked_lazy`). `data` is the
+    /// caller's dense storage, which must live as long as the copy; the copy's `Shadow::data` stays
+    /// null and its reference is reached through the pre-state. Test-only: the runtime path is
+    /// `Shadow::dense_fallback`.
+    pub(crate) fn unbacked_dense_fallback(start: u64, data: *mut u8, len: u64) -> Arc<Shadow> {
         // SAFETY: an interface pointer nothing calls.
         let none = || unsafe { std::mem::transmute::<usize, ID3D12Resource>(8) };
-        let mut shadow = Shadow::new(none(), std::ptr::null_mut(), 0, start, len);
-        shadow.class_no_mirror = true;
+        let mut shadow = Shadow::new(none(), data, 0, start, len);
         shadow.card = Some(Card {
-            staging: std::sync::OnceLock::new(),
+            dense_side: std::sync::OnceLock::from(CardCpu::Shared(none(), len)),
             before: std::sync::OnceLock::new(),
             before_lock: Mutex::new(()),
             dirty: Mutex::default(),
@@ -9089,17 +9456,54 @@ impl Shadow {
             size: len.next_multiple_of(PIECE as u64),
             arena: Arena::No,
         });
-        // As `buffer_sides` counts a copy of the class (the promotion moves the counters on).
-        NO_MIRROR_BYTES.fetch_add(shadow.card.as_ref().unwrap().size, Ordering::Relaxed);
-        NO_MIRROR_COPIES.fetch_add(1, Ordering::Relaxed);
         let shadow = Arc::new(shadow);
         std::mem::forget(shadow.clone());
         shadow
     }
 
+    /// A carded copy of title memory `[start, start + len)` as `buffer_sides` makes one: no
+    /// pre-state yet, so `data` is null and the dense storage is empty until `promote`.
+    pub(crate) fn unbacked_lazy(start: u64, len: u64) -> Arc<Shadow> {
+        // SAFETY: an interface pointer nothing calls.
+        let none = || unsafe { std::mem::transmute::<usize, ID3D12Resource>(8) };
+        let mut shadow = Shadow::new(none(), std::ptr::null_mut(), 0, start, len);
+        shadow.card = Some(Card {
+            dense_side: std::sync::OnceLock::new(),
+            before: std::sync::OnceLock::new(),
+            before_lock: Mutex::new(()),
+            dirty: Mutex::default(),
+            sent: Mutex::default(),
+            touched: Default::default(),
+            me: std::sync::OnceLock::new(),
+            size: len.next_multiple_of(PIECE as u64),
+            arena: Arena::No,
+        });
+        // As `buffer_sides` counts a copy with no pre-state yet (a promotion moves the counters on).
+        PRE_STATE_NONE_BYTES.fetch_add(shadow.card.as_ref().unwrap().size, Ordering::Relaxed);
+        PRE_STATE_NONE_COPIES.fetch_add(1, Ordering::Relaxed);
+        let shadow = Arc::new(shadow);
+        std::mem::forget(shadow.clone());
+        shadow
+    }
+
+    /// A test installs the dense holder of a carded copy explicitly, the shape
+    /// `VICTORY_PRE_STATE=full` and the lazy H4 fallback produce (the shipping holder is sparse):
+    /// `data` is the caller's memory, which must live as long as the copy.
+    pub(crate) fn dense_pre_state_for_test(&self, data: *mut u8) {
+        assert!(self.card.is_some(), "a carded copy");
+        assert!(self.pre_state.is_none(), "one holder at a time");
+        self.pre_state.set(data);
+    }
+
     /// What shaders wrote goes into title memory ([`put_changed`]).
     pub(crate) fn put(at: usize, title: &[u8], merged: &[u8]) {
         put_changed(at, title, merged);
+    }
+
+    /// The race witness's per-copy merge count ([`Shadow::ref_writing`], [`SPARSE_RACE`] 4): a
+    /// test sets it to see a declaration fill counted under a merge without a second thread.
+    pub(crate) fn ref_writing_for_test(&self, now: u32) {
+        self.ref_writing.store(now, Ordering::Relaxed);
     }
 
     /// What is to go up to the card, noted as sent with `number`, as
@@ -9139,6 +9543,10 @@ impl Shadow {
         let Some(card) = &self.card else {
             return 0;
         };
+        // The race witness's merge slot and the per-copy merge count this landing holds while it
+        // writes the holder's pieces (VICTORY_SPARSE_RACE_CHECK).
+        let race = sparse_race_check();
+        let _ref_writing = race.then(|| RefWriting::begin(&self.ref_writing));
         let waiting = std::time::Instant::now();
         let _merging = self.merging.read().unwrap_or_else(|e| e.into_inner());
         crate::land::spent(crate::land::stat::LOCK, waiting);
@@ -9163,20 +9571,32 @@ impl Shadow {
                 outside_sorted_into(lo, hi, &skip, &mut parts);
                 &parts
             };
+            // The race witness around this piece: the stamp before, again after the landing, and
+            // the landing's own stamp of its write.
+            let watch = RaceWatch::new(self, RACE_GEN_CHANGED_MERGE, lo, hi - lo, "land_card");
             // SAFETY: inside the mapping (checked above), in a range
             // declared and not done with, which no refresh writes; the
             // title's bytes are kept out by the lock; the caller's.
             // Where title memory is not mapped the CPU's side keeps what
             // the card wrote, as before.
             let Some(held) = self.pre_state.ptr(lo) else {
+                if watch.before().is_some() {
+                    race_seen(RACE_PIECE_GONE, self, lo, hi - lo, watch.before(), None, "land_card");
+                }
+                watch.disarm();
                 note_pre_state_miss(self, lo, hi - lo, "land_card");
                 continue;
             };
             let merged = unsafe { crate::land::piece(self.start as usize + lo, now as *const u8, held, slice, true, notes, self) };
+            watch.finish();
+            // The piece's bytes were candidates for a write even when the title's were not put
+            // (title memory unmapped there): the landing's bytes went into the reference.
+            if race && !slice.is_empty() {
+                self.pre_state.stamp(lo, hi - lo, W_LAND_CARD);
+            }
             self.walls_merged(hi - lo, merged as usize);
             if merged > 0 {
                 self.check_gpu_ro_merge(self.start as usize + lo, hi - lo, "land_card");
-                self.note_landing(lo, hi);
             }
             put += merged;
         }
@@ -9245,6 +9665,7 @@ impl Shadow {
 #[cfg(test)]
 mod land_tests {
     use super::{Card, PIECE, Shadow};
+    use std::sync::Arc;
     use std::sync::Mutex;
     use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 
@@ -9280,15 +9701,39 @@ mod land_tests {
         assert_eq!(PRIVATE_CPU_BYTES.load(Ordering::Relaxed), 0);
     }
 
-    /// A copy in the card's memory of title memory at `title` (its card side
-    /// is never looked at here), all bytes 0 on the CPU's side.
-    fn copy_of(title: usize, len: usize) -> Option<Shadow> {
+    /// Which pre-state holder the carded copies these tests make are given: the dense seam (the
+    /// lazy H4 fallback's shape) or the sparse holder (the shipping one).
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    enum Holder {
+        Dense,
+        Sparse,
+    }
+
+    /// A copy in the card's memory of title memory at `title` (its card side is never looked at
+    /// here), with one of the pre-state holders:
+    ///
+    /// - `Holder::Dense`: the dense seam's whole-copy reference, all bytes 0 (the H4 fallback's
+    ///   storage, installed with `dense_pre_state_for_test`);
+    /// - `Holder::Sparse`: the shipping sparse holder, a 64 KiB piece for the whole copy, made and
+    ///   filled from title memory by the declaration (`promote` + `declare_pre_state`).
+    fn copy_of(title: usize, len: usize, holder: Holder) -> Option<Arc<Shadow>> {
+        if holder == Holder::Sparse {
+            super::sparse_pre_state_for_test();
+            let shadow = Shadow::unbacked_lazy(title as u64, len as u64);
+            // The holder first, then the whole copy declared: every piece these tests touch
+            // exists, as the dense side's whole copy does.
+            assert!(shadow.promote(&[]), "the sparse holder is installed");
+            if !shadow.declare_pre_state(&[(title, title + len)]) {
+                return None; // no pre-state arena
+            }
+            return Some(shadow);
+        }
         let (buffer, data) = crate::host::host()?.shared_buffer(len as u64)?;
         // SAFETY: the mapping, `len` bytes.
         unsafe { std::ptr::write_bytes(data, 0, len) };
-        let mut shadow = Shadow::new(buffer.clone(), data, 0, title as u64, len as u64);
+        let mut shadow = Shadow::new(buffer.clone(), std::ptr::null_mut(), 0, title as u64, len as u64);
         shadow.card = Some(Card {
-            staging: std::sync::OnceLock::from(super::CardCpu::Shared(buffer, len as u64)),
+            dense_side: std::sync::OnceLock::from(super::CardCpu::Shared(buffer, len as u64)),
             before: std::sync::OnceLock::new(),
             before_lock: Mutex::new(()),
             dirty: Mutex::default(),
@@ -9298,7 +9743,37 @@ mod land_tests {
             size: len as u64,
             arena: super::Arena::No,
         });
-        Some(shadow)
+        // The H4 dense holder, installed explicitly (the shipping holder is sparse; the dense one
+        // stays covered where it is still the fallback, `Shadow::dense_fallback`).
+        shadow.dense_pre_state_for_test(data);
+        Some(Arc::new(shadow))
+    }
+
+    /// The copy's pre-state bytes, gathered over its holder's pieces: the dense side's whole copy,
+    /// or the sparse holder's existing 64 KiB pieces (a piece exists only where a shader write was
+    /// declared, which `copy_of` declares for the whole copy).
+    fn holder_bytes(shadow: &Shadow, len: usize) -> Vec<u8> {
+        if let Some(spans) = shadow.sparse_pieces() {
+            let mut bytes = Vec::with_capacity(len);
+            for (lo, hi) in spans {
+                bytes.extend_from_slice(shadow.pre_state.bytes(lo, hi - lo).expect("a sparse piece with bytes"));
+            }
+            bytes
+        } else {
+            shadow.pre_state.bytes(0, len).expect("the dense side").to_vec()
+        }
+    }
+
+    /// Puts `bytes` in the copy's pre-state as the modelled refresh/merge writes do: the dense
+    /// side whole, or the sparse holder's pieces.
+    fn write_holder(shadow: &Shadow, bytes: &[u8]) {
+        if let Some(spans) = shadow.sparse_pieces() {
+            for (lo, hi) in spans {
+                shadow.pre_state.bytes_mut(lo, hi - lo).expect("a sparse piece").copy_from_slice(&bytes[lo..hi]);
+            }
+        } else {
+            shadow.pre_state.bytes_mut(0, bytes.len()).expect("the dense side").copy_from_slice(bytes);
+        }
     }
 
     /// Memory that stays (`crate::watch` knows its addresses): private, or a
@@ -9326,82 +9801,100 @@ mod land_tests {
         (*seed >> 8) as usize
     }
 
-    /// [`Shadow::land_card`] leaves title memory and the CPU's side as
+    /// [`Shadow::land_card`] leaves title memory and the pre-state as
     /// [`Shadow::card_merge_relay`] does, with title bytes that went up
-    /// behind the fetch, or have not gone up, left out.
+    /// behind the fetch, or have not gone up, left out. Run on both holders:
+    /// the dense seam (`Holder::Dense`, the lazy H4 fallback's shape) and the
+    /// shipping sparse holder (`Holder::Sparse`), each asserted through its own
+    /// pre-state bytes (`holder_bytes`).
     #[test]
     fn pieces_land_as_the_merge_one_by_one_lands_them() {
         assert!(crate::safecopy::on());
+        let _serial = super::SPARSE_SERIAL.lock().unwrap_or_else(|e| e.into_inner());
         const LEN: usize = 3 * PIECE;
         let mut seed = 0x1234_5678_9abcu64;
-        for view in [false, true] {
-            let (a, b) = (memory(LEN, view), memory(LEN, view));
-            let (Some(one), Some(many)) = (copy_of(a, LEN), copy_of(b, LEN)) else {
-                return; // no host GPU
-            };
-            // SAFETY: the two memories and the two mappings.
-            let bytes = |at: usize| unsafe { std::slice::from_raw_parts_mut(at as *mut u8, LEN) };
-            for round in 0..40u32 {
-                let base: Vec<u8> = (0..LEN).map(|_| random(&mut seed) as u8).collect();
-                let (mut held, mut title, mut now) = (base.clone(), base.clone(), base);
-                let (mut dirty, mut sent) = (Vec::new(), Vec::new());
-                for k in 0..120 {
-                    let at = random(&mut seed) % LEN / 4 * 4;
-                    let n = (random(&mut seed) % 900 / 4 * 4).min(LEN - at);
-                    match k % 4 {
-                        0 | 1 => now[at..at + n].fill(random(&mut seed) as u8),
-                        2 => title[at..at + n].fill(random(&mut seed) as u8),
-                        // Title bytes put into the CPU's side meanwhile.
-                        _ => {
-                            let byte = random(&mut seed) as u8;
-                            held[at..at + n].fill(byte);
-                            title[at..at + n].fill(byte);
-                            if k % 8 == 3 {
-                                dirty.push((at, at + n));
-                            } else {
-                                sent.push((at, at + n, u64::from(round % 3) + (k as u64 / 16)));
+        for holder in [Holder::Dense, Holder::Sparse] {
+            for view in [false, true] {
+                let (a, b) = (memory(LEN, view), memory(LEN, view));
+                let (Some(one), Some(many)) = (copy_of(a, LEN, holder), copy_of(b, LEN, holder)) else {
+                    return; // no host GPU
+                };
+                // SAFETY: the two memories and the two mappings.
+                let bytes = |at: usize| unsafe { std::slice::from_raw_parts_mut(at as *mut u8, LEN) };
+                for round in 0..40u32 {
+                    let base: Vec<u8> = (0..LEN).map(|_| random(&mut seed) as u8).collect();
+                    let (mut held, mut title, mut now) = (base.clone(), base.clone(), base);
+                    let (mut dirty, mut sent) = (Vec::new(), Vec::new());
+                    for k in 0..120 {
+                        let at = random(&mut seed) % LEN / 4 * 4;
+                        let n = (random(&mut seed) % 900 / 4 * 4).min(LEN - at);
+                        match k % 4 {
+                            0 | 1 => now[at..at + n].fill(random(&mut seed) as u8),
+                            2 => title[at..at + n].fill(random(&mut seed) as u8),
+                            // Title bytes put into the copy's side meanwhile.
+                            _ => {
+                                let byte = random(&mut seed) as u8;
+                                held[at..at + n].fill(byte);
+                                title[at..at + n].fill(byte);
+                                if k % 8 == 3 {
+                                    dirty.push((at, at + n));
+                                } else {
+                                    sent.push((at, at + n, u64::from(round % 3) + (k as u64 / 16)));
+                                }
                             }
                         }
                     }
+                    let after = 4u64;
+                    for (shadow, at) in [(&one, a), (&many, b)] {
+                        crate::watch::writing(at, LEN);
+                        bytes(at).copy_from_slice(&title);
+                        write_holder(shadow, &held);
+                        let card = shadow.card.as_ref().expect("made with one");
+                        *card.dirty.lock().unwrap() = dirty.clone();
+                        *card.sent.lock().unwrap() = super::SentRuns::of(&sent);
+                    }
+                    let pieces: Vec<(usize, usize)> = (0..3).map(|p| (p * PIECE + 16, (p + 1) * PIECE - 4)).collect();
+                    let mut scratch = Vec::new();
+                    for &(lo, hi) in &pieces {
+                        one.card_merge_relay(lo, &now[lo..hi], after, &mut scratch);
+                    }
+                    let addressed: Vec<(usize, usize, usize)> =
+                        pieces.iter().map(|&(lo, hi)| (lo, hi, now.as_ptr() as usize + lo)).collect();
+                    let mut notes = crate::land::Notes::default();
+                    // SAFETY: the fetched bytes are `now`'s.
+                    unsafe { many.land_card(&addressed, after, &mut notes) };
+                    notes.flush();
+                    assert!(bytes(a) == bytes(b), "title memory, round {round}");
+                    assert!(
+                        holder_bytes(&one, LEN) == holder_bytes(&many, LEN),
+                        "the pre-state, the merge's reference, round {round}"
+                    );
                 }
-                let after = 4u64;
-                for (shadow, at) in [(&one, a), (&many, b)] {
-                    crate::watch::writing(at, LEN);
-                    bytes(at).copy_from_slice(&title);
-                    bytes(shadow.data() as usize).copy_from_slice(&held);
-                    let card = shadow.card.as_ref().expect("made with one");
-                    *card.dirty.lock().unwrap() = dirty.clone();
-                    *card.sent.lock().unwrap() = super::SentRuns::of(&sent);
-                }
-                let pieces: Vec<(usize, usize)> = (0..3).map(|p| (p * PIECE + 16, (p + 1) * PIECE - 4)).collect();
-                let mut scratch = Vec::new();
-                for &(lo, hi) in &pieces {
-                    one.card_merge_relay(lo, &now[lo..hi], after, &mut scratch);
-                }
-                let addressed: Vec<(usize, usize, usize)> =
-                    pieces.iter().map(|&(lo, hi)| (lo, hi, now.as_ptr() as usize + lo)).collect();
-                let mut notes = crate::land::Notes::default();
-                // SAFETY: the fetched bytes are `now`'s.
-                unsafe { many.land_card(&addressed, after, &mut notes) };
-                notes.flush();
-                assert!(bytes(a) == bytes(b), "title memory, round {round}");
-                assert!(bytes(one.data() as usize) == bytes(many.data() as usize), "the CPU's side, round {round}");
             }
         }
     }
 
     /// Landings of one copy on several threads, the title writing dwords of
-    /// the same blocks, and the title's bytes put into the CPU's side under
+    /// the same blocks, and the title's bytes put into the copy's side under
     /// the shaders' writes ([`Shadow::merge_under_writes`]), all at once. The
     /// card has never received the title's bytes: what is fetched holds older
-    /// ones there, which must not be taken for shaders' writes.
+    /// ones there, which must not be taken for shaders' writes. Run on both
+    /// holders: the dense seam and the shipping sparse holder.
     #[test]
     fn landings_and_title_bytes_going_in_keep_each_others_bytes() {
+        let _serial = super::SPARSE_SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+        for holder in [Holder::Dense, Holder::Sparse] {
+            landings_and_title_bytes_going_in(holder);
+        }
+    }
+
+    /// [`landings_and_title_bytes_going_in_keep_each_others_bytes`] for one pre-state holder.
+    fn landings_and_title_bytes_going_in(holder: Holder) {
         assert!(crate::safecopy::on());
         const BLOCKS: usize = 16;
         const LEN: usize = BLOCKS * PIECE;
         let title = memory(LEN, true);
-        let Some(shadow) = copy_of(title, LEN) else {
+        let Some(shadow) = copy_of(title, LEN, holder) else {
             return; // no host GPU
         };
         shadow.pending.lock().unwrap().push((title, title + LEN));
@@ -9458,6 +9951,9 @@ mod land_tests {
             let last = writer.join().expect("nothing undone");
             assert!((1..LEN / 4).step_by(4 * 331).all(|i| dword(i).load(Ordering::Relaxed) == last));
         });
+        // The holder's bytes are the merge's reference on both holders: the dense side's whole copy,
+        // or the sparse holder's pieces (a piece for every 64 KiB block, declared for the whole copy).
+        assert_eq!(holder_bytes(&shadow, LEN).len(), LEN, "the holder's bytes");
     }
 }
 
@@ -9840,7 +10336,7 @@ fn lookup(address: u64, len: u64, any: bool) -> Option<Arc<Shadow>> {
         // (`crate::inplace::place_for`): the buffer is the title's own
         // memory. Not the big ones `cards` puts in the card's memory: those
         // are read too often to stay in the PC's.
-        let big = cards() && (size >= card_limits().0 || card_all());
+        let big = cards() && size >= card_limits().0;
         // Renderer port 1 (`crate::port`, `VICTORY_PORT_CONSTANTS=1`): the
         // title's 32-bit graphics heap in place, big or not.
         if let Some(placed) = crate::port::place_for(key.0, len, false) {
@@ -9894,7 +10390,7 @@ fn lookup(address: u64, len: u64, any: bool) -> Option<Arc<Shadow>> {
         let admission = card_admission(size);
         // The copies the policy refuses a device-local side are the ones that would stay in
         // system memory: place them over the title's own backing instead, when it can be opened
-        // (`crate::inplace::place_fallback`; off by default, the mirror as the fallback).
+        // (`crate::inplace::place_fallback`; off by default, the CPU side as the fallback).
         if admission.is_err()
             && let Some(placed) = crate::inplace::place_fallback(key.0, len, false)
         {
@@ -9903,31 +10399,22 @@ fn lookup(address: u64, len: u64, any: bool) -> Option<Arc<Shadow>> {
             entry.shadow = Some(shadow);
             return entry.shadow.clone();
         }
-        let sides = buffer_sides(size, card_for, &CARD_BYTES[0])?;
-        let card_only = matches!(sides, Sides::CardOnly(_));
-        let (buffer, data, staging) = match sides {
-            Sides::Two(buffer, data, cpu) => (buffer, data, Some(cpu)),
-            Sides::CardOnly(buffer) => (buffer, std::ptr::null_mut(), None),
-            Sides::One(buffer, data) => (buffer, data, None),
+        let sides = buffer_sides(size, card_for)?;
+        let (buffer, data, carded_copy) = match sides {
+            Sides::Card(buffer) => (buffer, std::ptr::null_mut(), true),
+            Sides::One(buffer, data) => (buffer, data, false),
         };
-        let card = (card_only || staging.is_some()).then(|| {
+        let card = carded_copy.then(|| {
             crate::host::name(&buffer, || format!("title buffer {:#x}+{len:#x} on the card", key.0));
-            if let Some(cpu) = staging.as_ref().and_then(|cpu| cpu.shared()) {
-                crate::host::name(cpu, || format!("title buffer {:#x}+{len:#x}", key.0));
-            }
-            if card_only {
-                NO_MIRROR_BYTES.fetch_add(size, Ordering::Relaxed);
-                NO_MIRROR_COPIES.fetch_add(1, Ordering::Relaxed);
-                tracing::info!(
-                    start = format_args!("{:#x}", key.0),
-                    len,
-                    "a buffer's host copy is in the card's memory with no CPU side yet (VICTORY_NO_MIRROR)"
-                );
-            } else {
-                tracing::info!(start = format_args!("{:#x}", key.0), len, "a buffer's host copy is in the card's memory");
-            }
+            PRE_STATE_NONE_BYTES.fetch_add(size, Ordering::Relaxed);
+            PRE_STATE_NONE_COPIES.fetch_add(1, Ordering::Relaxed);
+            tracing::info!(
+                start = format_args!("{:#x}", key.0),
+                len,
+                "a buffer's host copy is in the card's memory with no CPU side yet: its pre-state is made at its first declared shader write"
+            );
             Card {
-                staging: staging.map_or_else(std::sync::OnceLock::new, std::sync::OnceLock::from),
+                dense_side: std::sync::OnceLock::new(),
                 before: std::sync::OnceLock::new(),
                 before_lock: Mutex::new(()),
                 dirty: Mutex::default(),
@@ -9956,7 +10443,6 @@ fn lookup(address: u64, len: u64, any: bool) -> Option<Arc<Shadow>> {
         }
         let mut shadow = Shadow::new(buffer, data, gpu, key.0, len);
         shadow.card = card;
-        shadow.class_no_mirror = card_only;
         if crate::residency::class_of(&shadow.buffer) != crate::residency::HeapClass::DeviceLocal {
             shadow.fallback = (size, admission.err().unwrap_or(crate::residency::Fallback::AllocationFailed));
             crate::residency::fallback_add(shadow.fallback.0, shadow.fallback.1);
@@ -10370,10 +10856,16 @@ pub(crate) fn by_address(start: u64, len: u64) -> Option<Arc<Shadow>> {
     if !cards() || !host.card_ready() {
         return None;
     }
+    if arena_one() {
+        // S4.1 (design section 155): one host-visible buffer per arena, its CPU mapping the
+        // arena's CPU side. `start` is the two-sided path's low reserved range and means nothing
+        // here; the copy's start is the buffer's GPU virtual address (see [`by_address_one`]).
+        return by_address_one(host, len);
+    }
     // At most `arena_card_most` on the card's own memory, and while the card has room for it
     // ([`crate::resource::card_copy_fits`]); past that the side shaders see is in the PC's memory.
     let room = host.video_memory().is_none_or(|[budget, used, ..]| crate::resource::card_copy_fits(budget, used, len));
-    let (staging, data) = CardCpu::allocate(len)?;
+    let (dense_side, data) = CardCpu::allocate(len)?;
     let on_card = if room && take_under(&ARENA_CARD_BYTES, len, arena_card_most()) {
         let made = host.uav_buffer(len);
         if made.is_none() {
@@ -10391,7 +10883,7 @@ pub(crate) fn by_address(start: u64, len: u64) -> Option<Arc<Shadow>> {
             (buffer, Arena::Spilled)
         }
     };
-    if let Some(cpu) = staging.shared() { crate::host::name(cpu, || format!("title memory {start:#x}+{len:#x} by address, the CPU's side")); }
+    if let Some(cpu) = dense_side.shared() { crate::host::name(cpu, || format!("title memory {start:#x}+{len:#x} by address, the CPU's side")); }
     crate::host::name(&buffer, || format!("title memory {start:#x}+{len:#x} by address"));
     // (Counted down in [`ARENA_CARD_BYTES`] when it goes.)
     // SAFETY: a live buffer.
@@ -10400,7 +10892,7 @@ pub(crate) fn by_address(start: u64, len: u64) -> Option<Arc<Shadow>> {
     shadow.window = true;
     shadow.changes_only.store(true, Ordering::Relaxed);
     shadow.card = Some(Card {
-        staging: std::sync::OnceLock::from(staging),
+        dense_side: std::sync::OnceLock::from(dense_side),
         before: std::sync::OnceLock::new(),
         before_lock: Mutex::new(()),
         dirty: Mutex::default(),
@@ -10413,6 +10905,51 @@ pub(crate) fn by_address(start: u64, len: u64) -> Option<Arc<Shadow>> {
     let shadow = Arc::new(shadow);
     carded(&shadow);
     Some(shadow)
+}
+
+/// The arenas' one buffer (`VICTORY_ARENA_ONE`, stage S4.1): one host-visible buffer per arena
+/// whose CPU mapping is the arena's CPU side, and nothing else. `GPU_UPLOAD` (the card's own
+/// memory the CPU maps) when the BAR and room allow - under the same [`ARENA_CARD_BYTES`]
+/// accounting the two-sided path's card side takes - else a shared system buffer. Either way the
+/// CPU writes and reads the bytes the shaders see, so there is no dense [`CardCpu`] side, no
+/// [`Card`], no send, no `changes_only` and no [`Shadow::resend`]: what shaders store there by
+/// address stays there (it was never brought back), and what title memory writes is merged into
+/// the mapping by [`crate::memory`].
+///
+/// The copy's `start` is the buffer's GPU virtual address, not a title address: the directory
+/// offsets and the heap's views are relative to it, and the CPU side's place in the copy is
+/// `data + offset`. Its CPU side is read by memory's dword merge ([`crate::memory`] `bring` and
+/// `take`): on a BAR host that is a CPU read of mapped VRAM (open question 9.7 of the phase-4
+/// audit); the "title memory by address" report line (pages looked at, KB changed, ms in
+/// bring-ups) is what the arena A/B reads.
+fn by_address_one(host: &crate::host::Host, len: u64) -> Option<Arc<Shadow>> {
+    let mapped_supported = host.mapped_card_memory();
+    let room = host.video_memory().is_none_or(|[budget, used, ..]| crate::resource::card_copy_fits(budget, used, len));
+    // The arena's room on the card is taken only when the mapped class is what will be asked
+    // for; a buffer the host then refuses gives it back and takes the shared memory, as the
+    // two-sided path does. (The pure [`arena_one_where`] makes the same choice, for its test.)
+    let under_cap =
+        arena_one_where(mapped_supported, room, true) == ArenaOne::Mapped && take_under(&ARENA_CARD_BYTES, len, arena_card_most());
+    let want_mapped = arena_one_where(mapped_supported, room, under_cap) == ArenaOne::Mapped;
+    let mapped = if want_mapped { host.mapped_card_buffer(len, true) } else { None };
+    let (buffer, data, arena) = match mapped {
+        Some((buffer, data)) => (buffer, data, Arena::OnCard),
+        None => {
+            if want_mapped {
+                ARENA_CARD_BYTES.fetch_sub(len, Ordering::Relaxed);
+            }
+            let (buffer, data) = host.shared_buffer(len)?;
+            ARENA_SPILLED_BYTES.fetch_add(len, Ordering::Relaxed);
+            (buffer, data, Arena::Spilled)
+        }
+    };
+    crate::host::name(&buffer, || format!("title memory by address: the arena's one buffer +{len:#x}"));
+    // SAFETY: a live buffer.
+    let gpu = unsafe { buffer.GetGPUVirtualAddress() };
+    let mut shadow = Shadow::new(buffer, data, gpu, gpu, len);
+    shadow.window = true;
+    shadow.arena_one = arena;
+    Some(Arc::new(shadow))
 }
 
 /// Copies of title memory outside buffers, by (start, length).
@@ -10428,9 +10965,6 @@ fn loose(address: u64, end: u64, unsized_ask: bool, any: bool) -> Option<Arc<Sha
         let was = shadow.used.load(Ordering::Relaxed);
         if was != now {
             shadow.used.store(now, Ordering::Relaxed);
-            if was >> 32 != now >> 32 {
-                shadow.frames.fetch_add(1, Ordering::Relaxed);
-            }
         }
         if shadow.asked[0].load(Ordering::Relaxed) > address {
             shadow.asked[0].fetch_min(address, Ordering::Relaxed);
@@ -10549,6 +11083,18 @@ fn window_for_ask(address: u64, end: u64, unsized_ask: bool, note: &dyn Fn(&Shad
     Some(shadow)
 }
 
+/// A window of title memory itself, by its title addresses, for [`crate::memory`]'s small title
+/// buffers: what the builder stores in them comes back, so the copy must send title bytes up and
+/// merge the card's writes back into title memory. A one-buffer arena's copy has no card side, no
+/// send and no fetch by design (`by_address_one`), so a title page window must not be built by
+/// `by_address` while the arenas are one-buffer: that mixed use (round-152 F1 of
+/// `docs/research/s4-residual-audit.md`) keyed refresh/declare on a title address against a GPU-VA
+/// span, dropping them. [`crate::memory`] calls this for its small-buffer branch under
+/// `arena_one()`; the `VICTORY_ARENA_ONE=0` control keeps calling `by_address` as before.
+pub(crate) fn window_page(start: u64, len: u64) -> Option<Arc<Shadow>> {
+    made_window(start, len)
+}
+
 /// A new copy of the window `[start, start + len)` of title memory outside
 /// buffers (not yet in [`LOOSE`]).
 fn made_window(start: u64, len: u64) -> Option<Arc<Shadow>> {
@@ -10569,44 +11115,34 @@ fn made_window(start: u64, len: u64) -> Option<Arc<Shadow>> {
         shadow.mapped = true;
         return Some(Arc::new(shadow));
     }
-    // With room for windows on the card (`window_card_most`): shaders get a
-    // buffer there, and the CPU's side beside it. With `card_late`, later.
-    let card_late_blocked = card_late() > 0 && !windows_own();
-    let admission = if card_late_blocked { None } else { Some(window_admission(len)) };
+    // With room for windows on the card (`window_card_most`): shaders get a buffer there; the
+    // CPU's side is the pre-state, made at the window's first declared shader write.
+    let admission = window_admission(len);
     // The windows the policy refuses a device-local side would stay in system memory: place them
     // over the title's own backing when it can be opened (`crate::inplace::place_fallback`).
-    if admission.as_ref().is_some_and(|a| a.is_err())
+    if admission.is_err()
         && let Some(placed) = crate::inplace::place_fallback(start, len, true)
     {
         let shadow = Arc::new(Shadow::placed(placed, start, len, true));
         remember_placed(&shadow);
         return Some(shadow);
     }
-    let card_side: fn(u64) -> Option<ID3D12Resource> =
-        |len| if card_late() > 0 && !windows_own() { None } else { window_card_for(len) };
-    let sides = buffer_sides(len, card_side, &WINDOW_CARD_BYTES)?;
-    let card_only = matches!(sides, Sides::CardOnly(_));
-    let (buffer, data, staging) = match sides {
-        Sides::Two(buffer, data, cpu) => (buffer, data, Some(cpu)),
-        Sides::CardOnly(buffer) => (buffer, std::ptr::null_mut(), None),
-        Sides::One(buffer, data) => (buffer, data, None),
+    let sides = buffer_sides(len, window_card_for)?;
+    let (buffer, data, carded_copy) = match sides {
+        Sides::Card(buffer) => (buffer, std::ptr::null_mut(), true),
+        Sides::One(buffer, data) => (buffer, data, false),
     };
-    let card = (card_only || staging.is_some()).then(|| {
+    let card = carded_copy.then(|| {
         crate::host::name(&buffer, || format!("title memory {start:#x}+{len:#x} on the card"));
-        if let Some(cpu) = staging.as_ref().and_then(|cpu| cpu.shared()) {
-            crate::host::name(cpu, || format!("title memory {start:#x}+{len:#x}"));
-        }
-        if card_only {
-            NO_MIRROR_BYTES.fetch_add(len, Ordering::Relaxed);
-            NO_MIRROR_COPIES.fetch_add(1, Ordering::Relaxed);
-            tracing::info!(
-                start = format_args!("{start:#x}"),
-                len,
-                "a window's host copy is in the card's memory with no CPU side yet (VICTORY_NO_MIRROR)"
-            );
-        }
+        PRE_STATE_NONE_BYTES.fetch_add(len, Ordering::Relaxed);
+        PRE_STATE_NONE_COPIES.fetch_add(1, Ordering::Relaxed);
+        tracing::info!(
+            start = format_args!("{start:#x}"),
+            len,
+            "a window's host copy is in the card's memory with no CPU side yet: its pre-state is made at its first declared shader write"
+        );
         Card {
-            staging: staging.map_or_else(std::sync::OnceLock::new, std::sync::OnceLock::from),
+            dense_side: std::sync::OnceLock::new(),
             before: std::sync::OnceLock::new(),
             before_lock: Mutex::new(()),
             dirty: Mutex::default(),
@@ -10628,10 +11164,7 @@ fn made_window(start: u64, len: u64) -> Option<Arc<Shadow>> {
     let mut shadow = Shadow::new(buffer, data, gpu, start, len);
     shadow.window = true;
     shadow.card = card;
-    shadow.class_no_mirror = card_only;
-    if let Some(admission) = admission
-        && crate::residency::class_of(&shadow.buffer) != crate::residency::HeapClass::DeviceLocal
-    {
+    if crate::residency::class_of(&shadow.buffer) != crate::residency::HeapClass::DeviceLocal {
         shadow.fallback = (len, admission.err().unwrap_or(crate::residency::Fallback::AllocationFailed));
         crate::residency::fallback_add(shadow.fallback.0, shadow.fallback.1);
     }
@@ -12119,6 +12652,61 @@ mod wide_chunk_tests {
 }
 
 #[cfg(test)]
+mod arena_one_device_tests {
+    use super::by_address_one;
+    use windows::Win32::Foundation::HANDLE;
+    use windows::Win32::Graphics::Direct3D12::*;
+    use windows::core::Interface;
+
+    /// The S4.1 one-buffer arena: one host-visible buffer whose CPU mapping is the arena's CPU
+    /// side. The CPU writes the mapping (as memory.rs's merge does), a copy of the buffer on the
+    /// card reads those bytes back, and they are what the CPU wrote. Skipped where there is no
+    /// device, or no CPU-mapped card memory (GPUUploadHeapSupported); the shared fallback's choice
+    /// is pinned by arena_one_switch_tests::the_one_buffer_is_mapped_only_when_the_bar_the_room_and_the_cap_allow.
+    #[test]
+    fn the_one_buffer_arena_takes_the_cpu_bytes_to_the_card() {
+        let Some(host) = crate::host::host() else { return };
+        if !host.mapped_card_memory() {
+            eprintln!("no CPU-mapped card memory here: the one-buffer arena's mapped class is skipped");
+            return;
+        }
+        const LEN: usize = 64 << 10;
+        let shadow = by_address_one(host, LEN as u64).expect("one arena buffer");
+        assert!(shadow.one_buffer_arena(), "the one-buffer path's copy");
+        assert!(shadow.arena_one == super::Arena::OnCard, "the mapped class this test is for (the BAR and room allow it)");
+        assert!(!shadow.carded(), "no Card, no send path");
+        assert_eq!(shadow.span().1 as usize, LEN);
+        assert_eq!(shadow.span().0, shadow.buffer_gpu(), "the arena's start is the buffer's GPU virtual address");
+        assert!(!shadow.data().is_null(), "its CPU side is the mapping");
+        // The bytes memory.rs writes as `ours`: the mapping the shaders read.
+        let bytes: Vec<u8> = (0..LEN).map(|i| (i * 31 + i / 251) as u8).collect();
+        // SAFETY: the mapping holds LEN bytes, the buffer was just made for this test.
+        unsafe { std::ptr::copy_nonoverlapping(bytes.as_ptr(), shadow.data(), LEN) };
+        let (back, data) = host.shared_buffer(LEN as u64).expect("a buffer the CPU reads back");
+        // SAFETY: a queue, an allocator, a list and a fence of the test's own on the host's
+        // device; the copy runs before the fence is waited for and nothing reads before then.
+        let read = unsafe {
+            let device = &host.device;
+            let queue: ID3D12CommandQueue = device
+                .CreateCommandQueue(&D3D12_COMMAND_QUEUE_DESC { Type: D3D12_COMMAND_LIST_TYPE_DIRECT, ..Default::default() })
+                .unwrap();
+            let allocator: ID3D12CommandAllocator = device.CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT).unwrap();
+            let list: ID3D12GraphicsCommandList =
+                device.CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, &allocator, None).unwrap();
+            list.CopyBufferRegion(&back, 0, &shadow.buffer, 0, LEN as u64);
+            list.Close().unwrap();
+            queue.ExecuteCommandLists(&[Some(list.cast().unwrap())]);
+            let fence: ID3D12Fence = device.CreateFence(0, D3D12_FENCE_FLAG_NONE).unwrap();
+            queue.Signal(&fence, 1).unwrap();
+            // No event: returns when the fence is there.
+            fence.SetEventOnCompletion(1, HANDLE::default()).unwrap();
+            std::slice::from_raw_parts(data, LEN).to_vec()
+        };
+        assert_eq!(read, bytes, "the card reads what the CPU wrote into the arena's one buffer");
+    }
+}
+
+#[cfg(test)]
 mod arena_card_tests {
     use super::take_under;
     use std::sync::atomic::{AtomicU64, Ordering};
@@ -12259,34 +12847,97 @@ mod pre_state_tests {
             }
         }
     }
+
+    /// The dense and the sparse holder take the same bytes through the same operations - a title
+    /// write and the three-way merge of a fetched piece - so the holder a copy gets is its
+    /// reference either way (the sparse-vs-dense differential; the lazy fallback of S4.2 is the
+    /// dense one).
+    #[test]
+    fn the_dense_and_sparse_holders_take_the_same_bytes() {
+        let _serial = super::SPARSE_SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+        assert!(crate::safecopy::on());
+        const LEN: usize = 3 * PIECE;
+        let mut cells = vec![0u8; LEN];
+        let dense = PreState::dense(cells.as_mut_ptr(), LEN as u64);
+        let sparse = PreState::dense(std::ptr::null_mut(), LEN as u64);
+        assert!(sparse.install_sparse(0), "the sparse holder");
+        assert!(sparse.ensure(0, LEN), "the pieces this differential uses are made");
+        let mut seed = 0x9e37_79b9_7f4a_7c15u64;
+        let mut random = move || {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            (seed >> 8) as usize
+        };
+        let same_bytes = |round: usize| {
+            for piece in 0..LEN / PIECE {
+                assert_eq!(
+                    dense.bytes(piece * PIECE, PIECE),
+                    sparse.bytes(piece * PIECE, PIECE),
+                    "the holders' bytes in piece {piece}, round {round}"
+                );
+            }
+        };
+        for round in 0..200usize {
+            // A title write into both holders (a send, or a buffer copy at its place).
+            let at = random() % LEN;
+            let n = (1 + random() % 2000).min(LEN - at);
+            let bytes: Vec<u8> = (0..n).map(|_| random() as u8).collect();
+            assert!(dense.write(at, &bytes), "dense write, round {round}");
+            assert!(sparse.write(at, &bytes), "sparse write, round {round}");
+            same_bytes(round);
+            // The merge of a fetched piece, through each holder: title memory and the reference
+            // must come out the same.
+            let piece = random() % (LEN / PIECE);
+            let lo = piece * PIECE;
+            let mut card: Vec<u8> = dense.bytes(lo, PIECE).expect("dense bytes").to_vec();
+            for _ in 0..random() % 8 {
+                let i = random() % PIECE;
+                card[i] = random() as u8;
+            }
+            let mut title_now: Vec<u8> = (0..PIECE).map(|_| random() as u8).collect();
+            for _ in 0..random() % 8 {
+                let i = random() % PIECE;
+                title_now[i] = random() as u8;
+            }
+            let mut expected: Option<(Vec<u8>, Vec<u8>)> = None;
+            for (which, holder) in [("dense", &dense), ("sparse", &sparse)] {
+                let mut title = vec![0u8; PIECE];
+                // SAFETY: the title page is PIECE bytes and the merge writes neither `card` nor
+                // the holder's mapping beyond the piece (`lo` is inside it).
+                unsafe { std::ptr::copy_nonoverlapping(title_now.as_ptr(), title.as_mut_ptr(), PIECE) };
+                let held = holder.ptr(lo).expect("the holder has the piece");
+                let merged = unsafe { crate::safecopy::merge(title.as_mut_ptr(), card.as_ptr(), held, PIECE, false) };
+                assert!(merged.there, "the {which} merge, round {round}");
+                let after_title = title.to_vec();
+                let after_held = holder.bytes(lo, PIECE).expect("the holder's piece").to_vec();
+                match &expected {
+                    None => expected = Some((after_title, after_held)),
+                    Some((t, h)) => {
+                        assert_eq!(t, &after_title, "the holders' title memory, round {round}");
+                        assert_eq!(h, &after_held, "the holders' reference, round {round}");
+                    }
+                }
+            }
+        }
+    }
 }
 
 
 
 #[cfg(test)]
-mod no_mirror_tests {
-    use super::{CardCpu, PRIVATE_CPU_BYTES, Shadow};
-    use std::sync::atomic::Ordering;
-    use windows_sys::Win32::System::Memory::{MEM_COMMIT, MEM_RESERVE, PAGE_READWRITE, VirtualAlloc};
+mod promotion_tests {
+    use super::Shadow;
 
-    /// A private-pages mirror of `size` bytes, as `CardCpu::allocate` makes one when the file
-    /// arena is off.
-    fn private_mirror(size: u64) -> (CardCpu, *mut u8) {
-        // SAFETY: fresh, zero-filled process pages of `size`, owned by the returned mirror.
-        let data = unsafe { VirtualAlloc(std::ptr::null(), size as usize, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE) };
-        assert!(!data.is_null(), "a private mirror of {size} bytes");
-        PRIVATE_CPU_BYTES.fetch_add(size, Ordering::Relaxed);
-        (CardCpu::Private { address: data as usize, size }, data.cast())
-    }
-
-    /// The class's invariant before its first declaration: a carded copy with no CPU side, whose
-    /// refresh notes what must go up and copies nothing.
+    /// The invariant before the first declaration: a carded copy is holder-less - no CPU side, no
+    /// pre-state - and its refresh notes what must go up and copies nothing.
     #[test]
     fn a_copy_with_no_cpu_side_reports_it_and_its_refresh_only_notes_the_send() {
+        let _serial = super::SPARSE_SERIAL.lock().unwrap_or_else(|e| e.into_inner());
         let title = vec![0x5Au8; 8192];
         let start = title.as_ptr() as u64;
         let shadow = Shadow::unbacked_lazy(start, title.len() as u64);
-        assert!(shadow.no_mirror());
+        assert!(shadow.has_no_pre_state());
         assert!(shadow.data().is_null());
         assert!(shadow.card_data().is_null());
         shadow.copy(start as usize, start as usize + title.len());
@@ -12295,34 +12946,45 @@ mod no_mirror_tests {
         assert!(shadow.data().is_null(), "the refresh copied nothing: there is no CPU side yet");
     }
 
-    /// The promotion: the mirror is filled with title memory's bytes, the CPU side is
-    /// published, and the class is left.
+    /// The lazy dense stock fallback (H4, design section 155): when the sparse pieces cannot be
+    /// made, promotion allocates a dense CPU side **at that moment** - never eagerly with the
+    /// copy - fills it from title memory, counts it as "fell back whole", and the pre-state's
+    /// dense variant is the merge's reference. (The seam's dense pages need no device.)
     #[test]
-    fn promotion_fills_the_declared_ranges_from_title_memory_and_publishes_them() {
+    fn a_refused_sparse_pre_state_falls_back_whole_to_the_lazy_dense_side() {
+        let _serial = super::SPARSE_SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+        use super::{fallback_seams_for_test, pre_state_fallback_stats};
         let mut title = vec![0u8; 8192];
         for (i, byte) in title.iter_mut().enumerate() {
             *byte = (i % 251) as u8;
         }
         let start = title.as_ptr() as u64;
         let shadow = Shadow::unbacked_lazy(start, title.len() as u64);
-        assert!(shadow.no_mirror());
+        assert!(shadow.has_no_pre_state());
+        assert!(shadow.data().is_null(), "no CPU side before the declaration");
         let size = shadow.card.as_ref().unwrap().size;
-        let (cpu, data) = private_mirror(size);
-        shadow.promote_with(cpu, data);
-        assert!(!shadow.no_mirror());
-        assert!(!shadow.data().is_null());
-        // SAFETY: the mirror maps `size` bytes and the fill wrote the copy's `len` of them.
-        let mirror = unsafe { std::slice::from_raw_parts(shadow.data(), title.len()) };
-        assert_eq!(mirror, &title[..], "the declared range holds title memory's bytes");
-        assert!(shadow.card.as_ref().unwrap().staging.get().is_some(), "the mirror is installed");
-        assert!(!PRIVATE_CPU_BYTES.load(Ordering::Relaxed).eq(&0) || true);
+        let before = pre_state_fallback_stats();
+        fallback_seams_for_test(true, true);
+        let promoted = shadow.promote(&[(start as usize + 100, start as usize + 400)]);
+        fallback_seams_for_test(false, false);
+        assert!(promoted, "the lazy dense fallback is taken when the pieces are refused");
+        assert!(!shadow.has_no_pre_state(), "the copy has its reference now");
+        assert!(shadow.data().is_null(), "still no CPU side: the pre-state is the reference");
+        assert!(shadow.title_sends(), "its sends read title memory, not the dense reference");
+        assert!(shadow.card_data().is_null(), "no CPU side for a title-address copy");
+        let held = shadow.pre_state_bytes(0, title.len()).expect("the dense fallback's bytes");
+        assert_eq!(held, &title[..], "filled whole from title memory");
+        assert!(shadow.card.as_ref().unwrap().dense_side.get().is_some(), "the dense fallback's storage is installed");
+        assert_eq!(pre_state_fallback_stats(), [before[0] + 1, before[1] + size], "counted as fell back whole");
     }
 
-    /// The sparse promotion (VICTORY_PRE_STATE=sparse): the declared range's piece is made and
-    /// filled from title memory, the refresh still copies nothing, a later declaration adds its
-    /// piece only, and the holder is the copy's reference.
+    /// The sparse promotion (the shipping holder): the declared range's piece is made and filled
+    /// from title memory, the copy has no `data` and its sends read title memory (`title_sends`),
+    /// the refresh stores nothing but notes the range, a later declaration adds its piece only, and
+    /// the pieces are the merge's reference.
     #[test]
     fn a_sparse_promotion_keeps_only_the_declared_pieces_as_the_reference() {
+        let _serial = super::SPARSE_SERIAL.lock().unwrap_or_else(|e| e.into_inner());
         super::sparse_pre_state_for_test();
         let piece = super::PIECE;
         let mut title = vec![0u8; 3 * piece];
@@ -12331,11 +12993,14 @@ mod no_mirror_tests {
         }
         let start = title.as_ptr() as u64;
         let shadow = Shadow::unbacked_lazy(start, title.len() as u64);
-        assert!(shadow.class_no_mirror());
+        assert!(shadow.has_no_pre_state(), "no holder until the first declaration");
         let before = super::pre_state_stats();
         let (a, b) = (start as usize + piece + 100, start as usize + piece + 400);
         assert!(shadow.declare_pre_state(&[(a, b)]));
         assert!(shadow.pre_state.is_sparse());
+        assert!(shadow.title_sends(), "the send source is title memory, not a CPU side");
+        assert!(shadow.card_data().is_null(), "no CPU side for a title-address copy");
+        assert!(shadow.data().is_null(), "the copy has no CPU side");
         // The declared piece holds title memory's bytes, and no other piece was made.
         assert_eq!(
             shadow.pre_state.bytes_mut(piece + 100, 16).expect("the declared piece exists"),
@@ -12343,9 +13008,10 @@ mod no_mirror_tests {
         );
         assert!(shadow.pre_state.bytes_mut(0, 16).is_none(), "no piece before its declaration");
         let after = super::pre_state_stats();
-        assert_eq!(after[0], before[0] + 1, "one piece");
+        // (The process-wide piece figures also see other tests' holders: count this copy's own.)
+        assert_eq!(shadow.sparse_pieces().expect("a sparse holder").len(), 1, "one piece");
         assert_eq!(after[2], before[2] + 1, "one copy holding a sparse pre-state");
-        // The refresh copies nothing: the class's sends read title memory, not a mirror.
+        // The refresh copies nothing: the class's sends read title memory, not a CPU side.
         shadow.copy(a, b);
         assert!(shadow.data().is_null());
         assert_eq!(
@@ -12355,8 +13021,7 @@ mod no_mirror_tests {
         // A later declaration adds its piece; the first keeps its bytes.
         let (c, d) = (start as usize + 2 * piece + 10, start as usize + 2 * piece + 20);
         assert!(shadow.declare_pre_state(&[(c, d)]));
-        let end = super::pre_state_stats();
-        assert_eq!(end[0], before[0] + 2, "two pieces");
+        assert_eq!(shadow.sparse_pieces().expect("the same sparse holder").len(), 2, "two pieces");
         assert_eq!(
             shadow.pre_state.bytes_mut(piece + 100, 16).expect("the first piece stays"),
             &title[piece + 100..piece + 116]
@@ -12372,6 +13037,7 @@ mod no_mirror_tests {
     /// did not have is made and filled from title memory.
     #[test]
     fn a_declaration_keeps_the_piece_a_flight_in_the_air_is_compared_against() {
+        let _serial = super::SPARSE_SERIAL.lock().unwrap_or_else(|e| e.into_inner());
         super::sparse_pre_state_for_test();
         let piece = super::PIECE;
         let mut title = vec![0u8; 2 * piece];
@@ -12434,13 +13100,117 @@ mod no_mirror_tests {
 
 
 #[cfg(test)]
+mod sparse_race_tests {
+    use super::{
+        PIECE, RACE_PIECE_GONE, Shadow, W_DECL, W_REFRESH, gen_writer, sparse_echo_stats, sparse_race_check_for_test, sparse_race_line,
+        sparse_race_report, sparse_race_reset_for_test, sparse_race_stats,
+    };
+    /// The sparse figures are process-wide: the sparse test modules take the shared serial so the
+    /// deltas and witness figures they assert are theirs.
+    fn serial() -> std::sync::MutexGuard<'static, ()> {
+        super::SPARSE_SERIAL.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// A sparse piece's generation changes through two write paths (the declaration's fill and the
+    /// refresh's fill), the writer tags name the paths, and a reader that reads the generation before
+    /// and after a write detects the change (design section 150's next stage).
+    #[test]
+    fn a_pieces_generation_changes_when_two_paths_write_it_and_a_reader_detects_it() {
+        let _serial = serial();
+        super::sparse_pre_state_for_test();
+        sparse_race_check_for_test(true);
+        let piece = PIECE;
+        let title: Vec<u8> = (0..3 * piece).map(|i| (i % 251) as u8).collect();
+        let start = title.as_ptr() as u64;
+        let shadow = Shadow::unbacked_lazy(start, title.len() as u64);
+        // The declaration's fill stamps the piece with its own tag.
+        assert!(shadow.declare_pre_state(&[(start as usize + 100, start as usize + 200)]));
+        let declared = shadow.pre_state.stamp_of(100).expect("the declaration stamped the piece");
+        assert_eq!(gen_writer(declared), W_DECL);
+        // The reader's snapshot, then the refresh path (a title-sends copy: `copy` fills the piece
+        // from title memory), and the generation is what the reader sees change.
+        let before = shadow.pre_state.stamp_of(100).expect("the piece is stamped");
+        shadow.copy(start as usize + 100, start as usize + 200);
+        let after = shadow.pre_state.stamp_of(100).expect("the refresh stamped the piece");
+        assert_eq!(gen_writer(after), W_REFRESH, "the refresh's fill is tagged as such");
+        assert_ne!(before, after, "the reader sees the generation change");
+        assert_ne!(declared, after);
+        // The piece holds the refresh's bytes (title memory's, which did not change).
+        assert_eq!(shadow.pre_state.bytes(100, 16).expect("the piece"), &title[100..116]);
+        sparse_race_check_for_test(false);
+    }
+
+    /// The line is printed with every figure at zero when the switch is on (through the test
+    /// setter): a clean run's report then proves the witness was armed. The report adds the samples
+    /// when there are any.
+    #[test]
+    fn the_race_line_prints_zeros_with_the_switch_on() {
+        let _serial = serial();
+        sparse_race_check_for_test(true);
+        sparse_race_reset_for_test();
+        let line = sparse_race_line();
+        assert!(
+            line.starts_with("; sparse race witness (VICTORY_SPARSE_RACE_CHECK): 0 declaration-write stamp changes"),
+            "{line}"
+        );
+        assert_eq!(line.matches(" 0 ").count(), 7, "all seven figures are zero: {line}");
+        assert_eq!(sparse_race_report(), line, "with no sample the report is the line");
+        // A witness keeps a sample, and the report prints it: copy, offsets, generations and path.
+        let title = vec![0x33u8; 2 * PIECE];
+        let start = title.as_ptr() as u64;
+        let shadow = Shadow::unbacked_lazy(start, title.len() as u64);
+        super::race_seen(RACE_PIECE_GONE, &shadow, 0x40, 16, Some(7), None, "test-site");
+        let report = sparse_race_report();
+        assert!(report.contains("samples"), "{report}");
+        assert!(report.contains("test-site"), "{report}");
+        assert_ne!(report, line);
+        sparse_race_reset_for_test();
+        sparse_race_check_for_test(false);
+    }
+
+    /// A declaration fill under a merge's write is counted (the per-copy count a merge body holds,
+    /// [`Shadow::ref_writing`]); the locked call path (`promote`'s fill, which holds `merging` itself)
+    /// is not the fill-under-another-thread's-lock the E6 probe counts, and with no merge writing
+    /// there is nothing for the witness's fill-under-merge figure either.
+    #[test]
+    fn a_fill_under_a_merge_write_is_counted_and_the_locked_path_is_not() {
+        let _serial = serial();
+        super::sparse_pre_state_for_test();
+        sparse_race_check_for_test(true);
+        sparse_race_reset_for_test();
+        let piece = PIECE;
+        let title = vec![0x5Au8; 2 * piece];
+        let start = title.as_ptr() as u64;
+        let range = (start as usize + 100, start as usize + 200);
+        let shadow = Shadow::unbacked_lazy(start, title.len() as u64);
+        // The locked call path: `promote` takes `merging.write` itself and fills under it, with no
+        // merge writing the copy: nothing is counted under a merge.
+        assert!(shadow.promote(&[range]), "the holder is made");
+        assert_eq!(sparse_race_stats()[4], 0, "no merge was writing: the locked fill is not counted under one");
+        // A merge (a card merge takes no `merging` lock) is writing this copy's piece: the next
+        // declaration fill runs under it.
+        shadow.ref_writing_for_test(1);
+        let before = sparse_race_stats();
+        assert!(shadow.declare_pre_state(&[range]), "the fill is made");
+        let after = sparse_race_stats();
+        assert_eq!(after[4], before[4] + 1, "the fill under the merge is counted");
+        shadow.ref_writing_for_test(0);
+        // The locked path's own probe: `promote` holds `merging.write`, so its try_write must not be
+        // taken for another thread's (SPARSE_ECHO's figure 0, the merge-during-declaration pair).
+        let lazy = Shadow::unbacked_lazy(start, title.len() as u64);
+        let echo_before = sparse_echo_stats()[0];
+        assert!(lazy.promote(&[(start as usize + 300, start as usize + 400)]));
+        assert_eq!(sparse_echo_stats()[0], echo_before, "the locked path does not probe its own lock");
+        assert_eq!(sparse_race_stats()[4], after[4], "still no merge writing: nothing is counted");
+        sparse_race_check_for_test(false);
+    }
+}
+
+#[cfg(test)]
 mod sparse_pre_state_tests {
     use super::{PIECE, PreState, pre_state_stats};
     use windows_sys::Win32::System::Memory::{MEM_COMMIT, MEM_RELEASE, MEM_RESERVE, PAGE_READWRITE, VirtualAlloc, VirtualFree};
 
-    /// The holder's figures are process-wide: the module's two tests run one at a time so the
-    /// counts they assert are theirs.
-    static SERIAL: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
     /// A page of ours for the title's bytes, as the merge reads them.
     struct Page(*mut u8);
@@ -12465,7 +13235,7 @@ mod sparse_pre_state_tests {
     /// the figures count them.
     #[test]
     fn the_sparse_holder_stores_only_the_pieces_it_is_given() {
-        let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+        let _serial = super::SPARSE_SERIAL.lock().unwrap_or_else(|e| e.into_inner());
         let holder = PreState::dense(std::ptr::null_mut(), (2 * PIECE) as u64);
         assert!(holder.is_none());
         let before = pre_state_stats();
@@ -12488,17 +13258,12 @@ mod sparse_pre_state_tests {
         assert_eq!(holder.bytes(PIECE + 100, 200), Some(&data[..]));
         // SAFETY: inside the piece's mapping.
         assert_eq!(unsafe { *holder.ptr(PIECE + 100).expect("the piece has the pointer") }, data[0]);
-        // The send's bytes fill only the pieces that exist.
-        let source = vec![7u8; 4096];
-        assert_eq!(holder.fill(source.as_ptr(), PIECE, 4096), 4096);
-        assert_eq!(holder.bytes_mut(PIECE, 4096).expect("the piece has the bytes"), &source[..]);
-        assert_eq!(holder.fill(source.as_ptr(), 0, 4096), 0, "no piece there: nothing taken");
     }
 
     /// The merge's reference through a sparse piece is the three-way rule, as through a dense one.
     #[test]
     fn the_merge_reads_a_sparse_piece_as_its_reference() {
-        let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+        let _serial = super::SPARSE_SERIAL.lock().unwrap_or_else(|e| e.into_inner());
         assert!(crate::safecopy::on());
         let title = Page::new();
         let sent: Vec<u8> = (0..PIECE).map(|i| (i * 37 % 251) as u8).collect();
@@ -12543,5 +13308,34 @@ mod window_reuse_tests {
         assert!(Arc::ptr_eq(&found, &small), "the smallest covering window, not the big one");
         assert!(covering_near(&map, 0x1800, 0x2_0000).is_some(), "the big window covers the wider ask");
         assert!(covering_near(&map, 0x30_0000, 0x30_1000).is_none(), "no window holds it");
+    }
+}
+
+#[cfg(test)]
+mod window_page_device_tests {
+    use super::{arena_one, by_address, window_page};
+
+    /// Round-152 F1 (`docs/research/s4-residual-audit.md`): a title page window asks for its own copy
+    /// and keeps the title page as its span, whichever arena mode holds the arenas. Before the fix
+    /// the small-buffer window branch called `by_address`, whose one-buffer route gives the copy the
+    /// arena buffer's GPU virtual address as its span, and the refreshes/write declarations the
+    /// window's caller keys on the title address were clamped away. Skipped where there is no device
+    /// or no window memory.
+    #[test]
+    fn a_title_window_keeps_the_title_page_while_the_arena_gives_the_buffer_address() {
+        let Some(_host) = crate::host::host() else { return };
+        let (page, len) = (0x8_0000u64, 64 << 10);
+        let Some(window) = window_page(page, len) else {
+            eprintln!("no window memory here: the window copy's span is skipped");
+            return;
+        };
+        assert_eq!(window.span(), (page, len), "the window keeps the title page's addresses");
+        assert!(!window.one_buffer_arena(), "the window is not the one-buffer arena's copy");
+        if arena_one() {
+            // What the branch must NOT get: the arena's copy, whose span is its buffer's GPU VA.
+            let arena = by_address(page, len).expect("the one-buffer arena copy");
+            assert!(arena.one_buffer_arena(), "the arena copy is the one-buffer one");
+            assert_ne!(arena.span().0, page, "the arena copy's span is the buffer's GPU address, not a title page");
+        }
     }
 }

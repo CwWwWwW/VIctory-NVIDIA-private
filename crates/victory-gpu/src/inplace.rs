@@ -67,7 +67,8 @@ pub(crate) fn probe_level() -> u8 {
 /// where it can be opened, so the system-memory copy and its refresh are not made ([`place_fallback`]).
 /// 1/2: the older first mechanism, which places every copy whose memory opens ([`place_for`]);
 /// 0 turns the class off. With the launcher's `VICTORY_CARD_BUFFERS_MIN_KB=64` (or
-/// `VICTORY_CARD_ALL`) every registered title buffer is carded, so 1/2 then place windows only.
+/// a card-copy size line under 64 KiB) every registered title buffer is carded, so 1/2 then place
+/// windows only.
 ///
 /// What stage 1 covers is private memory (`XMemVirtualAlloc`'s). View
 /// memory (the page pool) is turned down here: its section is made

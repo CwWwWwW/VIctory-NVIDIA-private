@@ -745,30 +745,49 @@ impl HostPipeline {
             let linked_ps;
             let mut ms = code(0);
             let mut ps = code(1);
+            let mut linked = false;
             if mesh_shader.translated()?.mesh_requires_link {
-                use crate::shader_cache::{linked_shader, MeshLink};
-                linked_ps = stages
-                    .get(1)
-                    .map(|(pixel, _)| {
-                        linked_shader(
-                            &pixel.container,
-                            MeshLink::Pixel { masked: pixel.masked },
-                        )
-                    })
-                    .transpose()
-                    .inspect_err(|error| tracing::warn!(%error, ?shaders, "pixel signature link failed"))
-                    .ok()?;
-                let pixel_dxil = linked_ps.as_ref().map(|pixel| pixel.dxil.as_slice());
-                linked_ms = linked_shader(&mesh_shader.container, MeshLink::Mesh(pixel_dxil))
-                    .inspect_err(|error| tracing::warn!(%error, ?shaders, "mesh signature link failed"))
-                    .ok()?;
-                let bytecode = |bytes: &[u8]| D3D12_SHADER_BYTECODE {
-                    pShaderBytecode: bytes.as_ptr().cast(),
-                    BytecodeLength: bytes.len(),
-                };
-                ms = bytecode(&linked_ms.dxil);
-                if let Some(shader) = &linked_ps {
-                    ps = bytecode(&shader.dxil);
+                // A mesh over the public 32 KiB output limit can only be narrowed against the
+                // pixel program that reads it (design 183 / docs/research/mesh-link-investigation.md
+                // section 6.1a): with no pixel stage there is nothing to prune against, and the
+                // pixel-less link form has never been created or drawn on the GPU (the depth-only
+                // PSOs in the saved runs are unlinked library loads). Keep the unlinked program
+                // and let the host decide instead of translating an untested form.
+                if stages.get(1).is_none() {
+                    tracing::info!(
+                        ?shaders,
+                        "a mesh over the output limit has no pixel stage: kept unlinked (design 183)"
+                    );
+                } else {
+                    use crate::shader_cache::{linked_shader, MeshLink};
+                    linked_ps = stages
+                        .get(1)
+                        .map(|(pixel, _)| {
+                            linked_shader(
+                                &pixel.container,
+                                MeshLink::Pixel { masked: pixel.masked },
+                            )
+                        })
+                        .transpose()
+                        .inspect_err(|error| {
+                            tracing::warn!(%error, ?shaders, "pixel signature link failed")
+                        })
+                        .ok()?;
+                    let pixel_dxil = linked_ps.as_ref().map(|pixel| pixel.dxil.as_slice());
+                    linked_ms = linked_shader(&mesh_shader.container, MeshLink::Mesh(pixel_dxil))
+                        .inspect_err(|error| {
+                            tracing::warn!(%error, ?shaders, "mesh signature link failed")
+                        })
+                        .ok()?;
+                    let bytecode = |bytes: &[u8]| D3D12_SHADER_BYTECODE {
+                        pShaderBytecode: bytes.as_ptr().cast(),
+                        BytecodeLength: bytes.len(),
+                    };
+                    ms = bytecode(&linked_ms.dxil);
+                    if let Some(shader) = &linked_ps {
+                        ps = bytecode(&shader.dxil);
+                    }
+                    linked = true;
                 }
             }
             let name = super::library::name(
@@ -789,8 +808,13 @@ impl HostPipeline {
                     return None;
                 }
             };
-            tracing::info!(?shaders, "host mesh pipeline");
-            crate::host::name(&pso, || format!("{shaders:?}"));
+            // `linked` distinguishes the created-variant line the DRED capture needs (design 183,
+            // investigation gap G3): the linked PSO is the one the stopped list must show created
+            // and drawn, and its debug name carries the suffix too.
+            tracing::info!(?shaders, linked, "host mesh pipeline");
+            crate::host::name(&pso, || {
+                if linked { format!("{shaders:?} linked") } else { format!("{shaders:?}") }
+            });
             return Some(HostPipeline {
                 compute: false,
                 mesh: true,

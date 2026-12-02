@@ -154,7 +154,7 @@ fn parse_pagefile(entry: &str, system_drive: &str) -> Option<Pagefile> {
     Some(Pagefile { root: format!(r"{}\", drive.to_ascii_uppercase()), max_mb })
 }
 
-/// Free space the volume a file's path lies on has, in MB: what the file-backed mirror arena's
+/// Free space the volume a file's path lies on has, in MB: what the file-backed pre-state arena's
 /// virtual reserve may take. None when the path is not on a plain drive or the query fails.
 pub(crate) fn volume_free_mb(path: &std::path::Path) -> Option<u64> {
     let mut parts = path.components();
@@ -620,7 +620,7 @@ pub(crate) fn fallback_freed(bytes: u64, why: Fallback) {
 
 /// Directly backed copies: not copies at all, but buffers placed over the title's own memory
 /// (`crate::inplace`, `crate::port`), so the GPU reads and writes the original backing bytes and
-/// no mirror, refresh, send, compare or copy-back exists for them. Counted while they live and
+/// no CPU side, refresh, send, compare or copy-back exists for them. Counted while they live and
 /// since the start, windows and title buffers.
 const DIRECT: usize = 2;
 static DIRECT_LIVE: [[AtomicU64; 2]; DIRECT] = [const { [const { AtomicU64::new(0) }; 2] }; DIRECT];
@@ -813,7 +813,7 @@ fn placement_text(memory: Option<[[u64; 4]; 2]>, always: bool) -> Option<String>
     // by class. Empty until shadow.rs calls decide(), which the next step of the PC-native memory
     // work does (docs/pc-native-memory.md).
     let placement = crate::placement::line();
-    let mirrors = crate::shadow::mirror_line();
+    let pre_state = crate::shadow::pre_state_line();
     // The under-write merges of the stage-2/3 path (design section 133): pages merged, pages left
     // unread because their pre-state had no piece there, and how much merged.
     let under = crate::shadow::under_writes_line().map_or_else(String::new, |line| format!("; {line}"));
@@ -822,7 +822,6 @@ fn placement_text(memory: Option<[[u64; 4]; 2]>, always: bool) -> Option<String>
     // resets, preludes given back and preludes re-recorded were checked, and
     // whether any found the submission that names the list still in the air.
     let in_flight = crate::host::in_flight_line().map_or_else(String::new, |line| format!("; {line}"));
-    let send_source = crate::host::send_source_line().map_or_else(String::new, |line| format!("; {line}"));
     let allocator_trims = format!(
         "allocators taken anew {} (lists) + {} (preludes)",
         crate::host::ALLOCATOR_TRIMS[0].load(std::sync::atomic::Ordering::Relaxed),
@@ -833,7 +832,7 @@ fn placement_text(memory: Option<[[u64; 4]; 2]>, always: bool) -> Option<String>
          device-local {dl_n} ({dl_mb} MB), CPU-visible {cv_n} ({cv_mb} MB), staging {up_n} ({up_mb} MB), \
          readback {rb_n} ({rb_mb} MB), CPU-mapped VRAM {mv_n} ({mv_mb} MB), other {ot_n} ({ot_mb} MB); copies whose \
          GPU-visible side is system memory, alive {live_count} ({live_mb} MB){detail}, {total_count} ({total_mb} MB) \
-         made since the start{direct_detail}; DXGI local {local_used}/{local_budget} MB, shared {shared_used}/{shared_budget} MB; {placement}; {mirrors}; {mapped_readonly}; {allocator_trims}{under}{in_flight}{send_source}"
+         made since the start{direct_detail}; DXGI local {local_used}/{local_budget} MB, shared {shared_used}/{shared_budget} MB; {placement}; {pre_state}; {mapped_readonly}; {allocator_trims}{under}{in_flight}"
     ))
 }
 

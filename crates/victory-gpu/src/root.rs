@@ -3,7 +3,8 @@
 //! Serializing goes to the host's `D3D12SerializeRootSignature` (or its
 //! versioned form): the description is laid out as on PC, and the blob it
 //! returns works as the console's, whose two methods sit in the same slots.
-//! The console's own flags (bit 24 and up) are dropped first.
+//! The console's own flags (bits 24 and 25) are dropped first, along with
+//! the bits above them, which the console does not define.
 #![allow(clippy::not_unsafe_ptr_arg_deref)]
 
 use std::ffi::{CStr, c_void};
@@ -25,6 +26,11 @@ const ROOT_SIGNATURE_IIDS: [Iid; 3] = [
     PAGEABLE_IIDS[2],
 ];
 
+/// The console root-signature flags the header defines: bit 24
+/// (0x0100_0000) and bit 25 (0x0200_0000), with 0x0300_0000 for both.
+/// Bits 26-31 are not defined; this mask is wider on purpose, since
+/// dropping an undefined bit the title sets is the safe direction and
+/// forwarding one to the host is not (D3: record only, do not narrow).
 const CONSOLE_FLAGS: u32 = 0xff00_0000;
 
 #[repr(C)]
@@ -309,9 +315,12 @@ mod tests {
         assert_eq!(std::mem::offset_of!(VersionedDesc, desc), 8);
     }
 
+    /// The console's root-signature flags: bit 24 (0x0100_0000), bit 25
+    /// (0x0200_0000) and 0x0300_0000 for both (docs/research/d3d12x-abi-calibration.md
+    /// sections 2.1 and D3). Each reaches the host cleared; a public flag
+    /// outside them survives.
     #[test]
     fn console_flags_are_dropped_and_the_rest_kept() {
-        assert_eq!(CONSOLE_FLAGS, 0xff00_0000);
         let desc = Desc {
             parameter_count: 2,
             parameters: BLOB.as_ptr().cast(),
@@ -319,17 +328,33 @@ mod tests {
             samplers: BLOB.as_ptr().cast(),
             flags: 0xffff_ffff,
         };
-        let plain = without_console_flags(desc);
-        assert_eq!(plain.flags, 0x00ff_ffff);
-        assert_eq!((plain.parameter_count, plain.sampler_count), (2, 1));
-        assert!(std::ptr::eq(plain.parameters, desc.parameters));
-        assert!(std::ptr::eq(plain.samplers, desc.samplers));
-
+        for console in [0x0100_0000, 0x0200_0000, 0x0300_0000] {
+            assert_eq!(CONSOLE_FLAGS & console, console, "{console:#x} is covered");
+            let console_desc = Desc {
+                flags: console,
+                ..desc
+            };
+            assert_eq!(
+                without_console_flags(console_desc).flags,
+                0,
+                "{console:#x} reaches the host cleared"
+            );
+        }
+        // A public flag (0x800) survives, and so do the low flags.
+        let public = Desc { flags: 0x800, ..desc };
+        assert_eq!(without_console_flags(public).flags, 0x800);
         let low = Desc {
             flags: 0x00ab_cdef,
             ..desc
         };
         assert_eq!(without_console_flags(low).flags, 0x00ab_cdef);
+        // The mask is wider than the two defined bits: bits 26-31 are
+        // dropped too (the safe direction; D3).
+        let plain = without_console_flags(desc);
+        assert_eq!(plain.flags, 0x00ff_ffff);
+        assert_eq!((plain.parameter_count, plain.sampler_count), (2, 1));
+        assert!(std::ptr::eq(plain.parameters, desc.parameters));
+        assert!(std::ptr::eq(plain.samplers, desc.samplers));
         let none = Desc { flags: 0, ..desc };
         assert_eq!(without_console_flags(none).flags, 0);
     }

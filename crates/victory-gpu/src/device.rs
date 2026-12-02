@@ -917,13 +917,15 @@ extern "system" fn removed_reason(_: This) -> HRESULT {
     S_OK
 }
 
-/// IUnknown 3, object methods 4, device methods 76 (0x18-0x290), then the
+/// IUnknown 3, object methods 4, device methods 76 (0x38-0x290), then the
 /// methods `ID3D12Device1` to `ID3D12Device8` add, in order: 3, 1, 3, 6, 9,
-/// 1, 2, 9 (0x298-0x3a0, the console's own among them), then those of
-/// `ID3D12Device9` to `ID3D12Device11`: 139 slots in all, as
-/// the console's `ID3D12Device11` lays them out (the
-/// test `device_slots_are_where_the_console_puts_them` names each one we fill).
-/// Every slot exists so that a call to one we have not written logs it.
+/// 1, 2, 16 (0x298-0x3d8, the console's own among them), then those of
+/// `ID3D12Device9` to `ID3D12Device11`: 3, 3, 9 (0x3e0-0x450), 139 slots in
+/// all, as the console's `ID3D12Device11` lays them out (the tests
+/// `device_slots_are_where_the_console_puts_them` and
+/// `device_levels_are_where_the_console_splits_them` name each one we fill
+/// and pin the levels). Every slot exists so that a call to one we have not
+/// written logs it.
 static FUNCTIONS: Table<160> = {
     let mut f = object::d3d12_object(object::missing_table::<{ object::DEVICE }, 160>());
     f[0] = query_interface as *const (); // 0x00
@@ -1066,6 +1068,43 @@ mod tests {
         }
     }
 
+    /// The console's `ID3D12Device11` splits into a base interface and the
+    /// interface levels: 76 device methods at 0x38-0x290, then levels 1-8
+    /// adding 3, 1, 3, 6, 9, 1, 2 and 16 methods, levels 9-11 adding 3, 3
+    /// and 9, 139 slots in all, the last at 0x450.
+    #[test]
+    fn device_levels_are_where_the_console_splits_them() {
+        assert_eq!(object::console_slots::DEVICE, 139);
+        // Base ID3D12Device: IUnknown 3, object 4, then 76 device methods.
+        assert_eq!(0x38 / 8, 7);
+        assert_eq!(0x290 / 8, 82);
+        assert_eq!(82 - 7 + 1, 76);
+        #[rustfmt::skip]
+        let levels = [
+            // added, first slot, first offset, total after the level
+            (3, 83, 0x298, 86),
+            (1, 86, 0x2b0, 87),
+            (3, 87, 0x2b8, 90),
+            (6, 90, 0x2d0, 96),
+            (9, 96, 0x300, 105),
+            (1, 105, 0x348, 106),
+            (2, 106, 0x350, 108),
+            (16, 108, 0x360, 124),
+            (3, 124, 0x3e0, 127),
+            (3, 127, 0x3f8, 130),
+            (9, 130, 0x410, 139),
+        ];
+        let mut first = 83;
+        for (level, (added, next, offset, total)) in levels.into_iter().enumerate() {
+            assert_eq!(next, first, "level {} first slot", level + 1);
+            assert_eq!(offset, next * 8, "level {} first offset", level + 1);
+            first = next + added;
+            assert_eq!(first, total, "level {} total", level + 1);
+        }
+        assert_eq!(first, object::console_slots::DEVICE);
+        assert_eq!((first - 1) * 8, 0x450, "the last slot");
+    }
+
     fn create_as(iid: &Iid) -> (HRESULT, This) {
         let version = CHECKED_VERSION;
         let mut device = std::ptr::null();
@@ -1088,6 +1127,17 @@ mod tests {
         );
         let missing = slot::<extern "system" fn() -> HRESULT>(device, 0xf0);
         assert_eq!(missing(), E_NOTIMPL);
+    }
+
+    /// `CHECKED_VERSION` is the console's `D3D12_SDK_VERSION`: major 2,
+    /// minor 4, from the GDK 2026.10 headers (docs/research/d3d12x-abi-calibration.md
+    /// section 2.1). It is the first field of the create-device parameters,
+    /// which both the title's 2022 and 2026 runtimes pass.
+    #[test]
+    fn checked_version_is_the_console_sdk_version() {
+        assert_eq!(CHECKED_VERSION, (2 << 16) | 4);
+        assert_eq!(CHECKED_VERSION >> 16, 2, "major version");
+        assert_eq!(CHECKED_VERSION & 0xffff, 4, "minor version");
     }
 
     #[test]
