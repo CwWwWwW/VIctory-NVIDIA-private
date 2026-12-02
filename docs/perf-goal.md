@@ -542,3 +542,55 @@ plus refreshed (the card part and part of refresh). If the audit shows an implem
 and verify by the lane counters first, then by an `arm-compare.ps1` block. If it shows the whole class is refused for invariants the design
 needs, record the performance line's state: one leverb implemented and defaulted (send Tier 1), one MDE list cleared, and the remaining
 headroom locked behind the copy macharchitecture that the memory workstream owns - with the measurements that say so.
+
+## 15. Round 15 (2026-12-03, HEAD e9f94ce): in-place title buffers refused as a lever; VICTORY_SECTION_COMMIT falsified as a read-speed lever; the line's state recorded
+
+Round start: no subagents running; task-71 (in-place title-buffer acceptance, read-only) assigned and returned. No production code changed.
+
+### 15.1 task-71 verdict (reviewed against the code by the lead)
+
+- **The '0 title buffers' in the logs is a REACH result, not a geometric refusal.** At the launcher's `VICTORY_CARD_BUFFERS_MIN_KB=64`
+  every registered title buffer is carded, so in-place level 3 only sees card-refused copies (windows); the in-place line shows 135 windows
+  / 76 MB, 0 title buffers, and the refusals are the carded buffers never offered (inplace.rs:65-71, shadow.rs:10394-10405).
+- **What could be accepted safely already is:** view memory that is one contiguous committed run of one native-importable section, opened on
+  our own view (VICTORY_INPLACE=3 + VICTORY_INPLACE_VIEW=2). Measured yield on this title: 17-46 buffers, 1-4 MB - real but negligible.
+- **Offering carded title buffers (cards off) costs more than it saves:** the openable-whole population is 138 MB/127 private buffers, whose
+  region heaps charge 1,073 MB of the PC's shared budget (838-846 room refusals), against 957 MB of card-side copies; the GPU bus cost per
+  byte is 34-51x the CPU's, and the design restricts Direct to rare-access copies (pc-native-memory.md:60-63, 80-84, 217-235). Removing the
+  send means placing carded buffers, which breaks the byte-visibility invariant for copies the title can still write and needs the
+  unimplemented Direct runtime coordination.
+- **Ceiling even if every title-buffer send+refresh vanished:** 17.1-48.9 ms off the lane (≤ the 36-46 ms card part); what is reachable today
+  is only the refresh share (≤9.2-9.5 ms, below the ~2x MDE). The per-class send/refresh byte split does not exist (UNKNOWN) - task-71 names
+  a per-class counter as the only step if the line keeps this alive.
+
+### 15.2 Lead experiments on the section-commit switch (falsified)
+
+Source: xmem.rs:699-708, `VICTORY_SECTION_COMMIT=1` makes the page-pool pagefile sections SEC_COMMIT up front - exactly what
+`OpenExistingHeapFromFileMapping` takes, and the pages the title maps anyway become committed earlier. Hypothesis: the send's title reads
+(which go through watch::materialize/read on view memory) get cheaper. Switch-only arms, cap 120, fixed route, `VICTORY_READ_STAT=1`:
+
+| arm | switches | sent MB | send-title calls | take ms | take/ MB | split | card | failures |
+|---|---|---|---|---|---|---|---|---|
+| ip-off-a | - | 16.3 | 1,620 | 8.4 | 0.52 | 74.6 | 34.6 | 0 |
+| ip-on-a | SECTION_COMMIT + INPLACE=2 | 7.4 | 620 | 2.5 | 0.34 | 61.7 | 26.9 | 0 |
+| ip-on-b | SECTION_COMMIT only | 12.4 | 1,194 | 9.3 | 0.75 | 78.7 | 36.2 | 0 |
+| wb-off-a (round 14) | - | 14.7 | 1,695 | 7.9 | 0.54 | 81.0 | 37.5 | 0 |
+
+The first on arm's apparent gain was scene: its sent volume halved and the other on arm has a worse per-MB take than both controls; the
+in-place line in the section-commit arm still reports 0 title buffers placed (consistent with 15.1). **No consistent read-speed gain:**
+`VICTORY_SECTION_COMMIT` is falsified as a send-read lever, and its cost is the extra commit of pages never used (the documented reason it
+is off).
+
+### 15.3 The line's state (as task-70's arithmetic predicted)
+
+One lever is implemented and default-on (send Tier 1: whole-move read, calls -63..-77 %, card part -4..-8 ms, verified local and A/B block
+recorded). The MDE list from round 14 is cleared: no remaining switch-level lever has an expected end-to-end effect above the ~2x MDE, and
+the only class that could (in-place placement of the copy machinery) is refused for invariants the design needs and belongs to the
+copy-machinery workstream. The submitting lane is 76.5-82.8 ms of a 113-170 ms frame and is measured, not guessed.
+
+### 15.4 Next action
+
+Complete the default's end-to-end verification with a longer block (180 s windows, alternating default/explicit-off, >= 3 arms per side,
+read through arm-compare.ps1); the 120 s block was two-valid-arms-per-side and inside the spread. If that block confirms no regression,
+the performance line's state is final for this architecture: record it and do not reopen switch-level levers unless the copy-machinery
+workstream lands the Direct runtime coordination (the recorded precondition for the only >MDE class).
