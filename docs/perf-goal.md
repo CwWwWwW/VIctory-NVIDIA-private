@@ -501,3 +501,44 @@ is as strong as the send-title Tier 1 was (call-count and card-part deltas measu
 deterministic fallback tests and an A/B block read through `arm-compare.ps1`. Candidates the auditor was asked to rank: the
 refresh/noticing read path (whether the whole-move read applies), the submit split's record/execute parts, the relay landing/merge
 over-fetch (318-324 64-KiB pieces fetched for 1.1-1.3 MB merged), and one GPU-side item only if the banded data shows GPU is the limiter.
+
+## 14. Round 14 (2026-12-03, HEAD 7141856): L1 (write-back send destination) falsified on its pre-registered criterion; the lever list has no MDE-sized CPU item left
+
+Round start: no subagents running; task-70's ranking was received and reviewed (its anchors are at HEAD 4427976; only docs changed since, see the
+audited-revision note in its report).
+
+**task-70 in one paragraph:** the submitting lane spends 76.5-82.8 ms of a 113-170 ms banded frame; the card part is 41-46 ms of which the
+send take is 14.6-39.4 ms (the only component over 20 ms besides the card part), refresh 9.2-9.5 ms, relay landing 17.3-24.4 ms (on its
+own thread, hidden behind 24.2-35.2 ms/frame waiting on the card), snapshots 0.0 ms; the card queue is empty 65-88 % of the frame, so the
+GPU is not the limiter and the frame-line GPU counter is multi-thread-summed (not usable as limiter evidence). Its ranked lever L1 was
+`VICTORY_SEND_WB=1` (send destination from the write-combined upload heap to a write-back L0 custom heap, by analogy with the refresh's
+0.33 ms/MB against the send's ~3x slower per-byte rate), with a pre-registered success criterion: take falls >= 20 % and the card part
+follows >= 3 ms.
+
+**Test (switch-only, no build needed): two 45 s arms, cap 120, fixed route, `VICTORY_READ_STAT=1`, cluster default on:**
+
+| arm | take (median) | sent MB | send-title calls | split | card part | failure |
+|---|---|---|---|---|---|---|
+| wb-off-a | 7.9 ms | 14.7 | 1,695 | 81.0 ms | 37.5 ms | 0 |
+| wb-on-a | 7.6 ms | 13.6 | 1,214 | 77.3 ms | 36.0 ms | 0 |
+
+Take moved by **-4 %**, not the >= 20 % the criterion required (the card part moved 1.5 ms, also below the 3 ms floor, and both are inside
+the scene difference: the on arm sent 7 % fewer bytes). **L1 is falsified** and the send-destination memory class is closed as a lever. The
+banded end-to-end numbers of this pair are not usable for a verdict (one band line on the on side: 1,127.4 ms).
+
+**What remains:** task-70's other candidates are all below the MDE by its own arithmetic (moving the record half, heaps' records, relay
+over-fetch, refresh read merging - the last with the premise wrong: `READ_SITE_REFRESH` is not on the shipping path, which reads one
+`copy_mapped` per 64-KiB piece already). Its MDE arithmetic is the important result: halving a 113-170 ms frame needs ~55 ms removed, i.e.
+the entire card part plus the lists' steps - the copy machinery itself - which no switch-level lever reaches. The only class that could is
+**direct/in-place placement replacing title-buffer sends and refreshes**, and the runs show it currently refuses title buffers: "title
+memory in place: 136 windows 77-80 MB, 0 title buffers 0 MB; turned down: 6,572 not private memory committed whole or not one section run".
+
+### 14.1 Next action
+
+Audit in-place title-buffer acceptance as the next candidate (read-only first): why the 6,572 windows are turned down (what 'private memory
+committed whole' and 'one section run' require, where they are checked, which title-buffer patterns could be accepted without changing
+correctness), and what the upper bound on the submitting lane would be if the title's large buffers could be read in place instead of sent
+plus refreshed (the card part and part of refresh). If the audit shows an implementable, testable subset, implement behind its existing switch
+and verify by the lane counters first, then by an `arm-compare.ps1` block. If it shows the whole class is refused for invariants the design
+needs, record the performance line's state: one leverb implemented and defaulted (send Tier 1), one MDE list cleared, and the remaining
+headroom locked behind the copy macharchitecture that the memory workstream owns - with the measurements that say so.
