@@ -639,3 +639,48 @@ lines; (2) add a WARP/deterministic test for G2 as task-73 describes (a placed c
 free must either release after settling or report Held, never free a heap still referenced), plus a test for the off-switch byte-identical
 path. Only after both does the switch get considered for a default, and carded placement stays out until the invariant workstream defines a
 safe subset.
+
+## 17. Round 17 (2026-12-03, HEAD 08b0031): carded Direct placement implemented; the decisive A/B DISPROVES it for hot buffers - the replacement must be Mapped, not Direct
+
+Owner directive continued: replace the copy mechanism, then make an >MDE change. Round start: no subagents running; the work was the
+continuation of round 16's coordination. Two audits from round 16 (task-72 stage plan, task-73 invariants) are on record.
+
+**Implemented (all behind `VICTORY_INPLACE_CARDED=1`, default off; off is byte-identical):**
+- `inplace::carded_on()` and `inplace::place_carded(start,len)` - a big title buffer placed in private title memory when it can be
+  opened whole, no level gate (the global `VICTORY_INPLACE=0` still off), view memory left to the window path.
+- `shadow::lookup` admits it before the card policy's admission (the carded buffers the policy would put in card memory), giving a
+  placed `Shadow` with no Card: `update()==0`, no `card_dirty`, no send, no refresh, no merge - the copy chain for those buffers is gone.
+- `xmem::note_release_failure`: when the title's `VirtualFree`/`VirtualProtect` fails after the round-16 coordination released placed
+  copies, a warning records it (the pin signature the design's probe predicts); the log line exists for the A/B.
+
+**A/B (45 s arms, cap 120, fixed route, READ_STAT=1; control cd-off-a and carded cd-on-b, both clean, world reached):**
+
+| arm | title buffers in place | heap charge | send-title calls | sent MB | split | card part | take | banded frame |
+|---|---|---|---|---|---|---|---|---|
+| cd-off-a (control) | 0 | 0 | 4,440 | 16.6 | 87.8 ms | 40.8 ms | 9.2 ms | 111.9 ms / 8.94 fps |
+| cd-on-b (carded) | **127 / 125 MB** | 1,074 MB | 305 | 0 | **0.7 ms** | **0.1 ms** | **0** | **7 frames, 7,438 ms, 0.3 fps** |
+
+**The local effect is exactly what the replacement is for** - the whole send/refresh/record chain for 125 MB of big title buffers
+disappears (split 87.8 -> 0.7 ms, card part 40.8 -> 0.1, take 9.2 -> 0, nothing sent). **But the end-to-end result is catastrophic:** the
+carded arm rendered 7 frames in its window (7.4 s per frame, 0.3 fps) against 8.94 fps banded in the control: the GPU's access to placed
+title pages (9.9 GB/s read / 2.1 GB/s write) is 34-51x slower than card memory (340/108 GB/s), and these buffers carry almost all shader
+data. This is exactly the design's premise (Direct only for rare-access copies, pc-native-memory.md:80-84) and it is now measured on the
+title: **carded Direct is DISPROVEN for hot buffers.**
+
+**Decision:** the carded switch stays **off by default** (it is a recorded negative experiment, not a candidate); no default change. The
+copy-mechanism replacement for the hot buffers must be the design's **Mapped class**: a GPU_UPLOAD (card memory the CPU maps) host buffer
+per big copy, CPU writes reaching it through the mapping (refresh becomes one memcpy, no send copy, no prelude), shader reads at card
+speed, and the existing GPU compare/fetch/merge as the copy-back (what carded copies do today). That is the migration with an >MDE
+headroom (the whole card part and part of the refresh), and it is the next task.
+
+Also recorded: `watch::tests::a_late_fault_leaves_the_guard_taken_since` failed once in a suite run while the carded work was in the tree,
+then passed alone and in two full WIP reruns and at clean HEAD (1015/0/59 both times) - a global-state test flake like the earlier
+`late::PAGES` one, not attributed to this change (clean HEAD is green; if it recurs, serialize it as that one was).
+
+### 17.1 Next action
+
+Migrate the big title buffers to the Mapped class: read the existing mapped paths (`wc_bar`/`wc_mapped_for`, `mapped_readonly_for`,
+`Shadow::update`'s mapped branches, the card-side compare/fetch/merge) and specify/implement a Mapped host buffer for carded copies behind
+a switch: creation (GPU_UPLOAD buffer, initial upload through the mapping), refresh (changed title ranges memcpy'd into the mapping),
+copy-back (the card compare/merge on that buffer as on a card side), fallbacks (no GPU_UPLOAD support / card budget / write-combined
+rules), and the A/B (lane counters + 120-180 s banded block). Direct's carded switch stays off and recorded.

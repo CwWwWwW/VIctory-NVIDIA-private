@@ -1003,6 +1003,28 @@ pub(crate) fn heap_charge() -> u64 {
     HEAP_CHARGE.load(Ordering::Relaxed)
 }
 
+/// The carded class's placement (`VICTORY_INPLACE_CARDED=1`): a big title buffer the card policy
+/// would keep in the card's memory, placed in private title memory when it can be opened whole.
+/// No level gate - the switch is the policy - but `VICTORY_INPLACE=0` still turns everything off,
+/// and view memory is left to the window path (scattered pages).
+pub(crate) fn place_carded(start: u64, len: u64) -> Option<Placed> {
+    if !carded_on() || level() == 0 {
+        return None;
+    }
+    place_private(start, len, false)
+}
+
+/// `VICTORY_INPLACE_CARDED=1` (off by default): the big title buffers the card policy puts in the
+/// card's memory are placed in the title's own pages too - no copy, no send, no refresh, no merge.
+/// The design's probe (pc-native-memory.md:217-235) says an opened heap whose resource ever takes a
+/// barrier out of COMMON stays pinned until the process ends, so this is the class the runtime
+/// coordination (`title_memory_release`) exists for; it is off by default and its A/B is the
+/// open question.
+pub(crate) fn carded_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("VICTORY_INPLACE_CARDED").is_ok_and(|v| v.trim() == "1"))
+}
+
 /// Whether anything is in place at all (a quick look, for callers that
 /// would have to ask the system for a range first).
 pub(crate) fn holds_any() -> bool {

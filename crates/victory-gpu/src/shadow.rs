@@ -10389,6 +10389,16 @@ fn lookup(address: u64, len: u64, any: bool) -> Option<Arc<Shadow>> {
             entry.shadow = Some(shadow);
             return entry.shadow.clone();
         }
+        // The carded class (`VICTORY_INPLACE_CARDED=1`, off by default): a big title buffer placed
+        // in the title's own pages too - no copy, no send, no refresh, no merge. The runtime
+        // coordination frees it at rest when the title frees the memory; the design's pin rule
+        // (pc-native-memory.md:217-235) is what the A/B has to price.
+        if big && let Some(placed) = crate::inplace::place_carded(key.0, len) {
+            let shadow = Arc::new(Shadow::placed(placed, key.0, len, false));
+            remember_placed(&shadow);
+            entry.shadow = Some(shadow);
+            return entry.shadow.clone();
+        }
         // Write-combined memory with `VICTORY_WC_BAR`: one buffer in the card's
         // memory that the CPU maps, no CPU's side, nothing sent, and what
         // shaders write stays there ([`wc_bar`]).

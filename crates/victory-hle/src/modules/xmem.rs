@@ -3583,6 +3583,29 @@ pub extern "system" fn XMemTransferMemory(kind: u32, size: usize) -> BOOL {
     moved.into()
 }
 
+/// A title memory call failed after the Direct runtime coordination released placed copies: the
+/// design's probe says an opened heap whose resource took a barrier out of COMMON pins the pages
+/// for the process (pc-native-memory.md:217-235), so this is where that shows up in a run. Counted
+/// and said a few times; the coordination already did all it can (nothing it released was still
+/// named by a list or a slot).
+fn note_release_failure(released: u64, call: &str, address: usize, size: usize) {
+    if released == 0 {
+        return;
+    }
+    static SAID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let n = SAID.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    if n < 8 {
+        tracing::warn!(
+            released,
+            address = format_args!("{address:#x}"),
+            size,
+            call,
+            error = std::io::Error::last_os_error().raw_os_error().unwrap_or(0),
+            "the title's memory call failed after the Direct runtime coordination had released placed copies over it (an opened heap pins the pages once a barrier takes it out of COMMON; design pc-native-memory.md:217-235)"
+        );
+    }
+}
+
 /// The title's own `VirtualFree`. What the GPU side noted of the memory goes
 /// first: the address may be other memory's the moment it is free.
 extern "system" fn title_virtual_free(address: *mut c_void, size: usize, kind: u32) -> BOOL {
@@ -3591,14 +3614,18 @@ extern "system" fn title_virtual_free(address: *mut c_void, size: usize, kind: u
     // as they did), not the placeholder the host has.
     materialize_for(address as usize, size, Touch::TitleCall);
     // Splitting and joining placeholders changes nothing they show.
+    let mut released = 0u64;
     if kind & (MEM_PRESERVE_PLACEHOLDER | MEM_COALESCE_PLACEHOLDERS) == 0 {
         // The Direct runtime coordination first: placed heaps over the memory are closed at rest
         // (VICTORY_INPLACE_RELEASE), so the title's own free can go through.
-        victory_gpu::title_memory_release(address as usize, size);
+        released = victory_gpu::title_memory_release(address as usize, size);
         victory_gpu::title_memory_freed(address as usize, size);
     }
     // SAFETY: the title's own arguments.
     let ok = unsafe { VirtualFree(address, size, kind) };
+    if ok == 0 {
+        note_release_failure(released, "VirtualFree", address as usize, size);
+    }
     if ok != 0
         && kind & MEM_COALESCE_PLACEHOLDERS != 0
         && let Some((page_at, page_size)) = page_aligned_range(address as usize, size)
@@ -3623,11 +3650,14 @@ extern "system" fn title_virtual_query(address: *const c_void, out: *mut MEMORY_
 /// let go first, through the same path a mapping change uses.
 extern "system" fn title_virtual_protect(address: *const c_void, size: usize, protect: u32, old: *mut u32) -> BOOL {
     use windows_sys::Win32::System::Memory::VirtualProtect;
-    victory_gpu::title_memory_release(address as usize, size.max(1));
+    let released = victory_gpu::title_memory_release(address as usize, size.max(1));
     victory_gpu::title_memory_freeing(address as usize, size.max(1));
     materialize_for(address as usize, size, Touch::TitleCall);
     // SAFETY: the title's own arguments.
     let ok = unsafe { VirtualProtect(address, size, protect, old) };
+    if ok == 0 {
+        note_release_failure(released, "VirtualProtect", address as usize, size);
+    }
     if ok != 0 {
         note_gpu_protection(address as usize, size, protect);
     }
