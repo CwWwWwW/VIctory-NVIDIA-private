@@ -5608,3 +5608,40 @@ The intermittent push failures (`connect timeout / connection reset / RPC failed
 
 **The fix is operational:** use `-c http.proxy=http://127.0.0.1:7897` (proxy-first; direct as fallback) for the snapshot-chain publication. A verified helper now exists **out-of-repo** at `C:\work\gdkx-tools\publish\Publish-Mirror.ps1` with `README.md` and logs: it implements the snapshot mechanism (commit-tree on `refs/publish/mirror-head`, HTTP/1.1 push, exact remote-head verification before the local ref moves, crash-safe `refs/publish/pending`, no-force and no-worktree rails), with connectivity probe, proxy/direct fallback, retries and failure classification. `-ProbeOnly`, `-DryRun` and `-VerifyOnly` were executed and passed (probe: proxy healthy/direct unhealthy; dry run: mirror already carries the current HEAD tree, nothing to push; verify: remote head = local publication ref = `e7fa72`). Only the lead runs its publishing mode. The push playbook in the handoff is updated to reference the proxy flags and this helper.
 
+## 208. R2 wave64 graphics-stage instrumentation: the design of record before implementation (round 202, task-48)
+
+The task-42 worklist's #1 item (R2 wave64 half-wave) needs a per-stage census because the form ladder is structurally compute-only: `emit/mod.rs` computes the stuck/wide decision and only enters the fold/local-waves ladder when `native.stage == HwStage::Cs && native.wave64 && host_max_wave() == 32`, `fold.rs` refuses every non-CS program, and a graphics program never sets `wave_size`. Graphics stages use the different mask-data rule (PS/VS get the Host mask data; only wave-size-agnostic mask uses - s_bcnt1/s_ff1/v_mbcnt/s_cmp_eq/lg - are allowed, host lane numbers are host lanes, everything else refuses). So a graphics wave64 program's outcome is exactly one of allowed-by-mask-invariant or refused (LANE_MASK/MASK_ELSEWHERE); it is never folded or locally waved.
+
+**Planned implementation (title-neutral, env-gated):** a new `crates/victory-shader/src/emit/wave_census.rs` with a thread-local last-form cell and per-stage atomics (exact / folded / local-approx / refused / graphics-host-mask, plus a cross-lane flag), gated on the existing `VICTORY_WAVE_WHY` helper (reuse the existing switch - a new VICTORY_* name would enter the translator fingerprint and the cache-key completeness test; `WAVE_WHY` is already in the not-translation list). The 8 raw WAVE_WHY env reads become calls to that helper (no behaviour change), the single retry-report hook and the success-path wave decision in `lower.rs` note the form, and the translate app gains per-stage counters printed after the run and a `form=` field on the `--list` lines (the existing `VICTORY_SHADER_CENSUS` sink can carry the per-program line). Graphics cross-lane detection does not exist yet; it reuses the CS scan's `reads_mask_as_data`/`selects_on_mask_data` so the census sees exactly what the Host allowlist will see.
+
+**Fixture and measurement:** PS/VS wave64 fixtures can be built from the native.rs test builders (`fssm` flags 0, patching the PS wave32 flag; `xbch`/`part`/`stage_data_at`), and the deterministic tests are (A) fold refuses graphics with 'not a compute program' while translation succeeds with the graphics-host-mask form and no WaveSize(64), (B) a PS v_mbcnt over a non-ballot mask refuses with the recorded reason while a ballot-count form translates, (C) a CS wave64 fixture increments exactly one stage/form counter. The measurement is the offline translate corpus (`C:\work\victory-test\shaders-r2`, 2,010 containers) with `VICTORY_HOST_WAVE=32` and with/without `VICTORY_WAVE_WHY=1`, all other switches unset, recording per-stage lines; expected totals (DOCUMENT-SUPPORTED, census sections 3.1/5, not re-measured) are 2,010 translated, 0 refused, programs CS 653 / MS 380 / PS 785 / VS 192, wave64 1,532 = CS 419 / PS 541 / MS 380 / VS 192; the exact/folded/local/refused split per stage and the graphics cross-lane counts are UNKNOWN until measured. The title-neutral proof is A==B on the sorted `--list` lines (counters change no DXIL); the expected hashes are unknown until first run and must be recorded then. The in-game vehicle remains limited by the pipeline library (design 193), so the offline corpus is the census vehicle.
+
+## 209. The pre-registered removal block completed: both binaries remove in the same window - H2 supported, design 204 exonerated (round 202)
+
+The pre-registered block from task-47 was executed after the window-state check (task-49) showed the class active again (nvlddmkm Event ID 153 bursts map 1:1 to the recorded removals 3.3-5.1 s earlier; the class is a persistent 0x887A0006 device removal, no recovered TDR exists in the logs). Arms are 60 s gameplay runs through the same harness with hash-verified swaps between the old pre-204 binary `FB3648B5...` and the design-204 binary `6B1C2A83...`, fixed pre-registered order and no outcome-based exclusions; the index cases from the preceding block are included as the protocol requires.
+
+| arm | binary | run | removal |
+|---|---|---|---|
+| N1 | 6B1C2A83 | xgaccept-1 | **2** (fence 5627) |
+| O1 | FB3648B5 | xgab-old-1 | 0 |
+| N2 | 6B1C2A83 | xgab-new-2 | **2** (fence 4878) |
+| N3 | 6B1C2A83 | xgwin-new-3 | 0 |
+| O2 | FB3648B5 | xgwin-old-2 | 0 |
+| N4 | 6B1C2A83 | xgwin-new-4 | 0 |
+| O3 | FB3648B5 | xgwin-old-3 | 0 |
+| N5 | 6B1C2A83 | xgwin-new-5 | 0 |
+| O4 | FB3648B5 | xgwin-old-4 | **2** (fence 6876) |
+| O5 | FB3648B5 | xgwin-old-5 | **2** |
+| N6 | 6B1C2A83 | xgwin-new-6 | 0 |
+| O6 | FB3648B5 | xgwin-old-6 | **2** |
+| O7 | FB3648B5 | xgwin-old-7 | 0 |
+| N7 | 6B1C2A83 | xgwin-new-7 | 0 |
+| N8 | 6B1C2A83 | xgwin-new-8 | 0 |
+| O8 | FB3648B5 | xgwin-old-8 | 0 |
+| N9 | 6B1C2A83 | xgwin-new-9 | 0 |
+| N10 | 6B1C2A83 | xgwin-new-10 | 0 |
+| O9 | FB3648B5 | xgwin-old-9 | 0 |
+| O10 | FB3648B5 | xgwin-old-10 | 0 |
+
+Tally: **new binary 2/10 removed, old binary 3/10 removed** (Fisher exact two-sided p ~ 1.0). Every removal is the same pre-existing signature (0x887A0006, world reached, between submissions, relay wait ~4.9 s) and the three old-binary losses fall inside the same hot episode as the two new-binary ones. Pre-registered interpretation matrix: **H2 SUPPORTED (the pre-existing window class is active on the pre-204 binary; design 204 is not required to explain the removals), H1 NOT SUPPORTED** (no evidence the gate change raises the removal rate; the mechanism audits in design 206 already showed no gate can have fired). Design 204 is therefore **exonerated on removal attribution** in the limited, honest form: no evidence of causality or rate increase, and the class demonstrably hits the pre-change binary too. This does not close the removal class (it stays OPEN and pre-existing) and 10 arms cannot prove absence; the rate record now has old 3/10 vs new 2/10 in a hot window.
+
