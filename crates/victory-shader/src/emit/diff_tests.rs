@@ -812,7 +812,7 @@ fn translated_shaders_draw_as_pc_ones() {
         -1.0, 3.0, 0.5, 1.0, 0.0, -1.0, //
         3.0, -1.0, 0.5, 1.0, 2.0, 1.0,
     ];
-    let textures: [(u32, u32, &[[f32; 4]]); 2] = [(1, 1, &dummy), (4, 4, &texels)];
+    let textures: [(u32, u32, &[[f32; 4]], u16); 2] = [(1, 1, &dummy, 1), (4, 4, &texels, 1)];
     let draw = |roots| Draw {
         roots,
         textures: &textures,

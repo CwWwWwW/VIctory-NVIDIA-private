@@ -772,8 +772,9 @@ pub enum Root {
 #[cfg(test)]
 pub struct Draw<'a> {
     pub roots: Vec<(u32, Root)>,
-    /// RGBA32F textures (width, height, texels) at view-heap indices 0..
-    pub textures: &'a [(u32, u32, &'a [[f32; 4]])],
+    /// RGBA32F textures (width, height, texels, mip count) at view-heap indices 0..; the texels
+    /// are in D3D12 subresource order (mip 0 whole level first, then mip 1, each row-major).
+    pub textures: &'a [(u32, u32, &'a [[f32; 4]], u16)],
     /// Samplers at sampler-heap indices 0..
     pub samplers: &'a [D3D12_SAMPLER_DESC],
     /// Three vertices of stride bytes (none for position-free layouts).
@@ -810,12 +811,12 @@ impl Host {
             let list: ID3D12GraphicsCommandList = dev
                 .CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, &alloc, pso)
                 .map_err(err)?;
-            let tex_desc = |w: u32, h: u32, flags| D3D12_RESOURCE_DESC {
+            let tex_desc = |w: u32, h: u32, mips: u16, flags| D3D12_RESOURCE_DESC {
                 Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D,
                 Width: u64::from(w),
                 Height: h,
                 DepthOrArraySize: 1,
-                MipLevels: 1,
+                MipLevels: mips.max(1),
                 Format: DXGI_FORMAT_R32G32B32A32_FLOAT,
                 SampleDesc: DXGI_SAMPLE_DESC {
                     Count: 1,
@@ -859,7 +860,7 @@ impl Host {
             };
             let target = make(
                 D3D12_HEAP_TYPE_DEFAULT,
-                &tex_desc(w, h, D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET),
+                &tex_desc(w, h, 1, D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET),
                 D3D12_RESOURCE_STATE_RENDER_TARGET,
                 Some(&D3D12_CLEAR_VALUE {
                     Format: DXGI_FORMAT_R32G32B32A32_FLOAT,
@@ -897,55 +898,65 @@ impl Host {
             let sampler_size =
                 dev.GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_SAMPLER) as usize;
             let mut keep = Vec::new();
-            for (i, &(tw, th, texels)) in d.textures.iter().enumerate() {
+            for (i, &(tw, th, texels, mips)) in d.textures.iter().enumerate() {
                 let tex = make(
                     D3D12_HEAP_TYPE_DEFAULT,
-                    &tex_desc(tw, th, D3D12_RESOURCE_FLAG_NONE),
+                    &tex_desc(tw, th, mips, D3D12_RESOURCE_FLAG_NONE),
                     D3D12_RESOURCE_STATE_COPY_DEST,
                     None,
                 )?;
-                let pitch = (tw as usize * 16).next_multiple_of(256);
-                let upload = make(
-                    D3D12_HEAP_TYPE_UPLOAD,
-                    &buf_desc((pitch * th as usize) as u64),
-                    D3D12_RESOURCE_STATE_GENERIC_READ,
-                    None,
-                )?;
-                let mut p = std::ptr::null_mut();
-                upload.Map(0, None, Some(&mut p)).map_err(err)?;
-                for y in 0..th as usize {
-                    let row = &texels[y * tw as usize..(y + 1) * tw as usize];
-                    std::ptr::copy_nonoverlapping(
-                        row.as_ptr().cast::<u8>(),
-                        p.cast::<u8>().add(y * pitch),
-                        row.len() * 16,
-                    );
-                }
-                upload.Unmap(0, None);
-                let dst = D3D12_TEXTURE_COPY_LOCATION {
-                    pResource: std::mem::transmute_copy(&tex),
-                    Type: D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,
-                    Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 {
-                        SubresourceIndex: 0,
-                    },
-                };
-                let src = D3D12_TEXTURE_COPY_LOCATION {
-                    pResource: std::mem::transmute_copy(&upload),
-                    Type: D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT,
-                    Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 {
-                        PlacedFootprint: D3D12_PLACED_SUBRESOURCE_FOOTPRINT {
-                            Offset: 0,
-                            Footprint: D3D12_SUBRESOURCE_FOOTPRINT {
-                                Format: DXGI_FORMAT_R32G32B32A32_FLOAT,
-                                Width: tw,
-                                Height: th,
-                                Depth: 1,
-                                RowPitch: pitch as u32,
+                // Every mip level uploads in subresource order (the cube compute path's shape);
+                // a single-mip texture is the same loop once.
+                let mut texels = texels;
+                for mip in 0..u32::from(mips.max(1)) {
+                    let mw = (tw >> mip).max(1);
+                    let mh = (th >> mip).max(1);
+                    let pitch = (mw as usize * 16).next_multiple_of(256);
+                    let upload = make(
+                        D3D12_HEAP_TYPE_UPLOAD,
+                        &buf_desc((pitch * mh as usize) as u64),
+                        D3D12_RESOURCE_STATE_GENERIC_READ,
+                        None,
+                    )?;
+                    let mut p = std::ptr::null_mut();
+                    upload.Map(0, None, Some(&mut p)).map_err(err)?;
+                    let level = &texels[..(mw * mh) as usize];
+                    for y in 0..mh as usize {
+                        let row = &level[y * mw as usize..(y + 1) * mw as usize];
+                        std::ptr::copy_nonoverlapping(
+                            row.as_ptr().cast::<u8>(),
+                            p.cast::<u8>().add(y * pitch),
+                            row.len() * 16,
+                        );
+                    }
+                    upload.Unmap(0, None);
+                    texels = &texels[(mw * mh) as usize..];
+                    let dst = D3D12_TEXTURE_COPY_LOCATION {
+                        pResource: std::mem::transmute_copy(&tex),
+                        Type: D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,
+                        Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 {
+                            SubresourceIndex: mip,
+                        },
+                    };
+                    let src = D3D12_TEXTURE_COPY_LOCATION {
+                        pResource: std::mem::transmute_copy(&upload),
+                        Type: D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT,
+                        Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 {
+                            PlacedFootprint: D3D12_PLACED_SUBRESOURCE_FOOTPRINT {
+                                Offset: 0,
+                                Footprint: D3D12_SUBRESOURCE_FOOTPRINT {
+                                    Format: DXGI_FORMAT_R32G32B32A32_FLOAT,
+                                    Width: mw,
+                                    Height: mh,
+                                    Depth: 1,
+                                    RowPitch: pitch as u32,
+                                },
                             },
                         },
-                    },
-                };
-                list.CopyTextureRegion(&dst, 0, 0, 0, &src, None);
+                    };
+                    list.CopyTextureRegion(&dst, 0, 0, 0, &src, None);
+                    keep.push(upload);
+                }
                 list.ResourceBarrier(&[transition(
                     &tex,
                     D3D12_RESOURCE_STATE_COPY_DEST,
@@ -954,9 +965,22 @@ impl Host {
                 )]);
                 let mut at = views.GetCPUDescriptorHandleForHeapStart();
                 at.ptr += i * view_size;
-                dev.CreateShaderResourceView(&tex, None, at);
+                // Explicit SRV: a mip-chained texture needs its MipLevels (the cube path's shape).
+                let srv = D3D12_SHADER_RESOURCE_VIEW_DESC {
+                    Format: DXGI_FORMAT_R32G32B32A32_FLOAT,
+                    ViewDimension: D3D12_SRV_DIMENSION_TEXTURE2D,
+                    Shader4ComponentMapping: D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING,
+                    Anonymous: D3D12_SHADER_RESOURCE_VIEW_DESC_0 {
+                        Texture2D: D3D12_TEX2D_SRV {
+                            MostDetailedMip: 0,
+                            MipLevels: u32::from(mips.max(1)),
+                            PlaneSlice: 0,
+                            ResourceMinLODClamp: 0.0,
+                        },
+                    },
+                };
+                dev.CreateShaderResourceView(&tex, Some(&srv), at);
                 keep.push(tex);
-                keep.push(upload);
             }
             for (i, s) in d.samplers.iter().enumerate() {
                 let mut at = sampler_heap.GetCPUDescriptorHandleForHeapStart();
