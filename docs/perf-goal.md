@@ -1,0 +1,96 @@
+# Performance goal: frame rate, frame time and latency (design-of-record)
+
+Append-only record for the performance objective (added 2026-12-03). The older records (docs/pc-native-memory.md, docs/pc-native-memory-handoff.md, docs/research/*) stay authoritative for the memory work; this file records the performance line: measurements, candidates, experiments and verdicts.
+
+## 1. Round 1 (2026-12-03, HEAD 79fdd2c, branch feat/pc-native-memory, tree clean)
+
+### 1.1 Authoritative state and team
+
+- Repository C:\work\victory, branch feat/pc-native-memory, HEAD 79fdd2c46f43dfea609c116f74e6df8a616e8f17 (design 228), clean tree.
+- Agent team: none running at round start; four read-only audits were assigned (task-64 frame/wait path, task-65 triple buffering / frame depth, task-66 critical-path copies, task-67 saved-log forensics). Lead kept the title-run slot, harness edits, builds, commits, pushes. All four returned; their claims are labelled as in the main record and the ones that drive a decision were re-checked by the lead.
+
+### 1.2 Measurement protocol (EXPERIMENTALLY-VERIFIED; scripts outside the repo)
+
+The release binary already logs, once a second, everything the objective needs: 'frame times: N frames, median X ms, p95 Y, p99 Z, longest L; A over 50 ms, B over 100 ms' (victory-gpu host.rs:15383-15402, from Meter::frame:15593) and the 5-s breakdown line 'fps, ms/frame (preparing: copies .., textures .., GPU .., copying back ..), N draws/frame' (host.rs:16273-16305). No diagnostics build is needed for these; the per-frame CSV is diagnostics-only and is not used here.
+
+Two harness scripts were added outside the repository (lead-owned):
+- C:\work\victory-test\run-perf.ps1 - the same arm shape as run-arm.ps1 (same title, same switches, same auto-enter) with the frame-rate cap as a parameter (run-arm.ps1 hardcodes --fps 30, so every older arm measured against a 30 fps cap) and a summary that records the cap, the exe hash and the last lines.
+- C:\work\victory-test\perf-stats.ps1 - windowed statistics from the saved raw logs, not from the lossy 'last 3 lines' summaries: world start = first 5-s line with 500+ draws/frame, window starts 30 s later, then frames-weighted frame time, median of the per-second p95/p99, over-50/over-100 counts, and the medians of fps, preparing, GPU and draws. (run-perf.ps1's own ms_median includes the start screen and is not used for A/B.)
+
+Arm shape: victory play <dump> --series-s --dlss off --no-framegen-ready --fps <cap> --set VICTORY_MEMORY_REPORT=1 plus ExtraSet switches; cap 120 for the A/B block (the uncapped 1000 arm is recorded separately).
+
+### 1.3 Baselines (EXPERIMENTALLY-VERIFIED)
+
+perf-base-a (cap 1000): the device was removed during the load (0x887A0006, 'device was lost before fence value 105923' at 03:59:04) before the world; the load had run at 497-965 fps and the removal is the known open class, but this arm is invalid as a baseline. Recorded, not used.
+
+perf-base-b (cap 120, defaults): world 20:00:34, 49.4 s window, 195 frames, 3.95 fps weighted, 241.1 ms weighted frame time, median p95 548.1, 189/195 frames over 50 ms, preparing 73.8 ms, GPU 47.0 ms, 4,371 draws/frame.
+perf-base-c (cap 120, defaults): world 20:03:35, 62.9 s, 303 frames, 4.82 fps, 232.9 ms, p95 570.7, preparing 74.9, GPU 78.7, 4,545 draws/frame.
+So the in-world state at this revision is ~4-5 fps even with the 120 cap; CPU preparation and GPU time are each tens of ms and the frame is ~230-240 ms (heavy starting world, 4,300-4,500 draws/frame). Older saved runs at the 30 fps cap show the same order (2-3 fps, 400-500 ms): the cap was not what limited the heavy world.
+
+perf-frames2-a (cap 120, VICTORY_SUBMIT_FRAMES=2 - presents may queue one deeper): 5.43 fps weighted, 190.7 ms frame, p95 466.3, preparing 74.7, GPU 106.1, 4,476 draws. One arm only; the GPU time rising while the frame time falls is the overlap signature expected from present depth, but this is n=1 against n=2 and the run-to-run spread is ~20 %, so no claim yet.
+
+### 1.4 Audits received (read-only)
+
+- Frame/wait path (task-64): the steady loop runs on the title thread through the layer: frame-clock wait, ExecuteCommandLists into the behind line, Signal waits, flip wait, PresentX -> the single victory-submit lane thread prepares/sends and shows presents; the relay thread lands flights. The important per-frame serializations: the present gate (one present ahead, VICTORY_SUBMIT_FRAMES=1), whole-line settles inside preparing (reader/stale/WHY_MOST waits for all flights), the periodic sweep settle (15 s), and the title's blocking fence waits. Sources: behind.rs:1018-1031/379-415; host.rs:9764-9820/10053-10078/10140-10151/5205-5220; fence.rs:176-255.
+- Triple buffering (task-65): the swap chain is 8 flip-discard buffers (host.rs:15275-15280,16948-16961) for frame generation up to 6x, not for depth; the layer has no per-frame fence array; the title's period=3 is a console request only. In-flight bounds: 1 present ahead, 64 submissions, 256 late-wait host lists, 64-bury lag. Measured in saved clean runs: 17 submissions ahead/frame, card ~57 % busy with ~18 ms/frame idle behind the CPU in a heavy scene, 0-3 % busy in a light window - the card is not idle for want of depth but because the CPU path is the producer. Recorded verdict: do not raise buffer depth indiscriminately; the one evidence-gated experiment is the present-line depth (VICTORY_SUBMIT_FRAMES), which cannot be settled by reasoning alone.
+- Copies/transfers (task-66): on the current code the largest layer-side per-frame items in the saved 30 fps arms are the send bridge (title memory -> upload -> card; 16.7-22.6 MB/frame, 31.6-60.9 ms of the submitting thread), the refresh/noticing pass (8.1-21.2 ms + 3.1-14.9 ms write watch), the landing fetch/merge on the relay thread (318-324 64-KiB pieces = 12.3-12.4 MB fetched/frame, only 1.1-1.3 MB merged, 19.8-42.2 ms/frame), and the texture bridge (whole texture detiled per change, 2.2-9.3 ms/14.5-47.7 MB). All are correctness-required under the current design; the send bridge is the top candidate if CPU preparation is the limiter.
+- Saved-log forensics (task-67): 748 saved runs; the corpus in-world median frame time is ~344 ms (672 in-world runs, 83.5 % of frames over 50 ms); the logs already carry frame times, present budget, per-second memory and removal context; summaries are lossy and older runs have no layer-binary hash. Removals: 119/720 runs (16.5 %), the known open class, window-correlated; an arm that removes is invalid for performance comparison.
+
+### 1.5 Candidate ranking (round 1, evidence-gated)
+
+1. Present-line depth (VICTORY_SUBMIT_FRAMES 1 -> 2/0), test-only: the present gate makes each PresentX wait until the previous present executed, so the CPU cannot run further ahead than one GPU frame. Cost if wrong: deeper queue = more latency and more in-flight host state. Decision rule pre-registered: fps up and p95 down with GPU time up (overlap) => keep the finding; fps flat or latency worse => no change.
+2. Send bridge cost (card_take/take/record; host.rs:8072, send.rs:425-783) if the block shows the CPU is the producer: batch or shrink per-range work, measured by preparing time and fps.
+3. Refresh/noticing (shadow.rs:8077-8674) - the second CPU-phase item.
+4. Landing fetch/merge on the relay thread - off the submitting thread; matters once the submitting path is not the limiter.
+5. Periodic sweep settle (stutter, every 15 s) - frame-time stability rather than the median.
+
+### 1.6 Next action
+
+Finish the present-depth block (n>=3 per side, alternating arms, same cap and scene), then update this record with the verdict; only then move to the send bridge with the same protocol.
+
+### 1.7 The present-depth block completed: suggest in the first pair, not confirmed (2026-12-03 04:15-04:25)
+
+Full block (all cap 120, same command shape; stats from perf-stats.ps1, window = world + 30 s):
+
+| arm | binary | frames | fps weighted | frame ms | p95 | prep | GPU | draws |
+|---|---|---|---|---|---|---|---|---|
+| perf-base-b | F25422E1 | 195 | 3.95 | 241.1 | 548.1 | 73.8 | 47.0 | 4,371 |
+| perf-base-c | F25422E1 | 303 | 4.82 | 232.9 | 570.7 | 74.9 | 78.7 | 4,545 |
+| perf-base-d | F25422E1 | 194 | 3.11 | 413.4 | 539.7 | 67.5 | 44.2 | 4,144 |
+| perf-frames2-a | F25422E1 | 323 | 5.43 | 190.7 | 466.3 | 74.7 | 106.1 | 4,476 |
+| perf-frames2-b | F25422E1 | 338 | 5.40 | 181.3 | 420.6 | 80.1 | 58.5 | 4,398 |
+| perf-v1-default-a | 35E57443 | 223 | 3.66 | 284.8 | 556.6 | 61.2 | 21.3 | 3,481 |
+| perf-v1-frames1-a | 35E57443 | 261 | 4.27 | 265.4 | 586.3 | 78.8 | 59.6 | 4,606 |
+
+The first pair looked like a real +37 % (the two frames2 arms above every baseline); to verify it end to end the
+launcher default was changed to 2 and the binary rebuilt (35E57443), then a new-binary default arm and a
+new-binary explicit-1 control were run. They did not separate (3.66 against 4.27) and their scene differed
+(3,481 against 4,606 draws/frame - fewer draws but lower fps in the default arm). Across the ten arms the
+in-world draws ranged 3,481-4,606 and fps 3.11-5.43, so the run-to-run scene/streaming window dominates the
+effect being tested; the apparent present-depth gain is NOT established.
+
+Verdict: the uncommitted default change was reverted (git checkout apps/victory/src/play.rs; the tree is clean
+except this record). No performance code change is committed this round: the evidence does not support a default
+change, and the owner's rules forbid claiming a gain without same-stage evidence. The candidate itself stays
+open, unproven; the VICTORY_SUBMIT_FRAMES switch remains available for a controlled test.
+
+### 1.8 Measurement protocol correction for the next block
+
+The auto-enter start used above does not hold the scene constant: the title loads the save and streams the first
+world second by second, and the runs ended up with different draws/frame. The repository already has the tool
+for a controlled arm: scripts/bench.ps1 copies the title's data folder per run (same save for every arm), walks
+the same route from the world's first frame, has -Warmup/-Seconds windows, writes the per-frame diagnostics
+frame log and a summary.json with medians and p99, and has -Compare. It needs the diagnostics build
+(`cargo build --profile diag -p victory --features diagnostics`); the per-frame CSV is diagnostic-only, so
+absolute numbers will differ from the release arms above, but both sides of an A/B use the same binary.
+Required next protocol: bench.ps1 with a fixed -Seed save folder and -Route, warmup >= 30 s, alternate arms
+A/B/A/B, >= 3 per side, invalidate an arm on removal or world not reached, and read the per-frame log, not the
+5-s lines.
+
+### 1.9 Next action
+
+Build the diag binary, run the seeded bench.ps1 baseline (two arms of defaults to establish the run-to-run
+spread), then test VICTORY_SUBMIT_FRAMES 2 against 1 in the controlled route; only a repeatable separation
+over that spread justifies a default change. Send bridge (candidate 2) stays queued behind it.
+
+Binary note: the two arm binaries of this block (F25422E1 = HEAD source defaults; 35E57443 = the experiment default 2) were not archived; their source difference is the one SETTINGS line that was reverted. After the revert the release binary was rebuilt from the clean tree (FAB92E2F67F63646DA6A0BA74E3AC23ACCB056F6D5DC2A4022DE6577D73EE860), and all arm logs are saved under C:\work\victory-test (run-perf-*.err.log, summary-*.txt, shot-*.png).
