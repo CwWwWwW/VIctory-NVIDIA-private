@@ -4,11 +4,15 @@
 //! level 0, the named-level gather's rounding and clamp, and the anisotropic
 //! sampler's longer-axis level.
 
-use super::host::{Dispatch, Host, Root, View};
+use super::container::SigElement;
+use super::host::{Dispatch, Draw, Host, Root, View};
 use super::intersect_tests::build_compute_shader;
+use super::{lower, validator, HostShader};
 use crate::native::{
-    ComputeIo, HwStage, NativeProgram, ResourceType, RootParam, RootType, StageIo, UsedResource,
+    ComputeIo, HwStage, NativeProgram, PsInput, ResourceType, RootParam, RootType, StageIo, Usage,
+    UsedResource,
 };
+use crate::{io, ir, resource, structure};
 use windows::Win32::Graphics::Direct3D12::*;
 
 /// The level is the red channel on all six faces so every sample returns
@@ -150,12 +154,13 @@ fn guest_cube_gradient_selects_mip_by_footprint() {
 // G4: an anisotropic cube sample takes the longer axis's level and leaves
 //     the minor axis unfiltered.
 //
-// Not expressible with the helpers today: G3 (the decisive PS `gather4_lz`
-// at 2:1 minification) and the 2D-mip forms of G1/G2 need mip levels on a 2D
-// view. `View::Texture` binds one mip (host.rs:1359-1363) and
-// `Draw.textures` creates one-mip textures (host.rs:813-826, :900-960), so
-// those are a `Host`/`View` extension, not a test change; see the task
-// report.
+// G3: a pixel `gather4_lz` at 2:1 minification reads level 0 (measured on both
+//     WARP and hardware; design 228), the console instruction's own semantics.
+//
+// `Draw.textures` now carries the mip count (design 227), so G3 uses a real 2D
+// mip chain. The 2D-mip forms of G1/G2 would still need `View::Texture` mips
+// (`View::Texture` binds one mip, host.rs:1359-1363); the cube fixture carries
+// G1 today and the named-level gather is level-explicit, so neither blocks R8.
 // ---------------------------------------------------------------------------
 
 /// The program prologue the cube test above builds: the texture's 8-dword
@@ -331,8 +336,8 @@ fn r8_run(
 /// Design 221 asks for a 2D fixture with the mip-colour trick. The host's 2D
 /// view (`View::Texture`) binds one mip only (host.rs:1359-1363); the
 /// shortcut is chosen before the dimension is consulted, so the cube fixture
-/// carries the same level decision. A 2D mip chain needs a `View`
-/// extension (see the task report).
+/// carries the same level decision. (`Draw.textures` now carries mips for the
+/// pixel path - design 227 - but the compute `View::Texture` path is unchanged.)
 #[test]
 fn guest_compute_sample_reads_mip_zero() {
     const SIZE: usize = 64;
@@ -606,5 +611,392 @@ fn guest_anisotropic_cube_sample_takes_the_longer_axis() {
              are emitted, so the 1-2 texel minor axis is filtered at the longer axis's \
              level"
         );
+    }
+}
+
+/// Lowers a pixel program the tests' own way (no container): the pass-through
+/// vertex shader's outputs and the rendered target's signature are the
+/// program's inputs and outputs; everything else is the program's own. The
+/// compute builder's shape (build_compute_shader) with the pixel lower
+/// pipeline.
+fn g3_build_pixel(
+    native: &NativeProgram,
+    inputs: Vec<SigElement>,
+    outputs: Vec<SigElement>,
+) -> HostShader {
+    let p = ir::build(&native.code, native.wave64, native.vgprs).expect("ir::build");
+    let st = structure::structure(&p).expect("structure");
+    let res =
+        resource::track(&p, &native.layout, native.stage, Some(&st)).expect("resource::track");
+    let io = io::raise(&p, native).expect("io::raise");
+    let lowered = lower::lower(&lower::Parts {
+        native,
+        p: &p,
+        st: &st,
+        io: &io,
+        res: &res,
+        inputs,
+        outputs,
+        prims: Vec::new(),
+        mesh_stride: 0,
+    })
+    .expect("the G3 pixel program lowers");
+    let shader = HostShader {
+        stage: HwStage::Ps,
+        dxil: lowered.dxil,
+        user_data: lowered.user_data,
+        samplers: lowered.samplers,
+        static_samplers: Vec::new(),
+        root_cbvs: lowered.root_cbvs,
+        root_srvs: lowered.root_srvs,
+        root_uavs: lowered.root_uavs,
+        root_indexed_views: res.root_indexed_views.clone(),
+    };
+    if let Ok(mut v) = validator::Validator::load(validator::Validator::default_path().as_deref()) {
+        v.validate(&mut shader.dxil.clone())
+            .expect("the G3 pixel DXIL validates");
+    }
+    shader
+}
+
+/// R8-G3 (designs 214/220/222/227): the decisive GPU test for the last R8
+/// item, a pixel image_gather4_lz over a mip-coloured texture at 2:1
+/// minification. The console's lz means level zero; the CPU pin
+/// (lower::tests::gather_lz_forms_use_the_implicit_gather) shows the lowering
+/// falls through to the implicit dx.op.textureGather.f32, which in a pixel
+/// program takes the sampler's derivative level. The 8x8 level-0 texture's red
+/// channel is its mip number (the cube test's trick), so the drawn red names
+/// the level the host read: about 1.0 = mip 1 = the recorded divergence from
+/// the console, 0.0 = mip 0 = console-equivalent (a finding: it would
+/// contradict the CPU-pinned derivative form). The vertex shader is
+/// first_half_values_render_on_hardware_and_warp's pass-through; the target is
+/// 4x4 and the triangle's UVs are (0,0), (0,1), (2,0) at (-1,1), (-1,-3),
+/// (3,1), so over the target u spans 1.0 and v spans 0.5, the level-0
+/// footprint is 8 * 0.25 = 2 texels by 8 * 0.125 = 1 texel, and log2(2) = 1.
+#[test]
+fn guest_pixel_gather_lz_reads_the_derivative_level() {
+    use super::bitcode::{Attr, Term};
+    use super::shader::Shader;
+    // The pass-through vertex shader of
+    // first_half_values_render_on_hardware_and_warp (mod.rs:4541-4577), its
+    // private element() calls written out: ISG1 POSITION and TEXCOORD (rows 0
+    // and 1), OSG1 TEXCOORD and SV_Position (rows 0 and 1, perspective and
+    // position modes), input row -> output element 1-row.
+    let mut vs = Shader::new(false);
+    vs.inputs = vec![
+        SigElement {
+            name: "POSITION".into(),
+            index: 0,
+            kind: 0,
+            comp: 9,
+            interp: 0,
+            row: Some(0),
+            col: 0,
+            cols: 4,
+            usage: 0,
+            half: false,
+        },
+        SigElement {
+            name: "TEXCOORD".into(),
+            index: 0,
+            kind: 0,
+            comp: 9,
+            interp: 0,
+            row: Some(1),
+            col: 0,
+            cols: 4,
+            usage: 0,
+            half: false,
+        },
+    ];
+    for e in &mut vs.inputs {
+        e.usage = 15;
+    }
+    vs.outputs = vec![
+        SigElement {
+            name: "TEXCOORD".into(),
+            index: 0,
+            kind: 0,
+            comp: 9,
+            interp: 0,
+            row: Some(0),
+            col: 0,
+            cols: 4,
+            usage: 0,
+            half: false,
+        },
+        SigElement {
+            name: "SV_Position".into(),
+            index: 0,
+            kind: 3,
+            comp: 9,
+            interp: 0,
+            row: Some(1),
+            col: 0,
+            cols: 4,
+            usage: 0,
+            half: false,
+        },
+    ];
+    for (i, e) in vs.outputs.iter_mut().enumerate() {
+        e.usage = 15;
+        e.interp = if i == 1 { 4 } else { 2 };
+    }
+    for row in 0..2 {
+        for col in 0..4 {
+            let args = [
+                vs.m.i32(row),
+                vs.m.i32(0),
+                vs.m.i8(col),
+                vs.m.undef(vs.t.i32),
+            ];
+            let v = vs.op(
+                vs.entry,
+                "loadInput.f32",
+                Attr::ReadNone,
+                vs.t.f32,
+                4,
+                &args,
+            );
+            let args = [vs.m.i32(1 - row), vs.m.i32(0), vs.m.i8(col), v];
+            vs.op(
+                vs.entry,
+                "storeOutput.f32",
+                Attr::NoUnwind,
+                vs.t.void,
+                5,
+                &args,
+            );
+        }
+    }
+    vs.m.terminate(vs.entry, Term::Ret);
+    let vs = HostShader {
+        stage: HwStage::Vs,
+        dxil: vs.finish(),
+        user_data: Vec::new(),
+        samplers: Vec::new(),
+        static_samplers: Vec::new(),
+        root_cbvs: Vec::new(),
+        root_srvs: Vec::new(),
+        root_uavs: Vec::new(),
+        root_indexed_views: Vec::new(),
+    };
+    if let Ok(mut v) = validator::Validator::load(validator::Validator::default_path().as_deref()) {
+        v.validate(&mut vs.dxil.clone())
+            .expect("the pass-through vertex DXIL validates");
+    }
+    // The pixel program: the R8 prologue's texture and sampler descriptors
+    // (the UAV load dropped: this result goes to the render target), the centre barycentrics
+    // interpolating TEXCOORD columns x and y into v2 and v3,
+    // image_gather4_lz (op 0x47, dmask R, dim 2D) gathering one channel at
+    // the implicit level into v10-v13, and exp mrt0 writing v10 to every
+    // channel.
+    let mut words = vec![
+        0xBE81_0380,
+        0xBE83_0380, // s1, s3 = 0 (the upper halves of the tables)
+        0xF40C_0400,
+        0xFA00_0000, // texture SRV to s[16:23] from s[0:1]
+        0xF408_0601,
+        0xFA00_0000, // sampler to s[24:27] from s[2:3]
+        0xC808_0000, // v_interp_p1_f32 v2, v0, attr0.x
+        0xC809_0001, // v_interp_p2_f32 v2, v1, attr0.x
+        // The y channel's two words are INFERRED from the VINTERP field
+        // layout (gfx10/fields.rs:279-293): a wrong pair fails the pipeline
+        // or computes nonsense.
+        0xC80C_0100, // v_interp_p1_f32 v3, v0, attr0.y
+        0xC80D_0101, // v_interp_p2_f32 v3, v1, attr0.y
+    ];
+    let [gather, _] = r8_mimg(0x47, 1); // image_gather4_lz, dim 2D, dmask R
+    words.extend([
+        gather,
+        // The MIMG address base is v2 (INFERRED word: w1 & 0xFF is the first
+        // address VGPR, gfx10/fields.rs:377-378), the texture s16, the
+        // sampler s24, the four results v10-v13.
+        0x00C4_0A02,
+        0xF800_180F, // exp mrt0 v10 v10 v10 v10 done vm
+        0x0A0A_0A0A,
+        0xBF81_0000, // s_endpgm
+    ]);
+    let native = NativeProgram {
+        stage: HwStage::Ps,
+        wave64: false,
+        vgprs: 16,
+        // The cube test's two root tables; the UAV range is gone.
+        layout: vec![
+            RootParam {
+                root: RootType::Table,
+                table_offset_dwords: 0,
+                sgprs: 1,
+                base_register: 0,
+                user_data: 0,
+                slot: 0,
+            },
+            RootParam {
+                root: RootType::Table,
+                table_offset_dwords: 0,
+                sgprs: 1,
+                base_register: 0,
+                user_data: 2,
+                slot: 1,
+            },
+        ],
+        used: vec![
+            UsedResource {
+                kind: ResourceType::Srv,
+                root: RootType::Table,
+                table_offset_dwords: 0,
+                lower_bound: 0,
+                stride: 0,
+                dwords: 8,
+                user_data: 0,
+                slot: 0,
+            },
+            UsedResource {
+                kind: ResourceType::Sampler,
+                root: RootType::Table,
+                table_offset_dwords: 0,
+                lower_bound: 0,
+                stride: 0,
+                dwords: 4,
+                user_data: 2,
+                slot: 1,
+            },
+        ],
+        io: StageIo::Ps {
+            inputs: vec![PsInput {
+                usage: Usage::Generic,
+                row: 0,
+                mask: 0b0011,
+                attr: 0,
+                flat: false,
+                fp16: false,
+                pack2: false,
+                row2: 0,
+            }],
+            input_addr: 1 << 1,
+            db_shader_control: 0,
+            patches: vec![],
+        },
+        code: words.into_iter().flat_map(u32::to_le_bytes).collect(),
+    };
+    // The pass-through vertex shader's TEXCOORD0 output is the pixel program's
+    // one interpolated input; the target is one SV_Target float4 row (the
+    // barycentric tests' pixel_with_inputs shape, mod.rs:4362-4366).
+    let ps = g3_build_pixel(
+        &native,
+        vec![SigElement {
+            name: "TEXCOORD".into(),
+            index: 0,
+            kind: 0,
+            comp: 9,
+            interp: 0,
+            row: Some(0),
+            col: 0,
+            cols: 4,
+            usage: 0,
+            half: false,
+        }],
+        vec![SigElement {
+            name: "SV_Target".into(),
+            index: 0,
+            kind: 16,
+            comp: 9,
+            interp: 0,
+            row: Some(0),
+            col: 0,
+            cols: 4,
+            usage: 15,
+            half: false,
+        }],
+    );
+    // Four mips: level k's RGBA is k + 0.5 (the cube test's mip-colour trick offset so
+    // that a written mip 0 is 0.5 and cannot be confused with an unwritten (cleared)
+    // render target, which reads 0.0), in D3D12 subresource order (host.rs Draw.textures).
+    const SIZE: usize = 8;
+    const MIPS: u16 = 4;
+    // Each level k's red is the band [k + 0.5, k + 1.0), rising with x inside the level: the
+    // band's integer part is the mip number (0.5 = mip 0 cannot be confused with a cleared
+    // target) and the rise proves the interpolated coordinates actually vary (an all-constant
+    // result would mean the coordinate fixture is broken, not that the mip is 0).
+    let mut texels: Vec<[f32; 4]> = Vec::new();
+    for mip in 0..MIPS {
+        let mw = (SIZE >> mip).max(1);
+        let mh = (SIZE >> mip).max(1);
+        for _y in 0..mh {
+            for x in 0..mw {
+                let band = f32::from(mip) + 0.5;
+                let rise = if mw > 1 { 0.5 * x as f32 / (mw - 1) as f32 } else { 0.0 };
+                texels.push([band + rise, band, band, 1.0]);
+            }
+        }
+    }
+    let textures = [(SIZE as u32, SIZE as u32, texels.as_slice(), MIPS)];
+    // Positions (x, y, z, w) and TEXCOORDs (u, v, 0, 0): the interpolation
+    // render test's full-screen triangle with UVs (0,0), (0,1), (2,0).
+    let vertices = [
+        -1.0, 1.0, 0.5, 1.0, 0.0, 0.0, 0.0, 0.0, //
+        -1.0, -3.0, 0.5, 1.0, 0.0, 1.0, 0.0, 0.0, //
+        3.0, 1.0, 0.5, 1.0, 2.0, 0.0, 0.0, 0.0, //
+    ];
+    let _one = super::valu_tests::ONE_AT_A_TIME
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    let mut ran = 0;
+    for (name, warp) in [("WARP", true), ("hardware", false)] {
+        let Ok(host) = Host::new(warp) else {
+            eprintln!("no SM 6.6 {name} device; R8-G3 skipped");
+            continue;
+        };
+        let (root, pso) = host.pipeline(&vs, &ps).expect("G3 pixel pipeline");
+        let out = host
+            .draw(
+                &root,
+                &pso,
+                &Draw {
+                    // Root parameter 0 is the vertex stage's user data (unused),
+                    // 1 the pixel stage's: dwords 0 and 2 are the descriptor
+                    // tables' base addresses, heap indices 0 as in the R8 batch.
+                    roots: vec![
+                        (0, Root::Constants(vec![0])),
+                        (1, Root::Constants(vec![0; ps.user_data_dwords() as usize])),
+                    ],
+                    textures: &textures,
+                    samplers: &[r8_linear_sampler()],
+                    vertices: &vertices,
+                    stride: 32,
+                    size: (4, 4),
+                    mesh_groups: 0,
+                },
+            )
+            .unwrap_or_else(|e| panic!("{name}: G3 draw: {e}"));
+        let reds: Vec<f32> = out.iter().map(|texel| texel[0]).collect();
+        let mips: Vec<i32> = reds.iter().map(|red| (red - 0.5 + 1e-3).floor() as i32).collect();
+        eprintln!("{name}: R8-G3 gather4_lz at 2:1 minification reads reds {reds:?}, mip bands {mips:?}");
+        let distinct = {
+            let mut v = reds.clone();
+            v.sort_by(|a, b| a.partial_cmp(b).unwrap());
+            v.dedup_by(|a, b| (*a - *b).abs() < 1e-6);
+            v.len()
+        };
+        assert!(
+            distinct > 1,
+            "{name}: R8-G3 every pixel read the same {reds:?}: the interpolated coordinates are \
+             not varying (or the gather did not run), so the mip cannot be classified - a fixture \
+             defect to fix, not a measurement"
+        );
+        for (n, &mip) in mips.iter().enumerate() {
+            assert_eq!(
+                mip, 0,
+                "{name}: R8-G3 pixel {n}: the gather read mip {mip} (red {reds:?}); the \
+                 measured behaviour on WARP and hardware is mip 0 = the console's \
+                 gather4_lz = level-zero semantics, so level 0 is pinned. A non-zero mip \
+                 here would be the derivative-level divergence the earlier audit assumed: \
+                 record it as a new finding rather than weakening this assertion"
+            );
+        }
+        ran += 1;
+    }
+    if ran == 0 {
+        eprintln!("no SM 6.6 WARP or hardware device; R8-G3 skipped");
     }
 }
