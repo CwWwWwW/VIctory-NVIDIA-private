@@ -389,6 +389,9 @@ pub fn run(
     if emit::wave_census::enabled() {
         emit::wave_census::print_census();
     }
+    if emit::sample_census::enabled() {
+        emit::sample_census::print_census();
+    }
     if !pairs.is_empty() {
         let host = Host::new(false).map_err(anyhow::Error::msg)?;
         let kept = lock(&kept);

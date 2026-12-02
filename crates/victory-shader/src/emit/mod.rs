@@ -128,6 +128,9 @@ mod wave;
 pub mod wave_census;
 #[cfg(test)]
 mod wave_census_tests;
+pub mod sample_census;
+#[cfg(test)]
+mod sample_census_tests;
 
 use crate::dxbc::{Container, FourCC};
 
@@ -649,6 +652,9 @@ pub fn emit(
     io: &io::Io,
     res: &resource::Resources,
 ) -> Result<HostShader, ShaderError> {
+    // R8 sample census (design 223): a re-entrancy guard so the folded fallback's nested emit()
+    // is not counted twice, and one scan of the successful program's IR.
+    let _depth = sample_census::enter();
     let result = emit_inner(c, native, p, st, io, res);
     // The per-stage R2 census (designs 208/212): one note per console wave64 program, on the same
     // chokepoint the runtime and the offline translator share. The cross-lane flag is only
@@ -664,6 +670,9 @@ pub fn emit(
         && wave_census::enabled()
         && wave_census::program_cross_lane(native.stage, p, st);
     wave_census::note(native.stage, native.wave64, cross_lane, outcome);
+    if result.is_ok() {
+        sample_census::note_program(native.stage, p);
+    }
     result
 }
 

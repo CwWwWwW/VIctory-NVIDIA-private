@@ -14071,3 +14071,6 @@ fn interp_mode(kind: Barycentric) -> Option<u8> {
 
 #[cfg(test)]
 mod tests;
+#[cfg(test)]
+#[path = "image_store_tests.rs"]
+mod image_store_tests;
