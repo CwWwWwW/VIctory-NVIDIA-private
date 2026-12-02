@@ -356,6 +356,18 @@ impl Module {
         self.constant(ty, Const::Aggregate(ids))
     }
 
+    /// The bits of a float constant; `None` for anything else. The R8 pin needs the
+    /// exact level constant a `sampleLevel` call receives, which `int_value` cannot read.
+    pub fn float_bits(&self, v: V) -> Option<u32> {
+        match v {
+            V::Const(i) => match self.consts[i as usize].1 {
+                Const::Float(bits) => Some(bits),
+                _ => None,
+            },
+            _ => None,
+        }
+    }
+
     /// The value of an integer constant; `None` for anything else.
     pub fn int_value(&self, v: V) -> Option<i64> {
         match v {

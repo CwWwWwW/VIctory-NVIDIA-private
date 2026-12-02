@@ -1536,6 +1536,14 @@ fn non_pixel_samples_pin_level_zero() {
             .expect("the sampleLevel call");
         // opcode, handle, sampler, four coordinates, three offsets, the level.
         assert_eq!(args.len(), 11, "the level is the last argument");
+        // The level is exactly 0.0f: the R8-G1 decision (design 214/219) is that a non-pixel
+        // image_sample has no derivative source and reads level 0; the fallback change this
+        // pins is any change to that constant.
+        assert_eq!(
+            m.float_bits(args[10]),
+            Some(0.0f32.to_bits()),
+            "the level is exactly 0.0f"
+        );
     })
     .unwrap_or_else(|e| panic!("image_sample in a compute program: {e}"));
 }

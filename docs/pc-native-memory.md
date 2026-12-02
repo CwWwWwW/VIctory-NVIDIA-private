@@ -5728,3 +5728,9 @@ The remaining design-215 review items are done. **Predicate fixtures:** a new te
 
 **Next:** the R2 record clean-up is complete; the remaining R2 work is only its standing reopen trigger (a visual symptom traced to one of the named hashes). The GDKX mainline now moves to **R8 image sampling**: G1 first (pin the non-pixel sample level-0 decision exactly, then the full-title counter to reconcile the 730-program historical figure against the 20 corpus compute programs).
 
+## 219. R8-G1 step 1: the non-pixel sample level is pinned exactly at 0.0f (round 210)
+
+The G1 audit (design 214) showed the non-pixel `image_sample` path emits `sampleLevel` with a literal level 0, but the existing pin could only assert the emitted form because the module test API had no float-constant reader. The module API now has `float_bits(v) -> Option<u32>` (next to `int_value`), and the existing `non_pixel_samples_pin_level_zero` test asserts the exact constant: the last argument of `dx.op.sampleLevel.f32` has bits `0x00000000`, i.e. exactly `0.0f` - any fallback change that substitutes a derivative estimate or a non-zero level now fails the test, not just a form change.
+
+**Verification (EXECUTED):** the pin passes (`cargo test -p victory-shader --lib non_pixel_samples_pin_level_zero`), the census tests still pass (9), and the full shader suite is being re-run for the round's total. The PS twin (a pixel `image_sample` asserting `dx.op.sample.f32`) and the GPU/WARP mip-coloured pin from design 214's test plan remain to be added with the rest of G1; the full-title counter reconciliation (730 historical vs 20 corpus CS programs) also remains - it needs an instrumented full-title translate rather than the early-game corpus.
+
