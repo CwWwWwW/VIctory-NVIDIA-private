@@ -1502,6 +1502,39 @@ fn gathers_at_a_named_level_read_four_whole_level_texels() {
     }
 }
 
+/// R8-G3 (designs 214/220): `image_gather4_lz`/`_lz_o` are not the named-level shortcut; they fall
+/// through to the implicit `dx.op.textureGather.f32` (non-PS: level 0; PS: the sampler's
+/// derivative level). The early-game corpus has 301 such PS instructions in 222 programs and the
+/// census marks the class unrecorded, so its emitted form is pinned here.
+fn check_implicit_gather(m: &super::super::bitcode::Module) {
+    assert_eq!(
+        m.call_args("dx.op.textureGather.f32").count(),
+        1,
+        "one implicit gather"
+    );
+    assert_eq!(
+        m.call_args("dx.op.textureLoad.f32").count(),
+        0,
+        "no explicit level texel loads (that would be the named-level shortcut)"
+    );
+}
+
+#[test]
+fn gather_lz_forms_use_the_implicit_gather() {
+    // image_gather4_lz: v2, v3 the coordinates (dmask 1, 2D); the offset form
+    // (`_lz_o`) takes the same fall-through branch in the lowering's match.
+    let gather_lz = [
+        0x3Cu32 << 26 | 0x47 << 18 | 1 << 8 | 1 << 3,
+        (16u32 >> 2) << 21 | (8u32 >> 2) << 16 | 8 << 8 | 2,
+    ];
+    let init = [
+        0x7E00_02F0 | 2 << 17, // v_mov_b32 v2, 0.5
+        0x7E00_02F0 | 3 << 17, // v_mov_b32 v3, 0.5
+    ];
+    let words = image_view_table_program(&init, gather_lz, 8);
+    let _ = lower_view_table_image(&words, check_implicit_gather)
+        .unwrap_or_else(|e| panic!("image_gather4_lz: {e}"));
+}
 /// R: docs/research/shortcut-sites-audit.md section 3 item 4, section 5 item 4;
 /// the marker at `emit/lower.rs:12333-12347`: outside a pixel program an
 /// `image_sample` becomes `sampleLevel` at level 0 (no screen derivatives
