@@ -334,3 +334,34 @@ Either settle the byte baseline with the per-submission log above, or (if the re
 the span-read clustering change (task-68 candidate b) and verify locally by (i) send-title calls per submission and (ii) the submit-split
 `copies in the card's memory` part, before any end-to-end claim. The clustering must keep the checked per-span fallback and the exact-span
 write invariant (only the bytes the plan carries may reach the card).
+
+## 9. Round 9 (2026-12-03, HEAD 7f5e957): bounce-read clustering rejected on source evidence (gap reads are a semantic change)
+
+Round start: no subagents running; one read-only design task assigned (task-69, bounce-read clustering plan; still running at round end
+and to be reviewed next round). Lead inspected the send read path at HEAD for candidate (b):
+
+- **The send's title runs are already sorted and coalesced**: `send.rs:544-560` sorts `title_moves` and merges runs that are
+  contiguous in title memory *and* in the destination (and, on the checked path, within one copy). A send therefore reads exactly the
+  dirty ranges, each once.
+- **The only remaining split is the 64-KiB chunk loop of the checked path** (`send.rs:585-598`): it exists so a chunk whose source
+  pages are unmapped is skipped with the same granularity the old dense pre-state side had (`VICTORY_SEND_UNMAPPED`, host.rs:14474-
+  14507). Merging chunks inside one run into a single `copy_mapped_checked` would only remove `ceil(len/64 KiB)-1` calls per run, and
+  the measured average call size (2.5-27 KB) shows most runs are below one chunk - expected saving small (UNKNOWN, a few percent of the
+  measured ~19.5 ms take at best).
+- **Merging across runs would be a semantic change**: the gap between two runs is title memory the send must not touch; reading it would
+  call `watch::materialize` (host.rs read_inner:14830) over it and make the title's lazy pages real (page faults, write-watch and
+  protected-view bookkeeping, memory commitment), which the title can observe. The exact-span write invariant (only the bytes the plan
+  carries may reach the card) is already recorded in the design; the read side has the same boundary for a different reason.
+- **The ~1.8-2.1 us per read is the safe path's cost**: the reads are kernel reads (`ReadProcessMemory`) precisely so they do not fault into
+  the title's lazy-view handler (source comment at host.rs read_inner); a user-mode pointer copy would change that behaviour.
+
+**Verdict: candidate (b) as framed (bounce buffer over near-contiguous runs) is rejected for this design**; it needs gap reads that
+materialize pages, and the exact-span merging that is safe is already done. Recorded with the evidence above rather than implemented.
+
+### 9.1 Next action
+
+Look for a call-overhead lever where merging is safe, in this order: (1) the refresh/noticing read path (`READ_SITE_REFRESH`, ~15-33 ms)
+- its reads are of copy ranges whose pieces may be safely mergeable where the plan already covers the bytes; (2) the submits' `card`
+part's remaining components (record/execute, 36-43 ms) for batching that does not change ordering; (3) if no safe lever exceeds the
+protocol's ~2x MDE, record the performance line's state and stop chasing sub-MDE effects. Task-69's design report is to be reviewed first
+and either folded into (1) or closed as the same negative result.
