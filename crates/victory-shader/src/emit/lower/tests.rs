@@ -1429,6 +1429,84 @@ fn lower_view_table_image(
     lowered
 }
 
+/// Lowers `words` as the **pixel** program of [`image_view_table_program`], running `inspect` on
+/// the emitted DXIL before it is finished. The non-pixel twin is [`lower_view_table_image`]; the
+/// same words lower under either stage and the stage decides the derivative-vs-level-0 form.
+fn lower_pixel_view_table_image(
+    words: &[u32],
+    inspect: fn(&super::super::bitcode::Module),
+) -> Result<Lowered, crate::ShaderError> {
+    let native = NativeProgram {
+        stage: HwStage::Ps,
+        wave64: false,
+        vgprs: 16,
+        layout: vec![
+            RootParam {
+                root: RootType::Table,
+                table_offset_dwords: 0,
+                sgprs: 1,
+                base_register: 0,
+                user_data: 0,
+                slot: 0,
+            },
+            RootParam {
+                root: RootType::Constants,
+                table_offset_dwords: 0,
+                sgprs: 1,
+                base_register: 0,
+                user_data: 1,
+                slot: 1,
+            },
+        ],
+        used: vec![
+            UsedResource {
+                kind: ResourceType::Srv,
+                root: RootType::Table,
+                table_offset_dwords: 0,
+                lower_bound: 0,
+                stride: 0,
+                dwords: 8,
+                user_data: 0,
+                slot: 0,
+            },
+            UsedResource {
+                kind: ResourceType::Uav,
+                root: RootType::Table,
+                table_offset_dwords: 16,
+                lower_bound: 0,
+                stride: 0,
+                dwords: 4,
+                user_data: 0,
+                slot: 0,
+            },
+        ],
+        io: StageIo::Ps {
+            inputs: Vec::new(),
+            input_addr: 0,
+            db_shader_control: 0,
+            patches: Vec::new(),
+        },
+        code: words.iter().flat_map(|w| w.to_le_bytes()).collect(),
+    };
+    let p = ir::build(&native.code, false, native.vgprs).expect("ir::build");
+    let st = structure::structure(&p).expect("structure");
+    let res = resource::track(&p, &native.layout, native.stage, Some(&st))?;
+    let raised = io::raise(&p, &native).expect("io::raise");
+    INSPECT_OFFSETS.set(Some(inspect));
+    let lowered = lower(&Parts {
+        native: &native,
+        p: &p,
+        st: &st,
+        io: &raised,
+        res: &res,
+        inputs: Vec::new(),
+        outputs: Vec::new(),
+        prims: Vec::new(),
+        mesh_stride: 0,
+    });
+    INSPECT_OFFSETS.set(None);
+    lowered
+}
 /// The pins of the named-level gather shortcut (`emit/lower.rs:12552-12625`;
 /// audit section 3 items 5-6, section 5 item 5): a `gather4_l` is read as four
 /// texel loads of one whole level, the level rounded to nearest and the
@@ -1579,5 +1657,43 @@ fn non_pixel_samples_pin_level_zero() {
         );
     })
     .unwrap_or_else(|e| panic!("image_sample in a compute program: {e}"));
+}
+/// R8-G1 PS twin (designs 214/222): in a pixel program the same `image_sample` keeps the
+/// derivative form `dx.op.sample.f32` (opcode + handle + sampler + four coordinates + three
+/// offsets + clamp = 11 arguments) and never becomes the level-0 `sampleLevel` the non-pixel
+/// path uses. The compute twin is `non_pixel_samples_pin_level_zero`.
+#[test]
+fn pixel_samples_use_the_derivative_form() {
+    let image = [
+        0x3Cu32 << 26 | 0x20 << 18 | 1 << 8 | 1 << 3, // image_sample dmask:0x1, 2D
+        (16u32 >> 2) << 21 | (8u32 >> 2) << 16 | 8 << 8 | 2,
+    ];
+    let init = [
+        0x7E00_02F0 | 2 << 17, // v_mov_b32 v2, 0.5
+        0x7E00_02F0 | 3 << 17, // v_mov_b32 v3, 0.5
+    ];
+    let words = image_view_table_program(&init, image, 8);
+    let _ = lower_pixel_view_table_image(&words, |m| {
+        assert_eq!(
+            m.call_args("dx.op.sample.f32").count(),
+            1,
+            "one derivative sample"
+        );
+        assert_eq!(
+            m.call_args("dx.op.sampleLevel.f32").count(),
+            0,
+            "a level-0 sample in a pixel program"
+        );
+        let args = m
+            .call_args("dx.op.sample.f32")
+            .next()
+            .expect("the sample call");
+        assert_eq!(
+            args.len(),
+            11,
+            "opcode + handle + sampler + four coordinates + three offsets + clamp"
+        );
+    })
+    .unwrap_or_else(|e| panic!("image_sample in a pixel program: {e}"));
 }
 

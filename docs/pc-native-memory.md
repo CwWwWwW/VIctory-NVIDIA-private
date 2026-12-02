@@ -5749,3 +5749,9 @@ Current R8 state, measured against the design-214 map:
 - **G5 (`image_store` view class):** the CPU pin for the mask-0xF store and the dmask-0x3 refusal, and the GPU extension with 2-channel/integer views, are not started.
 - **Full-title counter reconciliation** (design 214): the historical 730-program figure vs the corpus's 20 compute programs remains open; the corpus is early-game, so only a title run can settle it.
 
+## 222. R8-G1 PS twin: the pixel derivative form is pinned (round 214)
+
+The G1 PS twin is in. Following the subagent recipe (task-57), the existing stage-agnostic view-table words are lowered through a new test-only pixel helper `lower_pixel_view_table_image` (same words as the compute fixture; `HwStage::Ps` with an empty `StageIo::Ps` - no interpolants, no outputs, the helper's UAV store keeps the result live; every descriptor/layout field copied from the compute twin), and the new test `pixel_samples_use_the_derivative_form` asserts one `dx.op.sample.f32`, zero `dx.op.sampleLevel.f32`, and the 11-argument shape (opcode + handle + sampler + four coordinates + three offsets + clamp). Together with `non_pixel_samples_pin_level_zero` (one sampleLevel at exactly 0.0f, zero derivative samples) both sides of the R8-G1 decision are now form-pinned on the CPU; a fallback that swaps them fails a test.
+
+**Remaining R8:** G1's GPU/WARP mip-coloured pin and the full-title 730-vs-20 reconciliation; G2's GPU fractional-level/out-of-range tests; G3's GPU 2:1-minified decisive test; G4's anisotropic cube test; G5's store CPU pin (mask 0xF / dmask-0x3 refusal) and GPU 2-channel/integer view extension. The recipe also records why the PS fixture is safe without signatures (`input_addr` 0 means empty system inputs; the UAV store keeps the module a normal PS; the pin inspects the pre-finish module as the compute twin does).
+
