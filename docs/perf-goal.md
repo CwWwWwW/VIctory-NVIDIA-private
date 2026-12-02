@@ -684,3 +684,65 @@ Migrate the big title buffers to the Mapped class: read the existing mapped path
 a switch: creation (GPU_UPLOAD buffer, initial upload through the mapping), refresh (changed title ranges memcpy'd into the mapping),
 copy-back (the card compare/merge on that buffer as on a card side), fallbacks (no GPU_UPLOAD support / card budget / write-combined
 rules), and the A/B (lane counters + 120-180 s banded block). Direct's carded switch stays off and recorded.
+
+## 18. Round 18 (2026-12-03, HEAD b324520): two audits decide the replacement shape - Mapped card side (task-74) and GPU-side send V1' (task-75); precompile audit pending
+
+Owner scope (binding): replacing the copy mechanism is the direction, and two possibilities must both be considered - GPU reading the data ahead
+instead of the CPU reading during the frame, and precompiled/pre-translated shaders. Both are now on record; carded Direct stays disproven (round 17).
+
+### 18.1 task-74 - Mapped class (read-only T1, writable T2)
+
+The design's D2 class, specified down to code. Existing mapped copies already do what the class needs: a mapped copy has no Card, so no send/compare/
+merge; `Shadow::update` -> `copy` copies title runs into the mapping with `copy_mapped` (one CPU memcpy, fault-safe), and the first refresh of a
+range is its initial upload. Read-only title buffers (`Entry.writable == false`) are already mapped by default (`VICTORY_MAPPED_READONLY`) except
+when its 80%-of-local-budget gate refuses while card admission would take them - that gap is T1. Writable carded buffers are T2:
+
+- Creation (shadow::lookup, after `card_admission(size)` succeeds, before `card_for`/`buffer_sides`): reserve `CARD_BYTES[0]`, allocate
+  `host.mapped_card_buffer(size, true)` (GPU_UPLOAD heap, COMMON, already used by `wc_bar`), build the same `Card{}` as the carded path with
+  `Shadow::new(buffer, null, gpu, start, len)` (data() stays null for a Card copy), add a mapping pointer field, set `mapped=true, mapped_card=true`,
+  call `carded(&shadow)`. Refusals (GPU_UPLOAD absent, budget, size >= 1 GiB - the GPU compare indexes pieces in 32 bits) fall back to the card
+  path; `residency::fallback_*` must not be charged.
+- Refresh: new branch for `mapped_card && card.is_some()`: copy refreshed runs title -> mapping (`copy_mapped`), fill pre-state pieces from title
+  as today, skip `card_changed` (Card.dirty stays empty). No send list, no submission staging, no `Own::record` copy.
+- First-declaration coherence (required by the 3-way merge): the reference must be the bytes the card side held at flight start; when
+  `declare_pre_state`/`ensure_declared` fills a newly created piece, write the same title bytes into the mapping too (leave pieces held by an earlier
+  flight alone). Then reference == card side and the sync list's hash pass stays exact.
+- Copy-back unchanged: hash pass, fetch `CopyBufferRegion(fetched, at, &shadow.buffer, lo, n)` (heap-type agnostic), `card_merge` 3-way as-is.
+- No barriers: the GPU_UPLOAD buffer stays COMMON and is implicitly promoted for SRV/UAV/copy source (D3D12 spec); no pin rule applies because no
+  opened title heap is involved.
+- Accounting: `CARD_BYTES[0]` charge (so `card_stats`/`card_room_kept` see it), hash twin as today, new class line; fix `Shadow::drop`'s unconditional
+  `CARD_BYTES[0]` subtraction for non-window mapped copies (today it underflows the ledger for mapped read-only copies, which never added it).
+- Switch `VICTORY_MAPPED_BUFFERS`: unset/0 off, 1 = T1, 2 = T1+T2, read once, mode parser; `VICTORY_MAPPED_CARD` still gates the allocation path;
+  default off for the A/B; off is byte-identical. (A victory-gpu switch does not enter the shader-translator fingerprint: build.rs only reads
+  victory-shader switches.)
+- Tests: pure admission tests (no GPU_UPLOAD, below card minimum, >= 1 GiB, 97% line, CARD_BYTES cap, reservation released on failed creation); a
+  deterministic CPU copy test via `host::refresh_tests` helpers (T1: mapping bytes == title after refresh, only the written range updates, pending
+  ranges untouched, `card_dirty_now()` empty, no send counters, one charge on create/drop; T2: reference/mapping coherence after a first declaration,`carded()` true, merge pinned by the existing carded model tests); an ignored on-card test (mapped_card_buffer, CPU pattern seen by a compute SRV,
+  UAV store fetched back) - GPU_UPLOAD is not a WARP capability, do not claim WARP coverage.
+- Expected: T2 removes the send take (5.8-23.8 ms/frame measured) and the upload list while the GPU keeps card-speed access; compare/fetch/merge
+  remain for the promoted copies. T1 removes only the read-only share, which is UNKNOWN until a writable-by-class census runs.
+
+### 18.2 task-75 - GPU-side send: V1' only
+
+The as-stated shape (GPU copies from copy-only placed pages inside the submission's prelude) is REFUSED: the prelude executes later than prepare, so
+the bytes would no longer be the at-prepare bytes the send number and the merge reference describe, and the merge would silently change behaviour. The
+sound shape is V1': at `card_take`, read the dirty ranges from a copy-only placed source (heap opened over the title's own pages, placed buffer in
+COMMON, never bound to shaders/descriptors, never transitioned) on the COPY queue into the layer's memory, wait for completion, then continue
+exactly as today. CPU reads nothing for the transfer; destination and all downstream semantics unchanged. Copy-only use does not pin pages (the probe
+record; a barrier out of COMMON would). Cost: GPU read of placed pages ~= 1.7 ms/frame at the probe's 13.7 GB/s (a DIRECT-queue figure; COPY-queue
+read speed is the UNKNOWN go/no-go input), command count unchanged (one CopyBufferRegion per run today), copy-queue destination for the send data
+itself would need a new ordering edge and is not part of V1'. Switch `VICTORY_SEND_DIRECT` (off first); fallbacks to the checked CPU read for every
+non-openable copy and the by-address arena CPU side; heap alive through the flight; release coordination on title frees.
+
+### 18.3 Decision and order
+
+Take the Mapped class (T1 then T2) as the primary replacement: it keeps the GPU on card memory (the round-17 failure mode), keeps every existing
+ordering invariant (Card, pre-state, 3-way merge unchanged), and removes the whole send chain rather than only the CPU read. Keep V1' as a second,
+smaller-scope candidate; its first step is the copy-queue read-speed micro-measurement. Precompiled shaders: audit (task-76) running; it will be
+treated as the separate latency/hitch direction (preload/warm/cache), not conflated with the frame-lane work.
+
+### 18.4 Next action
+
+Implement T1+T2 behind `VICTORY_MAPPED_BUFFERS` per 18.1, with the pure admission tests and the deterministic CPU copy test first, then the ignored
+on-card test, then the 120-180 s A/B (arms A=off, B=mode 1, C=mode 2; lane counters: send-title calls/MB, take ms, card part, sent MB; banded medians
+and p95; failure_lines, removals, SEND_UNMAPPED, up-copy check).
