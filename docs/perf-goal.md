@@ -143,3 +143,32 @@ same seed/window using the fixed parser; (3) if the diagnostics build is inheren
 overhead (it must not add per-frame work) or run A/B with the release binary using the fixed `perf-stats.ps1` window math plus
 a fixed seed/route, accepting the release build's coarser per-second lines. Only then run the present-depth block, and the
 send-bridge `VICTORY_SUBMIT_SPLIT` block after it.
+
+## 3. Round 3 (2026-12-03, HEAD 5c7ce35): the per-arm data-folder copy is the confound; routes are clean
+
+Round start: no subagents running; this round was strictly serial measurement (no independent read task). Release binary from clean HEAD
+(FAB92E2F); run-perf.ps1 extended outside the repo with -Seed (per-arm copy of a data folder, passed as VICTORY_DATA_DIR) and -Route
+(VICTORY_KEYS + VICTORY_KEYS_FROM=world), so a route starts at the same world frame whatever the loading took.
+
+Three arms, same release binary, cap 120, stats window world+30 s:
+
+| arm | data | draws median | fps weighted | frame ms | p95 | prep | GPU |
+|---|---|---|---|---|---|---|---|
+| perf-base-c (round 1) | launcher data dir in place | 4,545 | 4.82 | 232.9 | 570.7 | 74.9 | 78.7 |
+| perf-seed-base-a | per-arm COPY of the data dir + route | 1,191 | 2.46 | 562.0 | 849.1 | 56.9 | 3.5 |
+| perf-route-nocopy-a | data dir in place + same route | 4,558 | 4.01 | 276.9 | 578.3 | 76.9 | 41.7 |
+
+**Verdict:** the route is clean - with the data folder in place the scene is the same as the unseeded baselines (draws 4,558 against
+4,144-4,545; fps 4.01 inside the 3.11-4.82 baseline spread). The **per-arm data-folder copy is the confound**: the copied arm starts in a
+measurably different, lower-draw and much slower state (1,191 draws, 2.46 fps, 562 ms, GPU 3.5 ms), presumably because a fresh data-dir
+copy takes a different save/streaming path. So seed copying via VICTORY_DATA_DIR must NOT be used for A/B; the valid controlled arm is
+the data folder in place plus a fixed route, alternating arms, >= 3 per side, with the run-to-run draw/fps spread measured first.
+
+**Still open from round 2:** the diagnostics-build bench arm pathology (0.2-0.6 fps, 2,005 ms preparing). It is now less pressing: the
+release-route protocol is usable, and bench.ps1's parser is fixed for when the diagnostics build is revisited.
+
+### 3.1 Next action
+
+Run the present-depth block on the release-route protocol: control (defaults) and `VICTORY_SUBMIT_FRAMES=2`, alternating A/B/A/B, >= 3
+per side, same cap 120 and the same route, stats from perf-stats.ps1 over world+30 s; pre-registered rule: keep the finding only if the
+two sides separate beyond the baseline spread (3.1-4.8 fps, p95 540-571 ms). Then the send-bridge block with `VICTORY_SUBMIT_SPLIT=1`.
