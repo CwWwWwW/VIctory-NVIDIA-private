@@ -28,6 +28,8 @@
 
 use super::*;
 use crate::shadow::Shadow;
+use std::sync::atomic::AtomicU64;
+use std::sync::Mutex;
 
 /// Whether a send may read a whole move in one checked read instead of the per-64-KiB walk
 /// (`VICTORY_SEND_CLUSTER`; off by default for the first arm). A merged success writes exactly the
@@ -461,6 +463,139 @@ fn pack_copy_tasks(moves: &[(usize, usize, usize)]) -> (Vec<(usize, usize, usize
     (pieces, tasks)
 }
 
+/// The COPY queue `VICTORY_SEND_DIRECT` fills a submission's send memory with: our own queue,
+/// allocator, list and fence, made on first use - nothing of the host's submissions is touched.
+struct DirectSend {
+    queue: ID3D12CommandQueue,
+    allocator: ID3D12CommandAllocator,
+    list: ID3D12GraphicsCommandList,
+    fence: ID3D12Fence,
+    event: windows::Win32::Foundation::HANDLE,
+    sent: u64,
+}
+
+static DIRECT_SEND: Mutex<Option<DirectSend>> = Mutex::new(None);
+
+// SAFETY: the D3D12 objects are free-threaded and the event is an owned HANDLE.
+unsafe impl Send for DirectSend {}
+
+/// Figures of the GPU-side send: takes it served, commands recorded, bytes, and the CPU wait.
+pub(super) static DIRECT: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
+
+fn direct_send_make(device: &ID3D12Device) -> Option<DirectSend> {
+    // SAFETY: plain creation of objects of our own.
+    unsafe {
+        let queue: ID3D12CommandQueue = device
+            .CreateCommandQueue(&D3D12_COMMAND_QUEUE_DESC { Type: D3D12_COMMAND_LIST_TYPE_COPY, ..Default::default() })
+            .ok()?;
+        let allocator: ID3D12CommandAllocator = device.CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_COPY).ok()?;
+        let list: ID3D12GraphicsCommandList = device.CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_COPY, &allocator, None).ok()?;
+        list.Close().ok()?;
+        let fence: ID3D12Fence = device.CreateFence(0, D3D12_FENCE_FLAG_NONE).ok()?;
+        let event = windows::Win32::System::Threading::CreateEventW(None, false, false, None).ok()?;
+        Some(DirectSend { queue, allocator, list, fence, event, sent: 0 })
+    }
+}
+
+/// Fills `memory` at each planned offset with the title pages the copy-only source reads
+/// (`VICTORY_SEND_DIRECT`): one `CopyBufferRegion` per move on our COPY queue, submitted and waited
+/// for on the CPU before the caller prepares the prelude that reads the memory - the bytes are the
+/// at-prepare bytes, and the card sees exactly what the CPU read would have put there. False when the
+/// queue is unavailable or the copy failed: the caller then does the checked CPU read.
+fn send_direct_fill(
+    host: &Host,
+    memory: &Memory,
+    moves: &[(usize, usize, usize, std::sync::Arc<crate::inplace::SendSource>)],
+) -> bool {
+    if moves.is_empty() {
+        return false;
+    }
+    let began = std::time::Instant::now();
+    let mut guard = DIRECT_SEND.lock().unwrap_or_else(|e| e.into_inner());
+    if guard.is_none() {
+        *guard = direct_send_make(&host.device);
+    }
+    let Some(q) = guard.as_mut() else {
+        return false;
+    };
+    // SAFETY: our own allocator, list, queue and fence; the sources are held by the caller for the
+    // whole copy; the wait is bounded.
+    let ok = unsafe {
+        (|| -> windows::core::Result<()> {
+            q.allocator.Reset()?;
+            q.list.Reset(&q.allocator, None)?;
+            for (from, to, len, source) in moves {
+                let source_off = source.placed.bias + (*from - source.start) as u64;
+                let to_off = (*to - memory.data) as u64;
+                q.list.CopyBufferRegion(&memory.buffer, to_off, &source.placed.buffer, source_off, *len as u64);
+            }
+            q.list.Close()?;
+            q.queue.ExecuteCommandLists(&[Some(q.list.cast::<ID3D12CommandList>()?)]);
+            q.sent += 1;
+            q.queue.Signal(&q.fence, q.sent)?;
+            q.fence.SetEventOnCompletion(q.sent, q.event)?;
+            if windows::Win32::System::Threading::WaitForSingleObject(q.event, 5_000).0 != 0 {
+                return Err(windows::core::Error::from_hresult(windows::Win32::Foundation::E_FAIL));
+            }
+            Ok(())
+        })()
+    };
+    match ok {
+        Ok(()) => {
+            DIRECT[0].fetch_add(1, Ordering::Relaxed);
+            DIRECT[1].fetch_add(moves.len() as u64, Ordering::Relaxed);
+            DIRECT[2].fetch_add(moves.iter().map(|m| m.2 as u64).sum::<u64>(), Ordering::Relaxed);
+            DIRECT[3].fetch_add(began.elapsed().as_micros() as u64, Ordering::Relaxed);
+            true
+        }
+        Err(e) => {
+            static SAID: AtomicU64 = AtomicU64::new(0);
+            let n = SAID.fetch_add(1, Ordering::Relaxed) + 1;
+            if n <= 8 {
+                tracing::warn!(error = %e, "the send's GPU-side read failed: this take does the checked CPU read");
+            }
+            false
+        }
+    }
+}
+
+/// Which of `title_moves` the COPY queue filled (`VICTORY_SEND_DIRECT`): the moves of copies whose
+/// copy-only source exists, in one batch. A failed batch leaves every move to the CPU read.
+fn send_direct_kept(
+    host: &Host,
+    memory: &Memory,
+    dirty: &[(std::sync::Arc<Shadow>, crate::shadow::DirtyRanges)],
+    title_moves: &[(usize, usize, usize, usize)],
+) -> Vec<bool> {
+    let mut kept = vec![false; title_moves.len()];
+    if !crate::inplace::send_direct_on() {
+        return kept;
+    }
+    let mut cache: Vec<Option<std::sync::Arc<crate::inplace::SendSource>>> = Vec::new();
+    let mut plans: Vec<(usize, usize, usize, std::sync::Arc<crate::inplace::SendSource>, usize)> = Vec::new();
+    for (i, &(from, to, len, copy)) in title_moves.iter().enumerate() {
+        if cache.len() <= copy {
+            cache.resize_with(copy + 1, || None);
+        }
+        if cache[copy].is_none() {
+            cache[copy] = dirty[copy].0.send_direct_source();
+        }
+        if let Some(source) = &cache[copy] {
+            plans.push((from, to, len, source.clone(), i));
+        }
+    }
+    if plans.is_empty() {
+        return kept;
+    }
+    let moves: Vec<(usize, usize, usize, std::sync::Arc<crate::inplace::SendSource>)> =
+        plans.iter().map(|p| (p.0, p.1, p.2, p.3.clone())).collect();
+    if send_direct_fill(host, memory, &moves) {
+        for plan in plans {
+            kept[plan.4] = true;
+        }
+    }
+    kept
+}
 /// Takes what `dirty` sends up: out of title memory for a title-address copy (every copy in the
 /// card's memory since stage S4.2), out of its own CPU side for the two-sided by-address arena's.
 /// The shipping send reads title memory here, at prepare, under the same submission lock as every
@@ -624,8 +759,19 @@ pub(super) fn take(host: &Host, dirty: &[(std::sync::Arc<Shadow>, crate::shadow:
             // hypothesis).
             let kept: Mutex<Vec<Vec<(usize, usize, usize)>>> = Mutex::new(vec![Vec::new(); title_moves.len()]);
             let merged = merged_reads();
+            // VICTORY_SEND_DIRECT: the copies whose copy-only placement exists are read from title
+            // pages by the COPY queue into this submission's memory, the CPU waiting for the copies
+            // before it goes on; every other move keeps the checked CPU read below.
+            let gpu_kept = send_direct_kept(host, &memory, dirty, &title_moves);
             let one = |i: usize| {
                 let (from, to, len, _) = title_moves[i];
+                if gpu_kept[i] {
+                    // The COPY queue wrote exactly the planned bytes for this move: the run is kept
+                    // whole, as a successful merged read keeps it.
+                    let mut slots = kept.lock().unwrap_or_else(|e| e.into_inner());
+                    slots[i] = vec![(from, to, len)];
+                    return;
+                }
                 // SAFETY: the destination is the submission's own memory at this run's planned offset
                 // (the layout reserved the whole run), and the source is title memory the copy's span
                 // was recorded for. The checked read reports an unmapped source page instead of

@@ -864,3 +864,61 @@ Implement V1' behind `VICTORY_SEND_DIRECT` (default off, off byte-identical):
 5. A/B: off/on, alternating >=3 arms/side, 120-180 s windows, same route/cap: `send::take` ms/MB (CPU read gone for the
    placed share), split/card part, GPU copy cost, failure_lines, removals, SEND_UNMAPPED; default only if banded medians
    improve without failures and the GPU addition stays small.
+
+## 21. Round 21 (2026-12-03, HEAD f14075a): `VICTORY_SEND_DIRECT` (V1' GPU-side send) implemented and measured - mechanism engages, end-to-end negative in the current form; kept off as a recorded negative
+
+The mission's frame is now A-F (pre-execution work elimination and runtime performance); this round finished the in-flight V1' change and
+verified it before the A/F candidates. Implementation (default off, off byte-identical): `inplace::send_direct_on`/`send_source`/
+`release_send_sources`/`invalidate_send_sources` + `SendSource` (a copy-only `place_part` over the copy's title pages, 512 MB cap,
+registered weakly by the owning `Shadow`), `Shadow::send_direct_source`/`drop_send_source`/`invalidate_send_source`, and
+`host::send::take`: when a copy's source exists the dirty moves are one `CopyBufferRegion` batch on a private COPY queue into the
+submission's own send memory, waited for on the CPU before the prelude; every other move keeps the checked CPU read (merged/kept runs,
+unmapped counters unchanged). `title_memory_release` drops the sources after `host::release_at_rest`, `title_memory_freeing` marks them
+dead (non-blocking); the in-place line reports sources made/dropped/released/refused and open bytes.
+
+Tests: `cargo test -p victory-gpu --lib` 1016 passed / 0 failed / 61 ignored; the new ignored hardware test
+`a_copy_only_send_source_carries_the_title_bytes_and_frees` passes (COPY queue carries the title's bytes exactly; the copy-only source's
+memory frees after drop - the no-pin rule again). Release B47279774D2A... A/B (45 s arms, cap 120, fixed route, READ_STAT=1;
+sd-off-a vs sd-on-a, both valid, world reached, failure_lines=0, SEND_UNMAPPED=0):
+
+| arm | send sources | load to world | gameplay | take med | sent MB | banded frame |
+|---|---|---|---|---|---|---|
+| sd-off-a (control) | 0 | 47 s | 156 frames, 3.31 fps | 12.4 ms | 18 | 293.2 ms / 3.41 fps |
+| sd-on-a (on) | 517 made, 82 MB open, 8,369 refusals | **291 s** | **2 frames, 0.1 fps** | 0.4 ms | 0 | none |
+
+The local effect is exactly the design: the CPU send take collapses (12.4 -> 0.4 ms) because the GPU reads the title pages. But the
+arm spent **291 s loading** (control 47 s) and then rendered 2 frames in ~87 s (20.4 s/frame). Both runs were in the degraded
+memory-pressure regime (control ended with 525 MB left to commit; the on arm logged 15,380 MB private, 1,147 MB free / 1,408 MB left to
+commit, card 6,442/7,110 MB), so the plausible causes are: the 517 opened heaps' shared-budget charge at load, GPU copy reads of
+title pages page-faulting under critical commit, and the take path retrying source creation for every non-openable copy each time
+(the refused figure grows ~8 k: negative results are not cached - a real defect if the class is ever revisited). None of this is proven
+mechanism-by-mechanism; what is proven is the end-to-end regression in this regime.
+
+**Decision: V1' is rejected in its current form and stays off by default as a recorded negative** (switch `VICTORY_SEND_DIRECT`,
+default off, code kept for the record). Any future retry must: cache negative source decisions, bound the number/bytes of open sources
+hard (e.g. a handful of copies, tens of MB), create/drop sources around a window instead of holding them for the run, and re-measure
+load-to-world and memory high-water first.
+
+## 22. A-F baseline collected (mission round 21)
+
+- **A/F shader and pipeline caches (measured, host disk, not VRAM):** `cache/shaders` = **1,234 MB** (translated DXIL/containers, keyed by
+  translator fingerprint); `cache/pipelines/known-shaders.bin` = **189 MB**, `known-pipelines.bin` = **53 MB** (pipeline book);
+  `host-pipelines.bin` = **2.4 MB** (the layer's mapped pipeline library); `early-pipelines.txt`/`slow-pipelines.txt` = **~0 MB**;
+  `cache/pipelines-old` = **238 MB** stale duplicate; `cache/images` = 233 MB. Warm runs decode ~2,008 translated shaders in <10 s; after
+  a build (cold cache) translation is 72-139 s of thread CPU but does not show in the saved first-60 s frame windows (task-76). The
+  in-run remaining cost is PSO creation: median made=1,316 vs loaded=179 per run, because the early list covers only 72 pipelines and is
+  saved only inside a whole-library save (no save timer by default).
+- **B/B command path:** the send bridge's CPU read (12.4 ms/frame in this round's control) is the largest identified removable CPU item,
+  but its GPU-side replacement (V1') failed as above; the copy path itself is the right architecture for hot data (rounds 17/19).
+- **C/C allocator/metadata:** placement ledger, pools and staging trims exist (`pool`, `send::trim`, `residency`); no measured churn
+  bottleneck was established yet - candidate ranking for the next round is the pipeline early-list persistence (A/F), then the metadata
+  hot spots (C) only if a run shows them.
+- **D/E resource preprocessing/lifetime:** hot title data must stay in device-local card memory (rounds 17/19); the cache compaction
+  candidates are the stale `pipelines-old` and oversized `known-*` books (disk, not VRAM).
+
+### 22.1 Next action
+
+Implement A/F's highest-value safe change - **S2: persist `early-pipelines.txt`/`slow-pipelines.txt` on a debounce whenever the used/slow
+sets change** (in `victory-gpu/src/pipeline/library.rs`, ~20-40 lines; no whole-library save needed, so no serialise hitch), then verify:
+unit tests for the debounce/write path, a title run reading `title pipelines to start early pipelines=` and the prefetch
+wanted/described/started figures, and a warm-vs-cold A/B (startup time, PSO made/loaded, first-60 s frame windows, memory high-water).

@@ -148,6 +148,10 @@ pub(crate) struct Shadow {
     /// was made, and why ([`crate::residency::Fallback`]); counted in [`crate::residency`] while
     /// the copy lives. 0 when the GPU-visible side is device-local (or the copy is placed).
     fallback: (u64, crate::residency::Fallback),
+    /// The copy-only placement the send bridge reads this copy's dirty runs from
+    /// (`VICTORY_SEND_DIRECT`, `crate::inplace::send_source`): made at its first send when the title
+    /// memory can be opened whole, or at the first send`; dropped when the title frees the memory.
+    send_source: Mutex<Option<std::sync::Arc<crate::inplace::SendSource>>>,
     /// With [`grow`]: the windows of the same memory this one took the place
     /// of, while anything still holds them (a descriptor slot made before, a
     /// pass's kept range, a list): what is brought up to date or written
@@ -7261,6 +7265,7 @@ impl Shadow {
             mapped: false,
             mapped_own: 0,
             mapped_card: None,
+            send_source: Mutex::new(None),
             place: None,
             place_keep: None,
             place_charge: None,
@@ -9201,6 +9206,43 @@ impl Shadow {
             }
         }
         true
+    }
+
+    /// The copy-only placement the send bridge reads this copy's dirty runs from
+    /// (`VICTORY_SEND_DIRECT`): made at the first send for a copy whose title memory is openable
+    /// whole, kept while the copy lives, dropped when the title frees the memory. `None` leaves the
+    /// send on the checked CPU read.
+    pub(crate) fn send_direct_source(self: &Arc<Self>) -> Option<std::sync::Arc<crate::inplace::SendSource>> {
+        if !crate::inplace::send_direct_on() || !self.title_sends() {
+            return None;
+        }
+        let mut slot = self.send_source.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(source) = slot.as_ref() {
+            if source.dead.load(Ordering::Relaxed) {
+                *slot = None;
+                return None;
+            }
+            return Some(source.clone());
+        }
+        let (start, len) = self.span();
+        let source = crate::inplace::send_source(start, len)?;
+        crate::inplace::register_send_source(self);
+        *slot = Some(source.clone());
+        Some(source)
+    }
+
+    /// Drops the copy's send source (the title memory under it is gone): the heap closes here. The
+    /// caller has settled the flights. Returns whether there was one.
+    pub(crate) fn drop_send_source(&self) -> bool {
+        self.send_source.lock().unwrap_or_else(|e| e.into_inner()).take().is_some()
+    }
+
+    /// Marks the copy's send source dead (the title memory is being remapped): the next take drops
+    /// it, and no send reads it meanwhile.
+    pub(crate) fn invalidate_send_source(&self) {
+        if let Some(source) = self.send_source.lock().unwrap_or_else(|e| e.into_inner()).as_ref() {
+            source.dead.store(true, Ordering::Relaxed);
+        }
     }
 
     /// Whether this copy's sends read title memory: every copy in the card's memory but the

@@ -1003,6 +1003,148 @@ pub(crate) fn heap_charge() -> u64 {
     HEAP_CHARGE.load(Ordering::Relaxed)
 }
 
+/// `VICTORY_SEND_DIRECT=1` (off by default): the send bridge's title read is done by the GPU. A
+/// copy-only placement is opened over the copy's title pages (heap + placed buffer, used only as a
+/// `CopyBufferRegion` source, never bound to a shader and never transitioned out of COMMON, so the
+/// pages do not pin - the probe, and the hardware test `copy_queue_reads_a_placed_heap`), and the
+/// COPY queue reads the dirty runs from it into the submission's own send memory at `card_take`,
+/// the CPU waiting for that copy before the submission continues. The bytes are therefore the
+/// at-prepare bytes, as the CPU read made them, and the destination and every downstream invariant
+/// are unchanged. The CPU read is skipped: the measured send take is 5.77-23.82 ms a frame.
+pub(crate) fn send_direct_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("VICTORY_SEND_DIRECT").is_ok_and(|v| v.trim() == "1"))
+}
+
+/// The most bytes of title pages a send source may have open at once (`VICTORY_SEND_DIRECT_MB`,
+/// 512 MB): the heaps charge the PC's shared budget while they stand.
+fn send_source_most() -> u64 {
+    static MOST: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+    *MOST.get_or_init(|| {
+        std::env::var("VICTORY_SEND_DIRECT_MB").ok().and_then(|v| v.trim().parse::<u64>().ok()).unwrap_or(512) << 20
+    })
+}
+
+/// A copy-only placement over one title buffer's pages, for the send bridge: the heap and the placed
+/// buffer the COPY queue reads from. Dropped when the copy's memory is freed ([`release_send_sources`])
+/// or let go as a whole; copy-only use never pins the pages, so the drop needs no coordination of its
+/// own beyond the flights having been settled by the caller.
+impl Drop for SendSource {
+    fn drop(&mut self) {
+        SEND_SOURCE_BYTES.fetch_sub(self.len as u64, Ordering::Relaxed);
+        SEND_SOURCE_STATS[1].fetch_add(1, Ordering::Relaxed);
+    }
+}
+
+pub(crate) struct SendSource {
+    pub(crate) placed: Placed,
+    pub(crate) start: usize,
+    pub(crate) len: usize,
+    /// The title memory under it is about to show something else (a remap): no send may use it
+    /// again, and the next take drops it ([`invalidate_send_sources`]).
+    pub(crate) dead: std::sync::atomic::AtomicBool,
+}
+
+// SAFETY: the placement's D3D12 objects are free-threaded, its section view and charge are Arcs, and
+// the flag is atomic.
+unsafe impl Send for SendSource {}
+unsafe impl Sync for SendSource {}
+
+/// Bytes of send sources open now, and their count, for the cap and the line.
+static SEND_SOURCE_BYTES: AtomicU64 = AtomicU64::new(0);
+pub(crate) static SEND_SOURCE_STATS: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
+
+/// The copies whose send source exists, by title range, with the copy's own `Arc` (weak) so the
+/// source is dropped when the copy's memory is freed.
+static SEND_SOURCES: std::sync::Mutex<Vec<(usize, usize, std::sync::Weak<crate::shadow::Shadow>)>> = std::sync::Mutex::new(Vec::new());
+
+/// Opens a copy-only placement over `[start, start + len)` of title memory for the send bridge, if
+/// the memory can be opened whole (private committed whole; the same rule as the other placements)
+/// and the source cap allows it. `None` leaves the send on the checked CPU read.
+pub(crate) fn send_source(start: u64, len: u64) -> Option<std::sync::Arc<SendSource>> {
+    let host = crate::host::host()?;
+    if SEND_SOURCE_BYTES.load(Ordering::Relaxed) + len > send_source_most() {
+        SEND_SOURCE_STATS[3].fetch_add(1, Ordering::Relaxed);
+        return None;
+    }
+    if !private_whole(start as usize, len as usize) {
+        SEND_SOURCE_STATS[3].fetch_add(1, Ordering::Relaxed);
+        return None;
+    }
+    let placed = match place_part(&host.device, start, len) {
+        Ok(placed) => placed,
+        Err(why) => {
+            SEND_SOURCE_STATS[3].fetch_add(1, Ordering::Relaxed);
+            if trace() {
+                tracing::debug!(start = format_args!("{start:#x}"), len, ?why, "no copy-only placement for a send source");
+            }
+            return None;
+        }
+    };
+    SEND_SOURCE_BYTES.fetch_add(len, Ordering::Relaxed);
+    SEND_SOURCE_STATS[0].fetch_add(1, Ordering::Relaxed);
+    Some(std::sync::Arc::new(SendSource { placed, start: start as usize, len: len as usize, dead: std::sync::atomic::AtomicBool::new(false) }))
+}
+
+/// Notes `shadow` among the copies whose send source is live, so a title memory free can drop it.
+pub(crate) fn register_send_source(shadow: &std::sync::Arc<crate::shadow::Shadow>) {
+    let mut sources = SEND_SOURCES.lock().unwrap_or_else(|e| e.into_inner());
+    sources.retain(|(_, _, weak)| weak.strong_count() > 0);
+    let (start, len) = shadow.span();
+    sources.push((start as usize, len as usize, std::sync::Arc::downgrade(shadow)));
+}
+
+/// Title memory `[at, at + len)` is about to be freed or decommitted: the send sources over it are
+/// dropped by their copies (`Shadow::drop_send_source`) so the heaps close before the title's call.
+/// The calls are made after the flights are settled ([`crate::host::release_at_rest`]).
+pub(crate) fn release_send_sources(at: usize, len: usize) -> u64 {
+    let end = at.saturating_add(len);
+    let shadows: Vec<std::sync::Arc<crate::shadow::Shadow>> = {
+        let mut sources = SEND_SOURCES.lock().unwrap_or_else(|e| e.into_inner());
+        let mut live = Vec::new();
+        let mut kept = Vec::new();
+        for entry in sources.drain(..) {
+            match entry.2.upgrade() {
+                Some(shadow) => {
+                    if entry.0 < end && entry.0.saturating_add(entry.1) > at {
+                        live.push(shadow);
+                    } else {
+                        kept.push((entry.0, entry.1, entry.2));
+                    }
+                }
+                None => {}
+            }
+        }
+        *sources = kept;
+        live
+    };
+    let mut released = 0u64;
+    for shadow in shadows {
+        if shadow.drop_send_source() {
+            released += 1;
+        }
+    }
+    released
+}
+
+/// Title memory `[at, at + len)` is being remapped (the non-blocking hook): a send source over it
+/// must not be used again; it is marked dead and the next take (or a free) drops it.
+pub(crate) fn invalidate_send_sources(at: usize, len: usize) {
+    let end = at.saturating_add(len);
+    let mut sources = SEND_SOURCES.lock().unwrap_or_else(|e| e.into_inner());
+    sources.retain(|(start, n, weak)| {
+        match weak.upgrade() {
+            Some(shadow) => {
+                if *start < end && start.saturating_add(*n) > at {
+                    shadow.invalidate_send_source();
+                }
+                true
+            }
+            None => false,
+        }
+    });
+}
+
 /// The carded class's placement (`VICTORY_INPLACE_CARDED=1`): a big title buffer the card policy
 /// would keep in the card's memory, placed in private title memory when it can be opened whole.
 /// No level gate - the switch is the policy - but `VICTORY_INPLACE=0` still turns everything off,
@@ -1045,6 +1187,20 @@ pub(crate) fn holds_any() -> bool {
 /// `len` 0 means the whole allocation at `at`. Called from a thread of the title's before its kernel
 /// call; returns how many placed copies were released.
 pub fn title_memory_release(at: usize, len: usize) -> u64 {
+    // The send bridge's copy-only placements (VICTORY_SEND_DIRECT) over the memory must close before
+    // the title's call as well: their heaps are opened on the same pages, and copy-only use pins
+    // nothing, so settling the flights and dropping them is enough. This part is not behind
+    // VICTORY_INPLACE_RELEASE: it belongs to the send switch.
+    if send_direct_on() {
+        let bytes = if len != 0 { len } else { crate::watch::allocation_end(at, at).saturating_sub(at) };
+        if bytes != 0 && SEND_SOURCES.lock().unwrap_or_else(|e| e.into_inner()).iter().any(|entry| {
+            entry.2.strong_count() > 0 && entry.0 < at.saturating_add(bytes) && entry.0.saturating_add(entry.1) > at
+        }) {
+            crate::host::release_at_rest();
+            let released = release_send_sources(at, bytes);
+            SEND_SOURCE_STATS[2].fetch_add(released, Ordering::Relaxed);
+        }
+    }
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     if !*ON.get_or_init(|| std::env::var("VICTORY_INPLACE_RELEASE").is_ok_and(|v| v.trim() == "1")) {
         return 0;
@@ -1087,6 +1243,11 @@ pub fn title_memory_release(at: usize, len: usize) -> u64 {
 static RELEASE: [AtomicU64; 5] = [const { AtomicU64::new(0) }; 5];
 
 pub fn title_memory_freeing(at: usize, len: usize) {
+    // A send source over the range must not be used again (VICTORY_SEND_DIRECT): marked dead here,
+    // which takes no lock a remap could block on; the next take or the free drops it.
+    if send_direct_on() {
+        invalidate_send_sources(at, len);
+    }
     // Our shared region heaps there: the title's addresses show other pages now.
     forget_regions(at, len);
     forget_private_regions(at, len);
@@ -1109,6 +1270,16 @@ fn say() {
     }
     let s: Vec<u64> = STATS.iter().map(|s| s.load(Ordering::Relaxed)).collect();
     let heap_mb = HEAP_CHARGE.load(Ordering::Relaxed) >> 20;
+    if send_direct_on() {
+        tracing::info!(
+            sources_made = SEND_SOURCE_STATS[0].load(Ordering::Relaxed),
+            sources_dropped = SEND_SOURCE_STATS[1].load(Ordering::Relaxed),
+            sources_released_by_title = SEND_SOURCE_STATS[2].load(Ordering::Relaxed),
+            refused = SEND_SOURCE_STATS[3].load(Ordering::Relaxed),
+            open_bytes = SEND_SOURCE_BYTES.load(Ordering::Relaxed) >> 20,
+            "the send bridge's copy-only sources over title memory (VICTORY_SEND_DIRECT)"
+        );
+    }
     if RELEASE[4].load(Ordering::Relaxed) != 0 {
         tracing::info!(
             calls = RELEASE[0].load(Ordering::Relaxed),
@@ -2750,6 +2921,60 @@ pub(crate) mod tests {
                 }
             });
             assert!(gone, "copy-only placed memory frees: {}", std::io::Error::last_os_error());
+        }
+    }
+    /// The V1' source on the hardware: a copy-only placement over title memory, read by the COPY
+    /// queue into a device-local buffer, carries exactly the title's bytes - and the memory frees
+    /// after the source is dropped (copy-only use pins nothing). Run:
+    /// `cargo test -p victory-gpu --lib a_copy_only_send_source -- --ignored --nocapture`
+    #[test]
+    #[ignore = "hardware: the copy-only send source carries the title's bytes and frees"]
+    fn a_copy_only_send_source_carries_the_title_bytes_and_frees() {
+        use windows_sys::Win32::System::Memory as mem;
+        let Some(host) = crate::host::host() else { return };
+        let device = &host.device;
+        const SIZE: u64 = 2 << 20;
+        // SAFETY: an allocation of the test's own; the heap, the rigs and the destination live
+        // until they are dropped at the end.
+        unsafe {
+            let base = mem::VirtualAlloc(
+                std::ptr::null(),
+                SIZE as usize,
+                mem::MEM_RESERVE | mem::MEM_COMMIT | MEM_WRITE_WATCH,
+                mem::PAGE_READWRITE,
+            )
+            .cast::<u8>();
+            assert!(!base.is_null(), "a 2 MiB allocation");
+            fill(base, SIZE as usize, 5);
+            let wanted: Vec<u8> = std::slice::from_raw_parts(base, SIZE as usize).to_vec();
+            let source = match send_source(base as u64, SIZE) {
+                Some(source) => source,
+                None => {
+                    eprintln!("not openable here");
+                    mem::VirtualFree(base.cast(), 0, mem::MEM_RELEASE);
+                    return;
+                }
+            };
+            // The COPY queue reads the placed pages into a device-local buffer ...
+            let mut copy = Rig::new_copy(device).expect("a copy rig");
+            let to = copy.committed(D3D12_HEAP_TYPE_DEFAULT, SIZE, D3D12_RESOURCE_STATE_COPY_DEST).expect("a destination");
+            // SAFETY: two live buffers, the range inside both.
+            copy.run(|list| list.CopyBufferRegion(&to, 0, &source.placed.buffer, source.placed.bias, SIZE))
+                .expect("the copy queue reads the placed pages");
+            // ... and the bytes are the title's.
+            let mut direct = Rig::new(device).expect("a direct rig");
+            let got = direct.fetch(&to, 0, SIZE as usize).expect("the bytes come back");
+            assert_eq!(got, wanted, "the copy-only source carries the title's bytes");
+            drop(source);
+            let gone = (0..500).any(|_| {
+                if mem::VirtualFree(base.cast(), 0, mem::MEM_RELEASE) != 0 {
+                    true
+                } else {
+                    std::thread::sleep(std::time::Duration::from_millis(1));
+                    false
+                }
+            });
+            assert!(gone, "copy-only source memory frees: {}", std::io::Error::last_os_error());
         }
     }
     /// Stage 1's own call on the software adapter: a title buffer that
