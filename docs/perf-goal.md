@@ -1365,3 +1365,42 @@ names (e.g. a flight id in a list's debug name matching the DRED output). In par
 `VICTORY_SCRATCH_KEEP_IN_FLIGHT=1` (the fix candidate for the window that did not fire here) to see whether the removal rate falls, and with
 `VICTORY_REUSE_CHECK=1` in a heavier window if the batch-scratch count ever appears. Report the class as a stability defect with the caught
 log until then.
+
+## 35. Round 34 (2026-12-03, HEAD 9bad6c7): removal audit corrects the round-33 reading (the GPU stalls INSIDE an ExecuteIndirect, not at a list boundary); a second removal caught with the clamp ring shows 25 clamp recordings whose argument records were in the copy's dirty set - the clamp-source-staleness lead is now concrete
+
+**Audit (task-78, read-only; artefact run-dred-4.err.log):** 584 breadcrumb nodes split 261 done==count, 1 partial, 322 done==0. Per the
+Windows SDK `pLastBreadcrumbValue` counts completed ops, so the last completed op is at index value-1: the single partial list is
+**victory host list 1157, command 372 of 657 = op EXECUTEINDIRECT (kind 2 DISPATCH, max 1, args at 0x2404e1a0)** - the GPU stopped IN it
+(or before it), not at a list boundary; the 318 'stopped at op 46 BEGIN_COMMAND_LIST' lines are queued lists that never started. This
+corrects the round-33 sentence 'our own host lists stop at op 46'. The window around the stop: RESOURCEBARRIER, SETMARKER,
+EXECUTEINDIRECT (exec 0), SETMARKER, **EXECUTEINDIRECT (exec 1, the first unfinished)**, SETMARKER, EXECUTEINDIRECT (exec 2, never ran),
+RESOURCEBARRIER. No page-fault data; 216,771 in-flight reset checks found none; descriptor/heap eviction let go nothing; the documented
+batch-scratch reuse window was 0 found / 0 pooled; the send-memory 'found in flight' counts are not proof by code comment. Ranked:
+**H1 stale clamp record** (leading - the executed indirect record was wrong because the argument bytes the clamp read were stale,
+matching the documented clamp classes), H2 stale bindings/descriptors, H3 lifetimes excluded, H4 resource pressure low. Capture switches
+(all existing, no rebuild): `VICTORY_INDIRECT_CLAMP_RING=1`, `VICTORY_CLAMP_SRC_CHECK=1`, `VICTORY_INDIRECT_CARD_BUDGET=0`; the
+flight-id-in-debug-name instrumentation is unnecessary (DRED already names list 1157 and flight #11447).
+
+**Keep-in-flight A/B (VICTORY_SCRATCH_KEEP_IN_FLIGHT=1, 6 arms, 45 s/120/route):** all six clean (0 removals), batch scratch 0 found / 0
+pooled, send memory 0 found (the switch keeps 4,898-10,182 send memories a run out of the pool until FINISHED advances; batch 0 kept);
+medians 113.7-254.7 ms, p95 301-1,506 ms; memory high-water unchanged (card-local 6,470-6,814 of 7,142 MB, shared 2,785-4,264 MB). Against
+the recent baseline's removals (rounds 31-33: 2/4, 2/6, 1/5 = 5/15) six clean arms are **suggestive but not conclusive** (p ~9 % if the
+rate were 33 %); and the dred-4 window itself was batch 0/0, so the switch's mechanism is not shown to address the observed stop.
+
+**Capture arms (plain release 9500E39E, 4 arms, same route, + DRED + clamp ring + source check + card-budget 0):** clamp-1/2/4 clean;
+**clamp-3 removed during load** (world not reached; fence 11664; 17 flights/201 host lists in the line, oldest #11664). Its report gives
+the clamp source-check figures: **20,179 clamp recordings; all read a host copy in the card's memory; 352 of them read a copy with no
+before hash; of those 352, 25 had their records in the copy's dirty set (which the next submission sends)**, 0 in an earlier flight's
+declared-not-landed range, 352 in a copy that sends from title memory. The ring's newest whole records all have source == clamped with
+effective count 1 (small batch records; the fatal record is not among them because it was noted without a completed clamp pass), so the
+exact stale record of clamp-3 is not yet recovered - but the 25 dirty-record clamp readings are the first direct evidence for H1's
+mechanism: the clamp can read card-side argument bytes before the refresh/send carrying the title's newest arguments has delivered them.
+
+### 35.1 Next action
+
+Source audit + smallest fix for the clamp source path: read `indirect.rs` (the clamp's source copy, the wait it does - only for declared
+writes of flights in the air, host.rs:6585-6617 - and `VICTORY_CLAMP_SRC_CHECK`'s counters), then make a clamp wait for the copy's own
+dirty records to go up (or clamp from the title's refreshed bytes) before it reads them, behind a switch; deterministic test for the wait;
+then arms (>=6 a side) with `VICTORY_INDIRECT_CLAMP_RING=1` to compare removal counts and the 25/352 figure. If the fix removes the class
+or cuts the dirty-record clamp readings to 0 with no frame regression, it becomes a candidate for default-on (it addresses the mission's
+no-device-loss requirement). Record that the earlier keep-in-flight result stays unproven.
