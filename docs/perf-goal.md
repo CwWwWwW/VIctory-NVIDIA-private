@@ -1528,3 +1528,39 @@ waiting with nothing to land, 17 flights) and the **texture-queue lock contentio
 'noting a slot's record' takes/5 s; the pass's own waits 169 ms/5 s). Audit the texture-queue lock's critical sections read-only (resource.rs /
 descriptor.rs queue code, the 'noting a slot's record' path) and size a bounded-lock-scope or batching change before touching code; only then
 implement and A/B it against the same route/cap, with frames/p95 and the wait counters as the endpoint.
+
+## 40. Round 39 (2026-12-03, HEAD 8df6c8e + code): texture-queue lock audit; instrumentation added (WRITE hold time, `held` lookup hoisted, optional spin); the 50 us spin A/B hurts (waits up) and `VICTORY_DUE_INDEX=1` preliminarily cuts the waits ~35-55 % - confirmation block needed before any default
+
+**Audit (task-80, read-only; correction to the round-31 numbers):** the 862/169 ms and 48,665 figures are from `run-spanx-off3`; the 48,665
+'noting a slot's record' takes are the **descriptor-note (WRITE) site**, not the pass (the pass takes DUE). One mutex:
+`HostHeap.textures: Mutex<TextureQueue>` (descriptor/host.rs:243), taken via `HostHeap::queue(site)` (try_lock then blocking lock, waited
+counted). Over four ~85 s logs: WRITE is 62-74 % of takes and **86-88 % of the wait**, DUE 23-35 % of takes and 9-12 % of wait. Tracked holds
+are 10x smaller than total wait (DUE held 596-824 ms/85 s = 0.7-1.0 % occupancy, 0.27-0.41 ms/pass) and a failed try_lock falls into the
+blocking lock: **the wait is convoy/wake cost, not long holds** - one measurable long holder (the DUE scan; `VICTORY_DUE_INDEX` is off, so the
+pass scans all 14-30k slots under the lock) plus the many-short-hold WRITE convoy (8.6-10.2k takes/s; 91-93 % of write attempts already skip
+the lock). Designs ranked: D1 bound the DUE scan (existing `VICTORY_DUE_INDEX=1`, or copy-out), D2 batch WRITE notes per list, D3 bounded spin
+before blocking (smallest, correctness-neutral, but spinning on oversubscribed cores is documented to hurt).
+
+**Code (this round):** (a) the WRITE site's hold is now timed too and printed (`held ... noting a slot's record`), so the convoy reading can
+be tested instead of inferred; (b) in `collect_due_and_census`, the per-entry `held.get` hash lookup is gated on `!held.is_empty()`
+(result-identical, removes one hash lookup per entry under the lock); (c) `VICTORY_QUEUE_SPIN_US` (0 default, capped 2,000) makes a caller
+that finds the lock taken spin on `try_lock` before blocking, counted in the same wait; pure `spin_budget` helper + unit test
+`queue_spin_tests::the_queue_spin_budget_is_off_by_default_and_capped`. Tests **1021 passed / 0 failed / 62 ignored**; release exe 3381DC95.
+
+**A/B (4 control, 4 spin 50 us, 4 `VICTORY_DUE_INDEX=1`, interleaved, 45 s/120/route; 5 arms invalid - the window was hot and removed
+devices):**
+- **Spin 50 us is negative:** valid spin arms waited 475 / 1,611 / 1,450 ms per 5 s (WRITE wait 427 / 1,310 / 1,173) against control's 714 / 482
+  (635 / 407) - two of three far worse. Spinning burns the cores the lock holder needs (the documented priority inversion), so the default
+  stays 0 and any smaller budget (2-5 us) would have to be measured separately.
+- **`VICTORY_DUE_INDEX=1` preliminarily positive:** valid arms waited 525 / 227 / 380 ms (WRITE 474 / 197 / 345), the pass's own queue wait
+  fell to 25-59 ms (control 65-85), and the pass's share of the wait 186-466 (control 417-628); the new WRITE-hold instrumentation shows the
+  holds themselves are only 15-68 ms/5 s, confirming the wait is wake/convoy. Frames were neutral within the block's noise (valid medians
+  148.2 / 104.3 / 174.1 vs control 151.7 / 123.0). Only 2-3 valid arms a side and 5 invalid arms: **not enough to change a default yet**.
+
+### 40.1 Next action
+
+Confirm the DUE-index finding with a clean interleaved block (>=6 valid arms a side, control vs `VICTORY_DUE_INDEX=1`, same route/cap, DRED
+on both sides for validity), reading the per-site lock line (total/WRITE wait, pass own/other), frames/p95 and memory; if the waits fall
+consistently with frames no worse, make `VICTORY_DUE_INDEX=1` a **launcher default** (it is an existing, source-documented, result-identical
+index over the same queue with a parity test `due_buckets_matches_flat_texture_queue`) and re-measure at the same stage. Size D1b (copy-out of
+the DUE scan) only if the index's residual wait is still the largest term.

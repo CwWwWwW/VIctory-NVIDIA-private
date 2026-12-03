@@ -1788,6 +1788,10 @@ impl TextureQueue {
             return buckets.collect_due_and_census(frame, &self.checked, due);
         }
         let mut c = [self.entries.len() as u64, 0, 0, 0, 0, 0];
+        // A look at `held` for every entry only says something when it holds
+        // something: with none kept, the hash lookup is skipped for the whole
+        // scan (the result is the same, the entry can never match).
+        let held_any = !self.held.is_empty();
         for e in &self.entries {
             let mapped = e.flags & FLAG_MAPPED != 0;
             let again = e.flags & FLAG_CHECKED != 0;
@@ -1798,7 +1802,8 @@ impl TextureQueue {
             } else if e.looks > 0 {
                 c[2] += 1;
             }
-            let sampled_wake = e.due > frame
+            let sampled_wake = held_any
+                && e.due > frame
                 && self.held.get(&e.index) == Some(&e.write)
                 && crate::sampled::sampled_lately(e.index, 24) == Some(true);
             if e.due <= frame || sampled_wake {
@@ -3240,26 +3245,75 @@ impl Drop for QueueGuard<'_> {
     }
 }
 
+/// `VICTORY_QUEUE_SPIN_US=<microseconds>` (0, the default: block at once):
+/// how long a caller that finds the queue's lock taken spins on `try_lock`
+/// before it blocks. The note site's holds are short, and a wake plus the
+/// kernel's wait list cost more than the hold; spinning then keeps the
+/// recording threads off it. Off by default: the repo documents spinning on
+/// oversubscribed cores hurting (`crate::shadow::spin_for`), so it is
+/// measured, not assumed.
+fn queue_spin_us() -> u64 {
+    static MOST: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+    *MOST.get_or_init(|| spin_budget(std::env::var("VICTORY_QUEUE_SPIN_US").ok().as_deref()))
+}
+
+/// The spin budget [`queue_spin_us`] reads: off unless given, and bounded
+/// (0..=2,000 microseconds), so a bad value cannot burn a core for long.
+fn spin_budget(raw: Option<&str>) -> u64 {
+    raw.and_then(|v| v.trim().parse::<u64>().ok())
+        .map_or(0, |us| us.min(2_000))
+}
+
 impl HostHeap {
     /// The queue of textures picked by index, locked by place `site`
     /// (`super::queue_site`); the lock taken, a wait for it, and how long
     /// the places that hold it for many slots held it are counted
     /// (`super::LOCK_WAITS`, `super::QUEUE_LOCK`).
     fn queue(&self, site: usize) -> QueueGuard<'_> {
-        use super::queue_site::{DUE, MADE_DUE, STALE};
+        use super::queue_site::{DUE, MADE_DUE, STALE, WRITE};
         use std::sync::atomic::Ordering::Relaxed;
         let queue = match self.textures.try_lock() {
             Ok(queue) => queue,
             Err(std::sync::TryLockError::Poisoned(e)) => e.into_inner(),
             Err(std::sync::TryLockError::WouldBlock) => {
                 let started = std::time::Instant::now();
-                let queue = self.textures.lock().unwrap_or_else(|e| e.into_inner());
+                // Short holds are the rule at the note site (a few guards and
+                // a FastMap touch); a wake and a queue behind the lock cost
+                // more than the hold. With `VICTORY_QUEUE_SPIN_US` the caller
+                // spins that many microseconds before blocking, which keeps
+                // the note threads off the kernel's wait list for those
+                // holds; off by default (spinning on oversubscribed cores is
+                // documented to hurt, `crate::shadow::spin_for`).
+                let spin = queue_spin_us();
+                let mut got = None;
+                if spin > 0 {
+                    while started.elapsed().as_micros() < u128::from(spin) {
+                        match self.textures.try_lock() {
+                            Ok(queue) => {
+                                got = Some(queue);
+                                break;
+                            }
+                            Err(std::sync::TryLockError::Poisoned(e)) => {
+                                got = Some(e.into_inner());
+                                break;
+                            }
+                            Err(std::sync::TryLockError::WouldBlock) => std::hint::spin_loop(),
+                        }
+                    }
+                }
+                let queue = match got {
+                    Some(queue) => queue,
+                    None => self.textures.lock().unwrap_or_else(|e| e.into_inner()),
+                };
                 super::QUEUE_LOCK[1][site].fetch_add(super::waited(0, started), Relaxed);
                 queue
             }
         };
         super::QUEUE_LOCK[0][site].fetch_add(1, Relaxed);
-        let held = matches!(site, DUE | MADE_DUE | STALE).then(|| (site, std::time::Instant::now()));
+        // Held time is read for the places that hold the lock for many slots
+        // and for the note site, whose holds are short but whose waits are the
+        // most (`VICTORY_QUEUE_SPIN_US` was sized from the two together).
+        let held = matches!(site, DUE | MADE_DUE | STALE | WRITE).then(|| (site, std::time::Instant::now()));
         QueueGuard { queue, held }
     }
 
@@ -10703,4 +10757,25 @@ mod view_limit_tests {
 thread_local! {
     /// Whether this thread is in [`HostHeap::mirror_for_pass`].
     static FOR_PASS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+#[cfg(test)]
+mod queue_spin_tests {
+    use super::*;
+
+    /// The queue spin is off unless asked for, and a bad or huge value cannot
+    /// burn a core: the budget is parsed and capped. The default (unset/0)
+    /// leaves the blocking lock path exactly as it was.
+    #[test]
+    fn the_queue_spin_budget_is_off_by_default_and_capped() {
+        assert_eq!(spin_budget(None), 0);
+        assert_eq!(spin_budget(Some("0")), 0);
+        assert_eq!(spin_budget(Some(" 0 ")), 0);
+        assert_eq!(spin_budget(Some("50")), 50);
+        assert_eq!(spin_budget(Some("50\n")), 50);
+        assert_eq!(spin_budget(Some("2000")), 2_000);
+        assert_eq!(spin_budget(Some("999999")), 2_000);
+        assert_eq!(spin_budget(Some("abc")), 0);
+        assert_eq!(spin_budget(Some("-5")), 0);
+    }
 }

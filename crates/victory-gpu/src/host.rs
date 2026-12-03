@@ -15958,7 +15958,8 @@ impl Meter {
                         "the texture queue's lock in the last 5 seconds: taken {} times ({} by the pass asking of or telling of a \
                          slot, {} taking the slots due, {} making slots due, {} noting a slot's record, {} by table reads, {} for \
                          stale views, {} else); waited for {} ms ({}, {}, {}, {}, {}, {}, {} ms by the same places); held {} ms \
-                         taking the slots due, {} ms making slots due, {} ms for stale views; not taken {} times, as nothing would \
+                         taking the slots due, {} ms making slots due, {} ms for stale views, {} ms noting a slot's record, {} ms by \
+                         table reads; not taken {} times, as nothing would \
                          have changed ({} noting a slot's record, {} by table reads, {} for stale views); since the start, {} slots \
                          taken out by a table read after the first of their frame (VICTORY_TABLED_REREAD=1), {} records of textures \
                          the host writes left out of the queue (VICTORY_QUEUE_HOST_TEXTURES=0)",
@@ -15981,6 +15982,8 @@ impl Meter {
                         ms(held[1]),
                         ms(held[2]),
                         ms(held[5]),
+                        ms(held[3]),
+                        ms(held[4]),
                         skipped.iter().sum::<u64>(),
                         skipped[3],
                         skipped[4],
