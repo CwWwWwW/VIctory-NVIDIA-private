@@ -174,5 +174,34 @@ what the corpus numbers show is what `VICTORY_SHADER_OPT=959` would buy once/if 
 Translation CPU cost: the HOIST arm translated the corpus in 61.9 s vs 54.5 s with the same census and jobs (+13.6 %, well
 below the ~35 s cold-translation budget the game already pays once per cache generation); this is a load-time cost, not a frame
 cost. GPU/FPS effect remains unmeasured - a 959-vs-447 title A/B with the corrected warm protocol is the next measurement
-(planned after the legacy-multiply block that was already running). Default translation keeps HOIST off (the only default-visible change is
+(planned after the legacy-multiply block that was already running).
+## 6. Round 4: in-game A/B attempted again and blocked by host memory exhaustion (no frame claim possible)
+
+**Setup at last attempt:** both variant cache dirs were prewarmed successfully on the fixed binary `02C71620…` (control: 25,808
+shader files, saved variant library 20,542,212 B, early list 2,051; fast variant: 25,793 files, library 20,187,764 B, early 2,051),
+so the gate/measurement phase started from a genuinely warm state. The harness was resumed directly at the gate stage (no
+prewarm) with per-arm warm gates.
+
+**What happened:** the gate arms kept dying during load before reaching the world, independent of variant: `world_reached=False`
+at wall times 108-155 s, `failure_lines` 0-1, 6-7 new shader-cache files per arm, and the layer logs end with
+**`memory allocation of 4194304 bytes failed`** (a host-memory allocation failure inside the title process) right after the
+`first bind pipeline ... stage="mesh"` line at world frame ~4,300 (the layer's own world marker `layer_world_frame=4304` *was*
+present, but the harness's auto-enter observer reported `world=False` because the process crashed at that moment). The control
+arm fails exactly like the fast arm, so this is the environment, not either shader change. A follow-up plain arm on the same
+cache reached the world with 0 new shader-cache files, confirming the caches are warm and the code is fine.
+
+**Host state:** 16 GB machine; the title process peaks at about **11.2 GB private** (8.3 GB working set) during load, leaving
+~1.6 GB free with the other applications running (the owner also reported system crashes in this period). Under that pressure a
+4 MB allocation in the title process can fail; several such OOM exits were observed. Free memory recovered to ~11 GB once the
+title process exited, so the caches, repos and the shader changes themselves are not implicated - the measurement environment is
+simply out of headroom at the title's peak. Harness fixes made along the way (kept): the warm gate accepts the layer's own world
+line when the observer missed it (`world_reached_by_layer_line=true`), and the pipeline-loaded threshold is 900 (a used-only
+preload legitimately loads ~995 pipelines, not the ~1,660 of the shared 119 MB home).
+
+**Consequence:** no valid 6+6 frame data exists yet for either candidate, so both remain **Performance unverified** - the legacy
+multiply fast form (-3.31 % emitted IR, exact, correctness-tested on the NVIDIA card) and HOIST (-3.83 % emitted IR, exact,
+corpus-measured). This is an explicit measurement limitation, recorded here with the evidence; it is not a negative result and
+not a reason to change the code. A retry needs a host with headroom at the title's peak (or a reboot before the block) and then
+the same protocol that is already scripted; the previous failures are documented so they can be discounted rather than
+mis-attributed. Default translation keeps HOIST off (the only default-visible change is
 the float-division LICM extension, which needs its own measurement before any claim).
