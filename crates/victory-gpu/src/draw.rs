@@ -1673,7 +1673,12 @@ const OTHERS: usize = 1;
 /// The pass over the buffer views of `heap` that shaders pick by index
 /// ([`State::heap_buffers`]): their host slots are made, and the host copies
 /// they show are to be refreshed.
-fn heap_buffer_pass(heap: &crate::descriptor::Heap, host: &crate::descriptor::host::HostHeap, frame: u64) -> Vec<crate::host::aside::Refresh> {
+fn heap_buffer_pass(
+    heap: &crate::descriptor::Heap,
+    host: &crate::descriptor::host::HostHeap,
+    frame: u64,
+    changed_before: Option<Vec<u32>>,
+) -> Vec<crate::host::aside::Refresh> {
     let started = std::time::Instant::now();
     // Per host heap: the host copy and range each slot's buffer view
     // reads, kept from pass to pass. Only the slots written since the
@@ -1683,7 +1688,7 @@ fn heap_buffer_pass(heap: &crate::descriptor::Heap, host: &crate::descriptor::ho
     // before its memory had a host copy is only made then.
     let mut kept = host.buffer_sweep.lock().unwrap_or_else(|e| e.into_inner());
     let BufferSweep { passes, ranges, unwatched, last_spans } = &mut *kept;
-    let changed = host.buffer_changes();
+    let changed = changed_before.unwrap_or_else(|| host.buffer_changes());
     let all = *passes == 0 || (*passes % HEAP_ROUND == 0 && !heap_spread());
     let mut slots = if all {
         ranges.clear();
@@ -3304,6 +3309,30 @@ impl State {
         // of one frame is seen a frame late.
         let frame = crate::frame::current();
         if host.buffer_frame.swap(frame, Ordering::Relaxed) == frame {
+            // The pass ran for this frame. What the title wrote into the
+            // heap's buffers after it is otherwise seen a frame late (the
+            // pass's shortcut), while a list bound now can read the heap
+            // through an index its shader computes: with
+            // `VICTORY_HEAP_SYNC_BUFFERS=1` the changed views are made now,
+            // so this list sees them. Off by default; the pass itself is
+            // unchanged.
+            if crate::descriptor::heap_sync_buffers() {
+                let changed = host.buffer_changes();
+                if Self::buffer_pass_again(true, &changed) {
+                    static SAID: std::sync::OnceLock<()> = std::sync::OnceLock::new();
+                    SAID.get_or_init(|| {
+                        tracing::info!(
+                            "the heap's buffer pass ran again for views written after this frame's pass (VICTORY_HEAP_SYNC_BUFFERS=1)"
+                        );
+                    });
+                    let started = std::time::Instant::now();
+                    for (shadow, from, to) in heap_buffer_pass(heap, host, frame, Some(changed)) {
+                        shadow.refresh(list, from, to - from);
+                    }
+                    HEAP_BUFFER_PASSES.fetch_add(1, Ordering::Relaxed);
+                    HEAP_BUFFER_MICROS.fetch_add(started.elapsed().as_micros() as u64, Ordering::Relaxed);
+                }
+            }
             return Some(gpu);
         }
         let started = std::time::Instant::now();
@@ -3314,13 +3343,13 @@ impl State {
                 crate::descriptor::with_heap(at, |heap| {
                     // The list retains the original stride buffer. A newly
                     // allocated heap at the same CPU address has another one.
-                    heap.host().filter(|h| h.strides_gpu() == Some(gpu)).map(|h| heap_buffer_pass(heap, h, frame))
+                    heap.host().filter(|h| h.strides_gpu() == Some(gpu)).map(|h| heap_buffer_pass(heap, h, frame, None))
                 })
                     .flatten()
                     .unwrap_or_default()
             });
         } else {
-            for (shadow, from, to) in heap_buffer_pass(heap, host, frame) {
+            for (shadow, from, to) in heap_buffer_pass(heap, host, frame, None) {
                 shadow.refresh(list, from, to - from);
             }
         }
@@ -3335,6 +3364,13 @@ impl State {
         HEAP_BUFFER_MICROS.fetch_add(started.elapsed().as_micros() as u64, Ordering::Relaxed);
         crate::cores::log::note(crate::cores::log::HEAP, started.elapsed().as_micros() as u64);
         Some(gpu)
+    }
+
+    /// Whether the heap's buffer pass runs again inside a list's bind
+    /// (`VICTORY_HEAP_SYNC_BUFFERS=1`): only when a buffer view was written
+    /// after this frame's pass. Pure, for the test.
+    fn buffer_pass_again(switch: bool, changed: &[u32]) -> bool {
+        switch && !changed.is_empty()
     }
 
     /// The GPU address of the bound view heap's stride/kind table without
@@ -7225,6 +7261,21 @@ mod thread_tests {
         assert_eq!(dispatch_groups([74, 1, 1], [64, 1, 1]), [2, 1, 1]);
         assert_eq!(dispatch_groups([32, 1, 1], [32, 1, 1]), [1, 1, 1]);
         assert_eq!(dispatch_groups([0, 12, 9], [64, 4, 4]), [0, 3, 3]);
+    }
+}
+
+#[cfg(test)]
+mod heap_sync_tests {
+    use super::*;
+
+    /// The buffer re-sync runs only with the switch on and only for views
+    /// the title wrote after this frame's pass; without it the pass keeps
+    /// its once-a-frame shortcut and the write is seen a frame late.
+    #[test]
+    fn the_buffer_pass_runs_again_only_for_a_changed_view_with_the_switch_on() {
+        assert!(State::buffer_pass_again(true, &[0, 7]));
+        assert!(!State::buffer_pass_again(false, &[0, 7]));
+        assert!(!State::buffer_pass_again(true, &[]));
     }
 }
 

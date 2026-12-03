@@ -893,6 +893,20 @@ fn sync_in_place() -> bool {
     *ON.get_or_init(|| std::env::var_os("VICTORY_SYNC_IN_PLACE").is_some_and(|v| v != "0"))
 }
 
+/// Whether the heap's buffer pass runs again inside a list's bind when a
+/// buffer view was written after this frame's pass (`VICTORY_HEAP_SYNC_BUFFERS=1`;
+/// off by default). The pass keeps its once-a-frame shortcut: what the title
+/// writes into a heap's buffers after it is otherwise seen a frame late, and a
+/// list bound after the write can read the heap through a computed index
+/// (`heap_buffers`). Making the changed views now closes that window at the
+/// cost of one buffer-view sweep per changed bind; see design section 143 and
+/// the DRED removal audit (task-78/task-79).
+#[cfg(windows)]
+pub(crate) fn heap_sync_buffers() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_HEAP_SYNC_BUFFERS").is_some_and(|v| v == "1"))
+}
+
 /// Of those mirrored, since the last frame line: no view, a view of an object,
 /// another, a sampler; waited and no draw came.
 #[cfg(windows)]

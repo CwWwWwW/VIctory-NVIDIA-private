@@ -1470,3 +1470,34 @@ Implement G1 behind `VICTORY_HEAP_SYNC_BUFFERS=1` with the deterministic descrip
 hot window: sample arms until the recent-window removal rate shows (or until the memory profile matches the caught events, >=16 GB
 committed / card near budget), then run interleaved G1-on/off arms in that window and count removals. In parallel add the audit's capture
 instrumentation (slot_story at record and removal + the title record triple + heap-cap line) to distinguish H1 from H2 if a removal occurs.
+
+## 38. Round 37 (2026-12-03, HEAD e8229ba + code): G1 implemented behind `VICTORY_HEAP_SYNC_BUFFERS=1` (off by default) - the heap's buffer pass runs again for views written after the frame's pass; tests 1020/0/62; a 6-arm sample shows it engages and costs nothing measurable, but gives no removal evidence
+
+**Change (`crates/victory-gpu/src/draw.rs`, `src/descriptor.rs`):** `descriptor::heap_sync_buffers()` reads `VICTORY_HEAP_SYNC_BUFFERS=1`
+(off by default). In `heap_buffers`, when the frame's pass already ran and the switch is on, the title's written buffer views
+(`host.buffer_changes()`) are made now by running `heap_buffer_pass` again with that changed set and refreshing the copies it returns,
+instead of leaving them to the next frame (the pass's documented 'seen a frame late' shortcut). `heap_buffer_pass` now takes an optional
+changed set (both existing call sites pass `None`), so the normal path is unchanged; the extra pass counts in `HEAP_BUFFER_PASSES`/
+`HEAP_BUFFER_MICROS` and logs once when it engages. Pure helper `buffer_pass_again(switch, changed)` and unit test
+`draw::heap_sync_tests::the_buffer_pass_runs_again_only_for_a_changed_view_with_the_switch_on`. This is the audit's G1(b); G1(a)
+(mirroring deferred CONSTANT/PLACED records in `sync_heaps`) was deliberately not done: `mirror_inner` documents that buffer views are made
+only for draws because making them copies their data, which is what the once-a-frame heap pass is for - re-running that pass is the minimal
+guard, not a second copy path.
+
+**Verification:** `cargo test -p victory-gpu --lib` = **1020 passed / 0 failed / 62 ignored** (after the change); focused test passes; release
+built (exe 41452740; the off arms are the same build with the switch unset).
+
+**6-arm A/B (3 off, 3 on, interleaved, 45 s/120/fixed route; the window reached 16.8-17.6 GB committed, matching the caught removals'
+memory profile):** every on-arm logged the engagement line once (`engaged_lines=1`), every off-arm 0, so the switch is exercised. Valid
+frames: on 131.6 / 200.7 ms medians (p95 422 / 519), off 149.2 / 168.3 / 131.4 (p95 448 / 401 / 634) - **no frame-cost regression
+measurable**; memory high-water no worse (on committed max 15.6-17.6 GB, card-local 6,399-6,713 of 7,142 MB, shared 2,839-3,872; off
+17.1-17.4 GB, 6,668-6,745, 3,944-4,140). **One removal (hs-on2, during load, world not reached, median 8.4 - invalid)**; with one arm and
+no power this cannot be attributed either way, and the earlier quiet 0/16 block shows the sampling problem.
+
+### 38.1 Next action
+
+Run the hot-window fix trial now that the memory profile matches: interleaved control vs `VICTORY_HEAP_SYNC_BUFFERS=1`, >=8 a side, 45 s/120,
+and capture any removal with DRED + clamp ring + `VICTORY_CLAMP_SRC_CHECK=1` so H1/H2 can be split; count removals, read the descriptor line's
+'waited for a draw first' (should fall toward 0 for buffer records), frame percentiles and memory. Default stays off until that block shows a
+consistent removal reduction with no regression. If the on-arms stay clean while the control arms remove, the switch becomes a default-on
+candidate (the mission's no-device-loss requirement).
