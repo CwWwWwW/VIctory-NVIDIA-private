@@ -2342,6 +2342,61 @@ fn rdna_forms_give_what_the_spelled_out_ones_give() {
     }
 }
 
+/// The host-neutral fast form of the legacy multiply (`VICTORY_LEGACY_MUL_FAST`) is exact on any
+/// card: on this host the forms it rewrites execute to the same results as the spelled-out ones (a
+/// zero's sign may differ, as the fork's own rule allows), and the rewrite is visible in the written
+/// DXIL. This is the NVIDIA-side evidence the console-differential test cannot give on a machine
+/// without the console toolchain.
+#[test]
+fn legacy_fast_form_gives_the_spelled_out_forms_results_on_any_card() {
+    const ONE: u16 = 242;
+    const MINUS_ONE: u16 = 243;
+    let (a, b, c) = (vgpr(1), vgpr(2), vgpr(3));
+    let saturated = vop3_mod(0x110, 5, vgpr(1), vgpr(1), 0, 0, 0, 0, true);
+    let two = |x: [u32; 2], y: [u32; 2]| [x, y].concat();
+    let bodies: [(&str, Vec<u32>); 6] = [
+        ("mul_legacy", vop3(0x107, 0, a, b, 0).to_vec()),
+        ("mul_legacy by itself", vop3(0x107, 0, a, a, 0).to_vec()),
+        ("mul_legacy by a constant", vop3(0x107, 0, a, MINUS_ONE, 0).to_vec()),
+        ("mul_legacy of a saturated", two(saturated, vop3(0x107, 0, vgpr(5), b, 0))),
+        ("mad_legacy", vop3(0x140, 0, a, b, c).to_vec()),
+        ("max of a mul_legacy", two(vop3(0x107, 5, a, b, 0), vop3(0x110, 0, vgpr(5), c, 0))),
+    ];
+    let numbers = [0.0f32, -0.0, 1.0, -1.0, 0.3, -2.5e-7, 3e38, f32::INFINITY, f32::NEG_INFINITY, f32::NAN];
+    let mut cases = Vec::new();
+    for (i, x) in numbers.iter().enumerate() {
+        for (j, y) in numbers.iter().enumerate() {
+            let z = numbers[(3 * i + j) % numbers.len()];
+            cases.push([x.to_bits(), y.to_bits(), z.to_bits(), 0]);
+        }
+    }
+    let mut rewrote = false;
+    for (name, body) in bodies {
+        let mut written = Vec::new();
+        let mut got: Vec<Vec<u32>> = Vec::new();
+        for override_on in [false, true] {
+            lower::TEST_LEGACY_ANY.set(Some(override_on));
+            let shader = build_valu_cs(&body);
+            lower::TEST_LEGACY_ANY.set(None);
+            written.push(shader.dxil.clone());
+            let mut all = Vec::new();
+            run_cases_on(&shader, &cases, &[("hardware", false)], |_, _, _, r| all.push(r));
+            got.push(all);
+        }
+        rewrote |= written[0] != written[1];
+        for (case, (&was, &is)) in cases.iter().zip(got[0].iter().zip(&got[1])) {
+            let (x, y) = (f32::from_bits(was), f32::from_bits(is));
+            let same = was == is || x.is_nan() && y.is_nan() || x == 0.0 && y == 0.0;
+            assert!(
+                same,
+                "{name} of {:?}: the fast form gives {y} ({is:#x}), the spelled-out form {x} ({was:#x})",
+                case.map(f32::from_bits)
+            );
+        }
+    }
+    assert!(rewrote, "the override changed no written shader: the fast form was not exercised");
+}
+
 /// MUBUF `op vdata, vaddr, s[srsrc:srsrc+3], 0 idxen`.
 const fn mubuf_idxen(op: u8, vdata: u8, vaddr: u8, srsrc: u8) -> [u32; 2] {
     [
