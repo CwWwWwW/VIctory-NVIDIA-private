@@ -1630,3 +1630,29 @@ valid pairs with p95 not worse beyond the control spread and no new failures, ma
 SETTINGS list (with the one-frame latency trade-off documented in the commit, handoff and perf-goal) and re-measure at that stage; if it does
 not hold, record the gate as back-pressure of the CPU producer (not a frame lever) and move to the send/copy path the audit names ('copies in
 the card's memory' 47.8-63.2 ms/frame, now the largest measured CPU term) as the next candidate.
+
+## 43. Round 42 (2026-12-03, HEAD fd54fb5): `VICTORY_SUBMIT_FRAMES=2` confirmation does not reproduce the frame gain (mixed pairs, mean median -5 %) - the present gate is producer back-pressure, not a reliable frame lever; no default change
+
+**8+8 interleaved block (45 s/120/route, DRED both sides):** the manipulation held in every arm (startup `frames=1` vs `frames=2`), and **every
+two-present arm again measured `waited ... at presents` = 0 ms on every sample** (present_max 0; control arms 0.1-35 ms medians with 2-8 s load
+spikes). Valid arms: 6 control (ctrl2/3/4/6/7/8), 6 two-present (two1/2/4/6/7/8); sc-ctrl1 (world false), sc-ctrl5, sc-two3 and sc-two5
+(removed) invalid.
+
+Frames (valid): control medians 166.7 / 225.2 / 195.4 / 122.7 / 96.2 / 105.2 (mean **151.9 ms**, fps 4.4-10.4) vs two-present 116.4 / 133.8 /
+186.2 / 126.0 / 157.5 / 142.8 (mean **143.8 ms**, fps 5.4-8.6) - **mean median -5.3 % only, and the interleaved pairs are mixed** (2 better, 1
+slightly worse, 2 clearly worse). p95 mixed both ways. Memory unchanged (commit max 16.5-17.7 GB both sides, card-local 6.6-6.8 GB).
+
+**Decision:** the round-41 -28 % was a window effect (its control set contained the slow arms); with 6 valid pairs the gain is not reproducible
+and would be paid for with up to one extra frame of latency (~100-170 ms at these frame times). Per the mission's rule (no change without
+demonstrated end-to-end benefit, and latency is itself an objective) **`VICTORY_SUBMIT_FRAMES` stays at 1**; the present gate is recorded as
+back-pressure of the CPU producer, not a frame-rate lever. The mechanism is proven (present wait -> 0), so the lever is **not** the lane gate: it
+is what fills the lane (the submit worker's send/copy/prepare CPU path).
+
+### 43.1 Next action
+
+Move to the CPU path the audit named as the largest measured term: the sampled heavy-second preparing split has copies in the card's memory
+47.8-63.2 ms/frame, lists' steps 17.2-37.2, heaps' records 13.7-16.1, sending 1.4-1.6 (with the worker's per-frame job 81-125 ms). Audit
+read-only what 'copies in the card's memory' contains (host.rs preparing split), which send/copy sites make it, which are bounded/avoidable (and
+what the recorded 'send READ_SITE clustering' note in perf-goal 276-280 already ruled out), then pick the smallest candidate with a measured
+MB/ms budget and A/B it against a control block with frames median/p95 and the preparing split as endpoints. Do not re-test the lane gate or the
+queue lock.
