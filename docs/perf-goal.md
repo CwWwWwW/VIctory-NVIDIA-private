@@ -1332,3 +1332,36 @@ device-removed breadcrumbs (`0x887A0006`, the last command, the last fence); rec
 time (slot count/eviction pass, texture pass, send spans/copy queue, relay landings). Only then decide whether it is a runner bug (fixable in
 the layer) or the pre-existing driver/engine interaction. If the removal is not attributable in a reasonable number of arms, record that and
 continue with the strongest remaining performance evidence.
+
+## 34. Round 33 (2026-12-03, HEAD 8183d68): the device-removal class caught under DRED - our own host lists stop at op 46 (BEGIN_COMMAND_LIST), the documented scratch-reuse candidate does not fire; next is a focused lifetime audit with this log
+
+Diagnostics release (`cargo build --release -p victory --features diagnostics`, exe B3D53AA8) with `VICTORY_D3D12_DRED=1` and
+`VICTORY_REUSE_CHECK=1`, 5 arms (45 s/120/fixed route): one removal caught (dred-4, `0x887A0006` at flight 11447, world reached before).
+
+**At the removal (DRED-enabled report):** process committed 16,478 MB; card 6,688/6,996 MB; shared 3,645 MB. 18 flights in the line,
+**230 host lists** in them (oldest #11447); the host device went while the submitting thread was between submissions for 4,754.5 ms;
+submissions started 11,464, finished 11,446. The breadcrumb array shows the in-flight lists' done/count with None names, and the report's
+paragraph names **our own lists stopped at command 0 (op 46 = BEGIN_COMMAND_LIST)**: 'victory host list 1207' flight #11449, 133 (#11449),
+848 (#11463), 170 (#11463), etc. - a **GPU stall/hang at a list boundary**, the same signature the sparse-pre-state investigation recorded
+(worklist round 87/88: instructions stopped at op 46 in our host lists, right behind mesh dispatches; a hang, not an invalid command). The
+report also shows the lists' last commands around the stop (RESOURCEBARRIER, SETMARKER, EXECUTEINDIRECT of compute pipelines with placed /
+descriptor tables) and no page-fault statement.
+
+**The buffer-reuse check does not fire on the documented candidate:** across all 5 arms **batch scratch: 0 found in flight, 0 pooled while in
+flight** (the audit's top candidate for wrong bytes under ExecuteIndirect); send memory shows 4-9 found in flight per run, which the code
+comment says is not proof by itself (a send memory given back at a relay landing is pooled before FINISHED moves to its number, so the card
+has already run its work). The removal is therefore not explained by the scratch-reuse window in these runs.
+
+**State:** the diagnostics exe was replaced by the plain release afterwards (9500E39E) so later arms stay comparable. The removal class
+remains OPEN; it invalidated 2/6 arms in round 32 and 1/5 here, and `C:\work\victory-test\run-dred-4.err.log` is the richest artefact so
+far for it.
+
+### 34.1 Next action
+
+Read-only source + log audit of the caught event (subagent task next round): with the DRED paragraph and list ids/flights decoded, trace
+those host lists through recording and the flight queue (which submission numbers, what was reset/given back and when, what the preceding
+executed list did) and check the list/prelude/allocator/pipeline lifetime windows for a stall; add the minimum instrumentation the audit
+names (e.g. a flight id in a list's debug name matching the DRED output). In parallel run the same arms with
+`VICTORY_SCRATCH_KEEP_IN_FLIGHT=1` (the fix candidate for the window that did not fire here) to see whether the removal rate falls, and with
+`VICTORY_REUSE_CHECK=1` in a heavier window if the batch-scratch count ever appears. Report the class as a stability defect with the caught
+log until then.
