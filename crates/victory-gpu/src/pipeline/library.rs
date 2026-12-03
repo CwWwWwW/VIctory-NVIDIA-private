@@ -1486,13 +1486,18 @@ fn lists_due(changed: bool, since_ms: u64, secs: u64) -> bool {
 }
 
 /// `VICTORY_LIBRARY_LIST_S`: how often the early and slow lists are written on their own, in
-/// seconds (10; 0 turns the separate writer off, leaving them to the library's save as before).
-/// The lists are tiny and are what the next run's in-run prefetch and `preload --used` read; the
-/// library's own save is throttled to minutes, so before this writer a run's observed pipelines
-/// reached the next run only if the whole (over a gigabyte) library was saved.
+/// seconds. **Off by default (0), from round 26's measurement**: the writer does make the next run's
+/// list complete (72 -> ~2,000 lines, and the next run describes/starts ~1,200 pipelines at startup),
+/// but two measurements found no reproducible frame-time or load-to-world benefit for it - a fixed
+/// warm-vs-cold 3v3 was confounded, and the prefetch-isolation run (same ~2,000-line list,
+/// `VICTORY_PIPELINE_PREFETCH` unset vs `=0`, 3 arms each) gave summary medians 175.9/86.4/210.2 ms
+/// (prefetch on) against 106.4/146.5/214.7 ms (off) and the same load-to-world. Set it to 10 (or any
+/// seconds) to have the lists persisted on their own; the library's own save still writes them as
+/// before.
 fn list_every_s() -> u64 {
     static SECS: OnceLock<u64> = OnceLock::new();
-    *SECS.get_or_init(|| std::env::var("VICTORY_LIBRARY_LIST_S").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(10))
+    // 0 by default: see the doc comment above (the separate writer is opt-in after the round-26 A/B).
+    *SECS.get_or_init(|| std::env::var("VICTORY_LIBRARY_LIST_S").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(0))
 }
 
 /// How many changes of the used/slow sets have been made (`note_used`, `note_time`).

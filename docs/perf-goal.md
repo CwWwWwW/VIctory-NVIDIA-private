@@ -1032,3 +1032,39 @@ Run the prefetch-isolation A/B (warm list held constant; arms alternate `VICTORY
 load-to-world, first-60 s frame windows, made/loaded/started_early, card-local and shared high-water, removals. If the prefetch arm is
 again faster, S2's default-on is recorded as supported; if not, the separate list writer and/or prefetch get bounded (EARLY_MAX /
 prefetch N) and the C candidates (238 MB `pipelines-old`, 189 MB `known-shaders.bin`) move up.
+
+## 26. Round 25 (2026-12-03, HEAD 5fce259): prefetch-isolation A/B - the big-list prefetch gives no reproducible frame or load benefit, so S2's separate list writer goes OFF by default (code kept opt-in)
+
+The round-24 warm-vs-cold difference was confounded; this run isolates the prefetch itself: the early list is held big (~1,866-2,049
+lines, S2 writer still on), arms alternate `VICTORY_PIPELINE_PREFETCH` unset (prefetch on) vs `=0` (off), 3 arms each, 45 s gameplay,
+cap 120, same route. All six arms: world reached, failure_lines=0, no removals.
+
+| arm | list | prefetch (described/started/call) | world | fps (summary) | median | p95 | local/shared max |
+|---|---|---|---|---|---|---|---|
+| on-1 | 1,866 | 1,805 / 1,110 / 1,388 ms | +49 s | 5.7 | 175.9 ms | 667.5 ms | 6,671 / 3,641 MB |
+| off-1 | 2,037 | none | +47 s | 9.4 | 106.4 ms | 410.6 ms | 6,689 / 4,200 MB |
+| on-2 | 2,044 | 1,981 / 1,281 / 1,518 ms | +45 s | 11.6 | 86.4 ms | 1,885.8 ms | 6,772 / 4,543 MB |
+| off-2 | 2,044 | none | +55 s | 6.8 | 146.5 ms | 1,560 ms | 6,748 / 4,211 MB |
+| on-3 | 2,047 | 1,984 / 1,284 / 1,549 ms | +48 s | 4.8 | 210.2 ms | 1,784.2 ms | 6,824 / 4,327 MB |
+| off-3 | 2,049 | none | +49 s | 4.7 | 214.7 ms | 729.9 ms | 6,746 / 4,477 MB |
+
+**Result: no consistent difference.** Summary medians: prefetch on 175.9 / 86.4 / 210.2 ms (mean 157.5), off 106.4 / 146.5 / 214.7
+ms (mean 155.9); fps on 5.7/11.6/4.8 (mean 7.4), off 9.4/6.8/4.7 (mean 7.0); load-to-world 45-55 s on both sides; memory high-water
+equal (card-local 6.67-6.82 GB of 7.14, shared 3.6-4.5 GB). The prefetch-on arms made/loaded more eagerly (started_early ~3,470-3,830 vs
+~1,840-1,850) but that did not show in frames. Round 24's warm-list advantage was therefore **not the prefetch**: it was confounded by
+the regime, arm order and the driver/pipeline cache state.
+
+**Decision (per the mission's reject-without-net-benefit rule):** S2's separate list writer is **off by default** again
+(`VICTORY_LIBRARY_LIST_S` default 0); the code stays as the opt-in for a deliberate preload/warm setup, and the whole-library save
+still writes both lists as it did before S2. This restores the pre-S2 baseline behaviour: the early list is not regenerated from gameplay
+unless asked for, so no extra startup prefetch is caused by a measure run. The negative result and the mechanism evidence are recorded
+here so the idea is not re-opened without a new harness idea (e.g. a genuinely cold shader cache, or a title section where the PSO
+creation is measurably on the frame path).
+
+### 26.1 Next action
+
+Move to the C workstream: the host caches' size/ownership (238 MB stale `pipelines-old`, 189 MB `known-shaders.bin`, 53 MB
+`known-pipelines.bin`) - first a read-only audit of what reads them, retention/version rules and the safe fallback, then the smallest
+change (bounded retention/compaction with an invalidation test); only if it has a measured startup/RAM effect does it ship. Alternatively,a
+B/C candidate with a measured on-path cost (e.g. the send take 12.4 ms/frame already in the control arms) whose replacement keeps the data
+in card memory.
