@@ -287,3 +287,24 @@ arms also had `failure_lines=2` (the OPEN device-removal class, window-dependent
 - **Next step if prioritized:** prewarm two full homes (one per variant) with unmeasured runs, verify `hits/misses` shows
   misses ~0 on every measured arm, then 6+6 banded arms; otherwise record as an opt-in experiment and move on (the mission rule
   forbids claiming a gain without that evidence).
+## 13. Workstream 1 item: PSV0 single source of truth (done, byte-identical)
+
+**Change:** the all-ones output-dependency masks were written twice - the PSV0 table (`emit/container.rs`, the input-to-output
+dependency block) and the module's `dx.viewIdState` (`emit/shader.rs`) - and the official validator regenerates PSV0 from the
+module and byte-compares it, so the two encodings drifting apart would break validation (the design 178 decision: one source plus
+byte-literal pins). Now `emit::container::dependency_word(out_scalars, word)` is the single implementation; `psv()` writes it for
+input rows that have declared outputs and zero for the rest (behaviour unchanged), and `shader.rs` builds its view-id rows with the
+same function. The RDNA arm and every other consumer are untouched.
+
+**Tests added:** `emit::container::tests::dependency_masks_are_all_ones_for_the_output_scalars` (masks at 0/1/31/32/33/64/65 and
+past-the-end words) and `emit::container::tests::the_psv0_dependency_block_is_pinned_for_one_scalar` (one input scalar x one output
+scalar pins the four dependency words to [1, 0, 0, 0] - the byte pin the design asked for, so the table cannot drift).
+
+**Verification:** release A5E700E8 built; the deterministic Stage 0 run over the 2,010-container corpus is **byte-identical to the
+archived anchor** - `containers 4020 (291 duplicates skipped)`, `programs 1970 translated of 1970 (3,392,076 IR)`, sorted `--list`
+SHA256 `565067d5…` - so the extraction changed no emitted byte. Full `victory-shader` suite is running for the regression entry.
+
+**Classification:** Correctness verified (deterministic identity + pins); no performance claim (none intended). Workstream 1 item 5
+closed.
+
+- Regression: full `victory-shader` suite green with the refactor - **521 passed / 0 failed / 9 ignored** (386.6 s; 519 + the two new tests).

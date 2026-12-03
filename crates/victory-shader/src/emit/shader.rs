@@ -839,12 +839,9 @@ impl Shader {
             }
             for _ in 0..ni {
                 for k in 0..no.div_ceil(32) {
-                    let bits = (no - 32 * k).min(32);
-                    view.push(if bits == 32 {
-                        u32::MAX
-                    } else {
-                        (1 << bits) - 1
-                    });
+                    // The same all-ones masks the PSV0 table writes (`dependency_word`), so the
+                    // table and this state cannot drift apart.
+                    view.push(container::dependency_word(no, k));
                 }
             }
             // A geometry shader lists four streams: the other three have

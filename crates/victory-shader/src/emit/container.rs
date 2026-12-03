@@ -164,6 +164,19 @@ pub(crate) struct Psv<'a> {
 }
 
 /// `PSV0` with runtime info version 2 (validator 1.6).
+/// One word of the input-to-output dependency masks the PSV0 table and `dx.viewIdState` both
+/// declare: the output scalars from word `word` on, as all-ones bits for the ones that exist
+/// (the last word holds the remainder). Both serializations must call this one function: the
+/// validator regenerates PSV0 from the module and byte-compares it, so the table and the
+/// view-id state may never drift apart (`docs/research/psv0-triage.md`).
+pub(crate) fn dependency_word(out_scalars: u32, word: u32) -> u32 {
+    let bits = out_scalars.saturating_sub(32 * word).min(32);
+    if bits == 32 {
+        u32::MAX
+    } else {
+        (1u32 << bits) - 1
+    }
+}
 pub(crate) fn psv(p: &Psv) -> Vec<u8> {
     let vectors = |els: &[SigElement]| {
         els.iter()
@@ -285,16 +298,9 @@ pub(crate) fn psv(p: &Psv) -> Vec<u8> {
         let per = (out_vectors * 4).div_ceil(32);
         for i in 0..in_vectors * 4 {
             for k in 0..per {
-                let bits = if i < ni {
-                    no.saturating_sub(32 * k).min(32)
-                } else {
-                    0
-                };
-                let mask = if bits == 32 {
-                    u32::MAX
-                } else {
-                    (1u32 << bits) - 1
-                };
+                // No output scalar depends on an input scalar past the declared outputs, so those
+                // input rows write zero words; the rest is the shared all-ones mask.
+                let mask = if i < ni { dependency_word(no, k) } else { 0 };
                 u32s(&mut out, &[mask]);
             }
         }
@@ -686,5 +692,57 @@ mod tests {
             2,
             "no deduplication of the shared semantic name"
         );
+    }
+
+    /// The dependency masks the PSV0 table and `dx.viewIdState` share: all-ones bits for the
+    /// output scalars that exist, word by word, zero past the last one (`dependency_word`).
+    #[test]
+    fn dependency_masks_are_all_ones_for_the_output_scalars() {
+        assert_eq!(dependency_word(0, 0), 0);
+        assert_eq!(dependency_word(1, 0), 1);
+        assert_eq!(dependency_word(31, 0), 0x7FFF_FFFF);
+        assert_eq!(dependency_word(32, 0), u32::MAX);
+        assert_eq!(dependency_word(33, 0), u32::MAX);
+        assert_eq!(dependency_word(33, 1), 1);
+        assert_eq!(dependency_word(64, 1), u32::MAX);
+        assert_eq!(dependency_word(65, 2), 1);
+        assert_eq!(dependency_word(5, 7), 0);
+    }
+
+    /// The PSV0 table's byte pin for the dependency block: one input scalar times one output
+    /// scalar writes the four words the table always reserves per input vector, the first all
+    /// ones and the rest zero. (The official validator regenerates and byte-compares this, so
+    /// this pin is what keeps the shared `dependency_word` from drifting in the table.)
+    #[test]
+    fn the_psv0_dependency_block_is_pinned_for_one_scalar() {
+        let element = |col: u8| SigElement {
+            name: "X".into(),
+            index: 0,
+            kind: 0,
+            comp: 5,
+            interp: 1,
+            row: Some(0),
+            col,
+            cols: 1,
+            usage: 0,
+            half: false,
+        };
+        let inputs = [element(0)];
+        let outputs = [element(0)];
+        let psv = psv(&Psv {
+            stage: 1,
+            flag: false,
+            inputs: &inputs,
+            outputs: &outputs,
+            prims: &[],
+            mesh: None,
+            geometry: None,
+            bindings: &[],
+            threads: [0; 3],
+            wave_size: None,
+        });
+        let tail = &psv[psv.len() - 16..];
+        let words: Vec<u32> = tail.chunks(4).map(|w| u32::from_le_bytes(w.try_into().unwrap())).collect();
+        assert_eq!(words, [1, 0, 0, 0], "the dependency block is one all-ones word and three zero words");
     }
 }
