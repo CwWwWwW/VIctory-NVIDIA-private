@@ -84,8 +84,9 @@ pub const BARRIERS: u32 = 256;
 /// same op on the same SSA operands gives the same value, and only pure, non-trapping
 /// instructions move (`can_hoist`), to a point where every operand is available.
 pub const HOIST: u32 = 512;
-/// The passes over the module.
-pub const MODULE: u32 = DEAD | FOLD | REUSE | FACTS | LOADS | LICM | BARRIERS;
+/// The passes over the module (the emitter masks `VICTORY_SHADER_OPT` with this, so a module pass
+/// that is not here can never run in a translation).
+pub const MODULE: u32 = DEAD | FOLD | REUSE | FACTS | LOADS | LICM | BARRIERS | HOIST;
 /// Every pass.
 pub const ALL: u32 = MODULE | FIRST | WIDE | HOIST;
 /// The passes that run when nothing says which: every one but [`WIDE`] and [`HOIST`], which no
@@ -1660,7 +1661,10 @@ impl Module {
             let V::Inst(j) = kv else {
                 return Some(None);
             };
-            if def_block.get(j as usize) != Some(&kb) || !self.can_hoist(effects, i, true) {
+            // No "guaranteed" here: unlike LICM's loop preheader, a common dominator runs even when
+            // this branch does not, so a call must be on the speculatable whitelist and a const-global
+            // load must be in bounds (`can_hoist` with `guaranteed = false`).
+            if def_block.get(j as usize) != Some(&kb) || !self.can_hoist(effects, i, false) {
                 return Some(None);
             }
             let d = common_dominator(&tree.idom, kb, b);
@@ -1736,7 +1740,9 @@ impl Module {
         let mut def_block: Vec<usize> = vec![usize::MAX; self.insts.len()];
         if hoist {
             for (bi, block) in self.blocks.iter().enumerate() {
-                for &i in &block.body {
+                // Phis count too: a loop header's phi is the value both child branches use, and it
+                // is defined in (and available after) that header.
+                for &i in block.phis.iter().chain(&block.body) {
                     def_block[i as usize] = bi;
                 }
             }
@@ -2389,11 +2395,17 @@ impl Module {
     fn can_hoist(&self, effects: &[Effect], i: u32, guaranteed: bool) -> bool {
         match &self.insts[i as usize].op {
             Op::Bin(Bin::UDiv | Bin::URem, _, rhs) => {
-                self.int_k(*rhs).is_some_and(|(_, k)| k != 0)
+                // Integer division traps on a zero divisor; float division cannot trap (it has a
+                // defined infinite or NaN result), so only the integer forms need the proof.
+                self.int_bits(self.insts[i as usize].ty).is_none()
+                    || self.int_k(*rhs).is_some_and(|(_, k)| k != 0)
             }
-            Op::Bin(Bin::SDiv, _, rhs) => self
-                .int_k(*rhs)
-                .is_some_and(|(bits, k)| k != 0 && signed(bits, k) != -1),
+            Op::Bin(Bin::SDiv, _, rhs) => {
+                self.int_bits(self.insts[i as usize].ty).is_none()
+                    || self
+                        .int_k(*rhs)
+                        .is_some_and(|(bits, k)| k != 0 && signed(bits, k) != -1)
+            }
             Op::Bin(..)
             | Op::Cast(..)
             | Op::Cmp(..)
@@ -3241,6 +3253,84 @@ mod tests {
         k.m.write();
     }
 
+    #[test]
+    fn a_value_both_sides_of_a_header_use_hoists_to_the_header() {
+        let Kit {
+            mut m,
+            b,
+            writes,
+            ..
+        } = kit();
+        let i32t = m.int(32);
+        let (zero, one) = (m.i32(0), m.i32(1));
+        let (head, left, right, exit) = (m.new_block(), m.new_block(), m.new_block(), m.new_block());
+        m.terminate(b, Term::Br(head));
+        // A loop header's phi: the value both branches below use and would repeat. The phi itself
+        // makes the header the common dominator, and it must count as a definition there.
+        let p = m.phi(head, i32t);
+        let c = m.cmp(head, pred::IULT, p, one);
+        m.terminate(head, Term::CondBr(c, left, right));
+        let la = m.bin(left, Bin::Add, p, one);
+        m.call(left, writes, vec![la, one]);
+        m.terminate(left, Term::Br(exit));
+        let ra = m.bin(right, Bin::Add, p, one);
+        m.call(right, writes, vec![ra, one]);
+        m.terminate(right, Term::Br(head));
+        m.set_phi(p, vec![(zero, b), (ra, right)]);
+        m.call(exit, writes, vec![zero, one]);
+        m.terminate(exit, Term::Ret);
+        m.optimise(REUSE | HOIST | DEAD);
+        let adds = |m: &Module| {
+            m.blocks
+                .iter()
+                .flat_map(|bl| bl.body.iter())
+                .filter(|&&i| {
+                    matches!(&m.insts[i as usize].op, Op::Bin(Bin::Add, l, r) if *l == p && *r == one)
+                })
+                .count()
+        };
+        assert_eq!(adds(&m), 1, "the header phi's users are one value");
+        assert!(
+            m.blocks[head].body.iter().any(|&i| matches!(
+                &m.insts[i as usize].op,
+                Op::Bin(Bin::Add, l, r) if *l == p && *r == one
+            )),
+            "the value moved to the header, where the phi is defined"
+        );
+        m.write();
+    }
+
+    #[test]
+    fn a_float_division_that_cannot_trap_hoists() {
+        let Diamond {
+            mut k, then, other, ..
+        } = diamond();
+        let f32t = k.m.float();
+        let fty = k.m.func_ty(f32t, vec![f32t, f32t]);
+        let input = k.m.function("dx.op.loadInput.f32", fty, Some(Attr::ReadNone), false);
+        let zero = k.m.f32(0);
+        let one = k.m.f32(1.0f32.to_bits());
+        let x = k.m.call(k.b, input, vec![zero, zero]);
+        let y = k.m.call(k.b, input, vec![one, one]);
+        // Float division has a defined infinite/NaN result and cannot trap, so the two branches'
+        // identical division is one value at their common dominator.
+        let a = k.m.bin(then, Bin::SDiv, x, y);
+        let b = k.m.bin(other, Bin::SDiv, x, y);
+        k.m.call(then, k.writes, vec![a, one]);
+        k.m.call(other, k.writes, vec![b, one]);
+        k.m.optimise(REUSE | HOIST | DEAD);
+        let divs = |m: &Module| {
+            m.blocks
+                .iter()
+                .flat_map(|bl| bl.body.iter())
+                .filter(|&&i| {
+                    matches!(&m.insts[i as usize].op, Op::Bin(Bin::SDiv, l, r) if *l == x && *r == y)
+                })
+                .count()
+        };
+        assert_eq!(divs(&k.m), 1, "a float division cannot trap and is hoisted");
+        k.m.write();
+    }
     #[test]
     fn a_division_that_may_trap_is_not_hoisted() {
         let Diamond {

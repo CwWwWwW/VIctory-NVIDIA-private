@@ -2181,6 +2181,19 @@ mod tests {
         assert_eq!(parse_shader_opt(Some("511")), 511, "every pass without HOIST");
         assert_eq!(parse_shader_opt(Some("0xffffffff")), all);
         assert_eq!(parse_shader_opt(Some("on")), usual);
+        // The emitter masks the requested passes with MODULE: a module pass missing from that mask
+        // can never run in a translation (the HOIST wiring bug, task-91).
+        assert_eq!(
+            super::bitcode::opt::MODULE & super::bitcode::opt::HOIST,
+            super::bitcode::opt::HOIST,
+            "the emitter mask carries HOIST"
+        );
+        assert_eq!(super::bitcode::opt::DEFAULT & super::bitcode::opt::HOIST, 0);
+        assert_eq!(
+            parse_shader_opt(Some("959")) & super::bitcode::opt::HOIST,
+            super::bitcode::opt::HOIST
+        );
+        assert_eq!(parse_shader_opt(Some("447")) & super::bitcode::opt::HOIST, 0);
     }
 
     #[test]

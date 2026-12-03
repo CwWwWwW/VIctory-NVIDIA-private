@@ -108,3 +108,43 @@ the shader-cache fingerprint), which would have mixed cache states; the gate thr
 also needs revisiting: a used-only preload of the 2,051 early pipelines builds a ~20.5 MB variant library, not the 119 MB of the
 shared warm home. Next: restart prewarm + gate + 6+6 against `F4CAE2C5` (gate on `pipelines_loaded >= 1000`, `early ≈ 2051`,
 `hits >= 2000`, `misses = 0`, zero new shader files; record library bytes instead of thresholding 100 MB).
+## 4. Round 3: wiring fix — the HOIST pass was masked out of every translation; now measured live (1,235/1,970 programs change)
+
+**Correction of §3 (the previous entry's claims about HOIST were wrong).** A read-only follow-up audit (shared task 91) found that
+the pass could never run in a production translation: the one production optimiser call masks the requested pass set with
+`bitcode::opt::MODULE` (`emit/shader.rs:626`), and `MODULE` did not contain `HOIST` — so `VICTORY_SHADER_OPT=959` was stripped
+back to 447 and both Stage-0 arms in §3 translated with the same (pre-HOIST) binary. The duplicate expressions the earlier
+generated-code audit counted are **real**, not a counting artefact: on four sampled programs the audit's own numbers were
+reproduced as exact-SSA-key duplicates in non-dominating blocks (9a33a94e CS 991, 9a3acc60 PS 626, ba8d7e91 CS 837, 005fe88e MS 21;
+0 same-block, 0 already-dominated), with the idom/common-dominator and operand-availability evidence checked instruction by
+instruction.
+
+**Fixes applied this round (crates/victory-shader/src/emit/bitcode/opt.rs, emit/mod.rs):**
+1. `MODULE` now includes `HOIST` (it is a module pass; the emitter's mask is the actual gate). `ALL` already carried it and
+   `DEFAULT = ALL & !(WIDE|HOIST)` is still 447, so the default pass set is unchanged by this item.
+2. `def_block` is filled for block **phis** as well as bodies (the audit showed 320/323/70 real duplicates whose common dominator
+   is a loop header's phi, which the old code treated as undefined there).
+3. `try_hoist` calls `can_hoist(..., guaranteed = false)`: moving a value out of a conditional block to a common dominator is
+   speculative (unlike LICM's loop preheader), so the speculatable-call whitelist and in-bounds const-global load check apply.
+4. `can_hoist` no longer treats **float** division/remainder as trapping (only integer division can trap on a zero divisor). This
+   one also affects the default pass set, because LICM shares `can_hoist`: default translation now hoists float reciprocal/division
+   out of loops in **190 programs** (see the anchor note below).
+
+**Tests added (all pass):** `the_clean_up_switch_parses_or_runs_every_pass` now asserts `MODULE & HOIST == HOIST`,
+`DEFAULT & HOIST == 0`, `959` carries HOIST and `447` does not (the mask regression that would have caught the wiring bug);
+`a_value_both_sides_of_a_header_use_hoists_to_the_header` (header phi used by identical adds in both branches: one add at the
+header after the fix); `a_float_division_that_cannot_trap_hoists`; the earlier diamond test and the integer-division negative test
+stay. Full `victory-shader` suite green with the changes: **526 passed / 0 failed / 9 ignored** (421 s).
+
+**Stage 0 on the fixed build (`02C71620…`), 2,010-container corpus, deterministic:** control arm (`VICTORY_SHADER_OPT=447`)
+`containers 4020/291`, `programs 1970/1970`, 3,392,076 console IR, sorted `--list` SHA256 `09a366a0…`; HOIST arm (`=959`) same
+tally and **`33ae76ab…`** — i.e. the pass now changes emitted code in **1,235 of the 1,970 programs** (per-program `emitted`
+hashes compared), so the wiring fix is verified end-to-end. The control anchor moved from `565067d5…` to `09a366a0…` because of
+item 4 (float-division LICM on by default in 190 programs), not because of HOIST; both are recorded, and the earlier `565067d5…`
+anchor belongs to the pre-fix build.
+
+**Classification:** Correctness verified (suite + targeted tests + mask test); the mask/wiring defect is fixed; the pass is
+**live and effective on emitted code** (1,235 programs change at 959). Generated-IR *size* delta and GPU/FPS effect are **not yet
+quantified** — the read-only replay predicts −1.0 % to −2.0 % of emitted IR per sampled program; the deterministic census and
+then a title A/B with the corrected warm protocol follow. Default translation keeps HOIST off (the only default-visible change is
+the float-division LICM extension, which needs its own measurement before any claim).
