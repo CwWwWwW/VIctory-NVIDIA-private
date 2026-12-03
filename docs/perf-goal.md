@@ -1501,3 +1501,30 @@ and capture any removal with DRED + clamp ring + `VICTORY_CLAMP_SRC_CHECK=1` so 
 'waited for a draw first' (should fall toward 0 for buffer records), frame percentiles and memory. Default stays off until that block shows a
 consistent removal reduction with no regression. If the on-arms stay clean while the control arms remove, the switch becomes a default-on
 candidate (the mission's no-device-loss requirement).
+
+## 39. Round 38 (2026-12-03, HEAD f418e47): the G1 hot-window power block finds no removal benefit and a consistent frame-time cost - `VICTORY_HEAP_SYNC_BUFFERS` rejected as a default (stays off)
+
+**Block:** 8 control + 8 on arms, interleaved, 45 s/120/fixed route, both sides with `VICTORY_D3D12_DRED=1`; the window matched the caught
+removals' profile (committed max 16.2-18.2 GB, card-local 6,567-6,810 of 7,142 MB). Every on-arm engaged the re-sync (`engaged=1`), every
+control arm 0.
+
+**Removals:** control **1/8** (hp-ctrl4, `0x887A0006`, world reached, median 105.3 - invalid); on **0/8**. Fisher p ~ 1.0: **no removal benefit
+shown** at 8 a side (the effect, if any, is below this block's power).
+
+**Frames:** on was slower in 7 of the 8 pairs: medians control 85.7 / 105.3 / 124.3 / 134.2 / 153.4 / 167.9 / 181.6 / 216.8 (mean 146.2) vs on
+155.5 / 158.7 / 166.7 / 176.1 / 179.6 / 182.5 / 222.6 / 143.1 (mean 173.1) - **mean median +18 %**, with p95 mixed but extra band lines on the
+on side. Memory was not better either (committed max on up to 18,155 MB vs control 17,801).
+
+**Decision:** the guard is correct and tested (round 37: 1020/0/62) but it **buys no measured stability and costs frame time** - the extra heap
+pass runs on the binds where the title wrote buffer views, and each pass is the 10-25 ms sweep the once-a-frame shortcut exists to avoid. Per
+the mission's rule (no change without demonstrated net benefit) it stays off by default; recorded as a measured negative so it is not retried
+as a default. The H2 late-mirror lead itself is neither confirmed nor disproved as the removal cause by this block.
+
+### 39.1 Next action
+
+Return to the mission's primary performance question now that the stability investigation has a recorded state: pick the largest measured
+on-path CPU cost that is safe to reduce. The D/E decomposition left two: the **landing/copy-back thread** (20-23.6 ms/frame busy, 35-36 ms/frame
+waiting with nothing to land, 17 flights) and the **texture-queue lock contention** (other threads' waits 862 ms/5 s = 18.3 ms/frame; 48,665
+'noting a slot's record' takes/5 s; the pass's own waits 169 ms/5 s). Audit the texture-queue lock's critical sections read-only (resource.rs /
+descriptor.rs queue code, the 'noting a slot's record' path) and size a bounded-lock-scope or batching change before touching code; only then
+implement and A/B it against the same route/cap, with frames/p95 and the wait counters as the endpoint.
