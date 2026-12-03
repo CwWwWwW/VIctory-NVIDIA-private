@@ -67,3 +67,44 @@ strict gate passes: last cache line `hits >= 2000` and `misses = 0`, `pipeline_l
 loaded/saved bytes, early-list size, made/loaded, card busy/idle, first-frame and layer world markers, the per-arm shader-file
 delta, `warm_gate=PASS|FAIL` and `invalid_reasons`. Two cache dirs were seeded and the two preload arms are running; results land
 in the next entry.
+## 3. Round 2: a new clean-up pass (HOIST) implemented and measured — opt-in only, no corpus effect found
+
+**Implementation** (`crates/victory-shader/src/emit/bitcode/opt.rs`): a new pass bit `HOIST = 512`
+(not in `MODULE`/`DEFAULT`; `ALL` includes it, so `VICTORY_SHADER_OPT=959` turns on the old default plus it): when
+`REUSE` finds a pure, keyed instruction whose identical value was already computed in a block that does not dominate this
+one, the earlier instruction is **moved** to the nearest common dominator of the two blocks (a new `common_dominator` helper
+walking `Tree::idom`) and this copy is replaced by the moved value. The move is restricted to pure, non-trapping
+instructions (`can_hoist`: arithmetic/casts/compares/selects/extracts/GEPs always; loads only const-global `Pure` loads;
+calls only the whitelisted speculatable pure ones; divisions only with a safe non-zero constant divisor), and only when every
+operand is already available at the dominator (`operands_ready_at`). No algebraic rewriting: the same op on the same SSA
+operands is the same value wherever it runs. This targets the duplicated pure expressions the generated-code audit counted in
+sibling blocks (2.5 % of IR in one heavy compute program, 1.5-2.6 % across the four sampled programs).
+
+**Tests** (`opt.rs` tests): `a_duplicate_pure_value_hoists_to_the_common_dominator` (diamond whose arms both compute
+`x + 1` and store it: exactly one add after `REUSE | HOIST | DEAD`, and it sits in the entry block that dominates both arms) and
+`a_division_that_may_trap_is_not_hoisted` (the same `UDiv x, y` in both arms stays twice). The existing randomized differential
+test `every_pass_leaves_what_random_programs_store` and the clean-up switch test pass. A release build's
+`VICTORY_SHADER_OPT=447` run reproduces the archived control anchor exactly (`containers 4020/291`, `programs 1970/1970`,
+3,392,076 console IR, sorted `--list` SHA256 `565067d5…`).
+
+**Measurement (deterministic Stage 0):** translating the 2,010-container corpus with the pass enabled (first with it in
+`DEFAULT`, then with the default reverted and the pass opt-in) produced **zero hoist moves** (instrumented run: 0
+`HOISTMOVE` events over 1,970 programs) and the **same sorted `--list` SHA256 as the control**. The pass therefore reduces no
+emitted IR on this corpus in its present trigger shape: the cross-block duplicates the audit counted are not reachable this way
+(after FOLD/REUSE/LICM the remaining repeats do not present an identical key with a common dominator where the trigger fires),
+or the sampled duplicates have operands not available at that dominator. Honest classification: **Correctness verified;
+generated-code improvement NOT verified on the corpus; no GPU/FPS claim**. Kept as an opt-in experiment (default unchanged, so
+the shipped translation and the control anchor are unchanged) pending a better trigger or a per-program attribution that
+isolates the reachable duplicates; the alternative (a full reassociation/hoisting dataflow) is outside the mission's
+no-rewrite rule.
+
+**Settled binary after this round:** release `F4CAE2C5…`; default translation still byte-identical to the archived anchor
+(the pass is not on by default).
+
+**A/B protocol status:** the corrected method demonstrably works — the control-variant preload arm reached the world with
+`failure_lines=0`, `early=2051`, a saved variant library (20,543,508 B, `pipelines_loaded=995`) and 25,813 warm shader files,
+taking 688 s. The legacy-multiply 6+6 block was stopped mid-flight because the translator changed under it (the new pass changes
+the shader-cache fingerprint), which would have mixed cache states; the gate threshold `pipeline_library_loaded_bytes >= 100 MB`
+also needs revisiting: a used-only preload of the 2,051 early pipelines builds a ~20.5 MB variant library, not the 119 MB of the
+shared warm home. Next: restart prewarm + gate + 6+6 against `F4CAE2C5` (gate on `pipelines_loaded >= 1000`, `early ≈ 2051`,
+`hits >= 2000`, `misses = 0`, zero new shader files; record library bytes instead of thresholding 100 MB).

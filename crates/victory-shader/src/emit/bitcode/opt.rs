@@ -78,14 +78,20 @@ pub const WIDE: u32 = 64;
 pub const LICM: u32 = 128;
 /// Redundant adjacent and read-after-read `dx.op.barrier(mode)` elimination within a block.
 pub const BARRIERS: u32 = 256;
+/// A pure value computed identically in sibling branches is moved to the nearest block that
+/// dominates both, and the copies reuse it (cross-block common subexpression elimination; the
+/// per-dominator-path `known` map cannot see a second branch's copy). Exact by construction: the
+/// same op on the same SSA operands gives the same value, and only pure, non-trapping
+/// instructions move (`can_hoist`), to a point where every operand is available.
+pub const HOIST: u32 = 512;
 /// The passes over the module.
 pub const MODULE: u32 = DEAD | FOLD | REUSE | FACTS | LOADS | LICM | BARRIERS;
 /// Every pass.
-pub const ALL: u32 = MODULE | FIRST | WIDE;
-/// The passes that run when nothing says which: every one but [`WIDE`],
-/// which no card has shown a gain for yet (`VICTORY_SHADER_OPT=511` asks
-/// for it).
-pub const DEFAULT: u32 = ALL & !WIDE;
+pub const ALL: u32 = MODULE | FIRST | WIDE | HOIST;
+/// The passes that run when nothing says which: every one but [`WIDE`] and [`HOIST`], which no
+/// measurement has shown a gain for yet (`VICTORY_SHADER_OPT=1023` asks for every pass, `959` for
+/// every pass but [`WIDE`]).
+pub const DEFAULT: u32 = ALL & !(WIDE | HOIST);
 
 /// What the instructions a module writes use, of the features a shader
 /// declares by flag (the validator's "flags must match usage").
@@ -143,6 +149,30 @@ fn dominates(idom: &[usize], a: usize, b: usize) -> bool {
         }
         if cur == 0 {
             return false;
+        }
+        cur = idom[cur];
+    }
+}
+
+/// The nearest block that dominates both `a` and `b` in the dominator tree (`usize::MAX` if
+/// they have none, which cannot happen for reached blocks of one function).
+fn common_dominator(idom: &[usize], a: usize, b: usize) -> usize {
+    let mut above = Vec::new();
+    let mut cur = a;
+    loop {
+        above.push(cur);
+        if cur == 0 || idom[cur] == usize::MAX {
+            break;
+        }
+        cur = idom[cur];
+    }
+    let mut cur = b;
+    loop {
+        if above.contains(&cur) {
+            return cur;
+        }
+        if cur == 0 || idom[cur] == usize::MAX {
+            return usize::MAX;
         }
         cur = idom[cur];
     }
@@ -1587,7 +1617,69 @@ impl Module {
         })
     }
 
-    /// [`FOLD`], [`REUSE`], [`FACTS`], [`LOADS`] and [`BARRIERS`]: one walk
+    /// Whether every instruction operand of `i` is available at block `d` (defined there or in a
+    /// block that dominates it): what a hoisted value needs to keep its operands reachable.
+    fn operands_ready_at(&self, def_block: &[usize], idom: &[usize], i: u32, d: usize) -> bool {
+        let mut ready = true;
+        for_each_operand(&self.insts[i as usize].op, |v| {
+            if !ready {
+                return;
+            }
+            if let V::Inst(k) = v {
+                let kb = def_block.get(k as usize).copied().unwrap_or(usize::MAX);
+                ready = kb != usize::MAX && (kb == d || dominates(idom, kb, d));
+            }
+        });
+        ready
+    }
+
+    /// The hoist pass of [`merge`]: a pure instruction whose key was computed before in a block
+    /// that does not dominate this one is moved to the nearest block dominating both, and this
+    /// copy is replaced by the moved value. `Ok(Some(v))` reuses `v`, `Ok(None)` leaves `i`
+    /// alone, `Err(())` records nothing (the first occurrence).
+    fn try_hoist(
+        &mut self,
+        effects: &[Effect],
+        tree: &Tree,
+        def_block: &mut [usize],
+        global: &mut HashMap<Key, (usize, V)>,
+        b: usize,
+        i: u32,
+    ) -> Option<Option<V>> {
+        let key = self.key(i)?;
+        let Some(&(kb, kv)) = global.get(&key) else {
+            global.insert(key, (b, V::Inst(i)));
+            return Some(None);
+        };
+        if kb == b {
+            return Some(None);
+        }
+        if !dominates(&tree.idom, kb, b) {
+            // A sibling branch's value: move it to the nearest common dominator when safe and when
+            // every operand is available there.
+            let V::Inst(j) = kv else {
+                return Some(None);
+            };
+            if def_block.get(j as usize) != Some(&kb) || !self.can_hoist(effects, i, true) {
+                return Some(None);
+            }
+            let d = common_dominator(&tree.idom, kb, b);
+            if d == usize::MAX || d == kb || !self.operands_ready_at(def_block, &tree.idom, i, d) {
+                return Some(None);
+            }
+            let Some(pos) = self.blocks[kb].body.iter().position(|&x| x == j) else {
+                return Some(None);
+            };
+            let j = self.blocks[kb].body.remove(pos);
+            self.blocks[d].body.push(j);
+            def_block[j as usize] = d;
+            global.insert(key, (d, kv));
+            return Some(Some(kv));
+        }
+        // The earlier definition's block dominates this one: its value is available here.
+        Some(Some(kv))
+    }
+    /// [`FOLD`], [`REUSE`], [`FACTS`], [`LOADS`], [`BARRIERS`] and [`HOIST`]: one walk
     /// over the dominator tree. Returns whether anything changed.
     fn merge(&mut self, passes: u32) -> bool {
         if self.blocks.is_empty() {
@@ -1637,6 +1729,18 @@ impl Module {
         // The values every path to the block being walked has computed
         // (those of the blocks above it in the tree, and its own so far).
         let mut known: HashMap<Key, V> = HashMap::new();
+        // HOIST: the first occurrence of each pure key anywhere (with its block), and the block
+        // every instruction is in (for operand availability when a value moves to a dominator).
+        let hoist = passes & HOIST != 0;
+        let mut global: HashMap<Key, (usize, V)> = HashMap::new();
+        let mut def_block: Vec<usize> = vec![usize::MAX; self.insts.len()];
+        if hoist {
+            for (bi, block) in self.blocks.iter().enumerate() {
+                for &i in &block.body {
+                    def_block[i as usize] = bi;
+                }
+            }
+        }
         // Per-block resource memory reads (`dx.op.*` with `Effect::Reads`).
         let mut read_mem: HashMap<Key, V> = HashMap::new();
         // Per-block wave/quad lane ops (`Effect::Lanes`).
@@ -1779,8 +1883,27 @@ impl Module {
                         changed = true;
                         continue;
                     }
-                    known.insert(key.clone(), V::Inst(i));
-                    added.push(key);
+                    let mut recorded = false;
+                    if hoist
+                        && let Some(moved) =
+                            self.try_hoist(&effects, &tree, &mut def_block, &mut global, b, i)
+                    {
+                        if let Some(v) = moved {
+                            // The first copy moved to a dominator of both: this copy is its value.
+                            repl[i as usize] = Some(v);
+                            known.insert(key.clone(), v);
+                            added.push(key.clone());
+                            changed = true;
+                            continue;
+                        }
+                        known.insert(key.clone(), V::Inst(i));
+                        added.push(key.clone());
+                        recorded = true;
+                    }
+                    if !recorded {
+                        known.insert(key.clone(), V::Inst(i));
+                        added.push(key);
+                    }
                 }
                 match self.insts[i as usize].op.clone() {
                     Op::Load(_) if class == Effect::Pure => {
@@ -3084,6 +3207,64 @@ mod tests {
         }
     }
 
+    #[test]
+    fn a_duplicate_pure_value_hoists_to_the_common_dominator() {
+        let Diamond {
+            mut k, x, then, other, ..
+        } = diamond();
+        let one = k.m.i32(1);
+        // Both branches compute the same value from values of the entry block.
+        let a = k.m.bin(then, Bin::Add, x, one);
+        let b = k.m.bin(other, Bin::Add, x, one);
+        k.m.call(then, k.writes, vec![a, one]);
+        k.m.call(other, k.writes, vec![b, one]);
+        k.m.optimise(REUSE | HOIST | DEAD);
+        let adds = |m: &Module| {
+            m.blocks
+                .iter()
+                .flat_map(|bl| bl.body.iter())
+                .filter(|&&i| {
+                    matches!(&m.insts[i as usize].op, Op::Bin(Bin::Add, l, r) if *l == x && *r == one)
+                })
+                .count()
+        };
+        assert_eq!(adds(&k.m), 1, "the two same adds are one value");
+        assert!(
+            k.m.blocks[k.b].body.iter().any(|&i| matches!(
+                &k.m.insts[i as usize].op,
+                Op::Bin(Bin::Add, l, r) if *l == x && *r == one
+            )),
+            "the value moved to the block dominating both branches"
+        );
+        assert_eq!(body(&k.m, then), 1, "the branch keeps only its call");
+        assert_eq!(body(&k.m, other), 1, "the other branch keeps only its call");
+        k.m.write();
+    }
+
+    #[test]
+    fn a_division_that_may_trap_is_not_hoisted() {
+        let Diamond {
+            mut k, x, y, then, other, ..
+        } = diamond();
+        // A zero divisor would trap, so the same division in both branches stays where it
+        // executes, on the path that asks for it.
+        let a = k.m.bin(then, Bin::UDiv, x, y);
+        let b = k.m.bin(other, Bin::UDiv, x, y);
+        k.m.call(then, k.writes, vec![a, y]);
+        k.m.call(other, k.writes, vec![b, y]);
+        k.m.optimise(REUSE | HOIST | DEAD);
+        let divs = |m: &Module| {
+            m.blocks
+                .iter()
+                .flat_map(|bl| bl.body.iter())
+                .filter(|&&i| {
+                    matches!(&m.insts[i as usize].op, Op::Bin(Bin::UDiv, l, r) if *l == x && *r == y)
+                })
+                .count()
+        };
+        assert_eq!(divs(&k.m), 2, "a division by a runtime value may trap and stays put");
+        k.m.write();
+    }
     #[test]
     fn a_value_is_reused_below_its_block_and_not_beside_it() {
         let Diamond {
