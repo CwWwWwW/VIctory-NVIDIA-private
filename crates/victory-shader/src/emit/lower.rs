@@ -883,6 +883,27 @@ pub(super) fn host_rdna() -> u32 {
     if HOST_RDNA.load(std::sync::atomic::Ordering::Relaxed) { super::rdna_float() } else { 0 }
 }
 
+#[cfg(test)]
+thread_local! {
+    /// A test's choice for [`legacy_mul_fast_any`], for its thread only.
+    pub(super) static TEST_LEGACY_ANY: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+}
+
+/// Whether the D3D9 `0 x anything = 0` fast form is taken on a host that is not RDNA
+/// (`VICTORY_LEGACY_MUL_FAST=1`; off by default). The skip analysis in [`Lower::legacy_mul`]
+/// is hardware-neutral: a product is 0 only where one factor is 0 and the other is an infinity
+/// or a NaN, which a value times itself, two finite values, or a known non-zero finite constant
+/// cannot be. The RDNA arm reaches the same code through `VICTORY_RDNA_FLOAT`'s LEGACY bit;
+/// this switch reaches it on any host, so the exact rewrite can be measured on NVIDIA.
+fn legacy_mul_fast_any() -> bool {
+    #[cfg(test)]
+    if let Some(on) = TEST_LEGACY_ANY.get() {
+        return on;
+    }
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_LEGACY_MUL_FAST").is_some_and(|v| v == "1"))
+}
+
 /// The refusal of a first half of an interpolation whose result is read
 /// as data ([`Lower::interp`]).
 pub(super) const FIRST_HALF: &str = "the first half of an interpolation";
@@ -4267,6 +4288,22 @@ impl<'a> Lower<'a> {
             return self.s.m.select(c, z, zero, m);
         }
         let m = self.s.m.bin(c, Bin::Mul, a, b);
+        if legacy_mul_fast_any() {
+            // The same exact analysis as the RDNA arm, but a non-skip site keeps the plain PC
+            // form below (the RDNA arm's two console helpers are only worth emitting where the
+            // host's own compile of this form is the one measured); so a site proven not to be
+            // 0 x non-finite gives its product with no select, and every other site is unchanged.
+            let (fa, fb) = (self.s.m.bounded(a, 12).is_some(), self.s.m.bounded(b, 12).is_some());
+            let not_zero = |l: &Self, x: V| l.s.m.float_k(x).is_some_and(|k| k != 0.0 && k.is_finite());
+            if a == b || fa && fb || not_zero(self, a) || not_zero(self, b) {
+                return m;
+            }
+            let zero = self.s.m.f32(0);
+            let az = self.s.m.cmp(c, pred::OEQ, a, zero);
+            let bz = self.s.m.cmp(c, pred::OEQ, b, zero);
+            let z = self.s.m.bin(c, Bin::Or, az, bz);
+            return self.s.m.select(c, z, zero, m);
+        }
         let zero = self.s.m.f32(0);
         let az = self.s.m.cmp(c, pred::OEQ, a, zero);
         let bz = self.s.m.cmp(c, pred::OEQ, b, zero);

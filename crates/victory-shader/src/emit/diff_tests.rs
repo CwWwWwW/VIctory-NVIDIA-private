@@ -1130,6 +1130,30 @@ fn float_semantics_are_the_consoles() {
     // An ordinary angle is untouched: sin(1 rad).
     let one = f32::from_bits(out[0][17]);
     assert!((one - 0.841_470_96).abs() < 1e-4, "{one}");
+    // The host-neutral fast form of the legacy multiply (`VICTORY_LEGACY_MUL_FAST`) skips the
+    // select where its analysis proves the product cannot be a 0 x non-finite pair: the same
+    // program must still give the console's results, on any host, for the 0 x NaN case and the
+    // exact finite cases above.
+    super::lower::TEST_LEGACY_ANY.set(Some(true));
+    let cs_fast = translate(&compile(&console, &dir, src, "cs", "cs_fast")).unwrap();
+    super::lower::TEST_LEGACY_ANY.set(None);
+    let (root_fast, pso_fast) = host.compute_pipeline(&cs_fast).unwrap();
+    let out_fast = host
+        .dispatch(
+            &root_fast,
+            &pso_fast,
+            &Dispatch {
+                roots: vec![(0, Root::Constants(user_data(&cs_fast, &k)))],
+                views: &views,
+                samplers: &[],
+                groups: [1, 1, 1],
+            },
+        )
+        .unwrap();
+    assert_eq!(out_fast[0][..16], out[0][..16], "the fast form changed the console semantics");
+    assert_eq!([out_fast[0][16], out_fast[0][18], out_fast[0][19]], [0, 0, 0]);
+    let one_fast = f32::from_bits(out_fast[0][17]);
+    assert!((one_fast - 0.841_470_96).abs() < 1e-4, "{one_fast}");
 }
 
 /// Equal bits, both zero (the console's legacy multiply gives +0 where PC

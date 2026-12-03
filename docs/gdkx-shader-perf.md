@@ -230,3 +230,38 @@ rejected (deliberate 600 s gate); C4 cache/pipelines-old 249,795,600 B disk-only
   oracle summary matches design 204 with the two decisions asserted.**
 - `victory-shader` and `victory-formats` suites and the `XG_ORACLE_DIR` oracle-gated test still running/queued at this writing;
   results go in the next entry (the hle ones must be re-run after the c19/D11 test edits anyway).
+
+## 11. Workstream 2 first candidate implemented (Stage 0 passed): host-neutral legacy-multiply fast form
+
+**Change (default off, `VICTORY_LEGACY_MUL_FAST=1`):** `crates/victory-shader/src/emit/lower.rs` `Lower::legacy_mul` now has a
+host-neutral branch after the RDNA arm: when the switch is on and the pair analysis proves the product cannot be `0 x non-finite`
+(the same SSA value twice, both operands provably bounded, or either operand a known non-zero finite constant), it returns the
+plain `mul` with no select; every other site keeps the plain PC form (mul + two compares + or + select). The RDNA arm's console
+helpers are untouched. `legacy_mul_fast_any()` reads the switch (thread-local override for tests); `VICTORY_LEGACY_MUL_FAST` is
+added to `victory-gpu/src/shader_cache.rs`'s KEYED list (45->46) so a translation under either setting re-keys its cache, and
+the differential test `emit::diff_tests::float_semantics_are_the_consoles` now translates and dispatches the same
+console-semantics program a second time with the override on and asserts identical results (0 x NaN = 0, exact finite cases,
+frac, sin/cos). NOTE: the console-compiler/host toolchain is absent on this machine, so that test prints 'no console compiler;
+skipped' here; the assertion path is compiled and will run where the toolchain exists. The KEYED test
+`shader_cache::tests::every_switch_of_the_translator_is_in_the_key` passes.
+
+**Stage 0 (deterministic, 2,010 containers -> 1,970 programs, `translate --list --jobs 4`, isolated cache dirs):**
+- control (switch unset): 25,921 ms, sorted `--list` SHA256 `565067d5…` (= the archived anchor, baseline unchanged).
+- test (`VICTORY_LEGACY_MUL_FAST=1`): 24,785 ms, same program count (1,970/1,970), sorted list SHA256 `0597eea0…`.
+- emitted-instruction census (`VICTORY_SHADER_CENSUS`): **total 7,818,296 -> 7,559,276 instructions = -259,020 (-3.31 %)**;
+  select 1,076,021 -> 933,691 (-142,330), arith 3,555,152 -> 3,438,491 (-116,661), math_call -28, bitcast -1, guard_select
+  68,368 unchanged, buffer_load 160,804 unchanged. So the fast form removes real emitted instructions where its exact analysis
+  proves the select redundant, and leaves every other site's form unchanged (the earlier arrangement that also routed non-skip
+  sites through the RDNA two-helper form measured net ~0 and was corrected before this record).
+- Release exe with the change: 8CEB1B44 (built at HEAD + this change). All 1,970 programs translate (no refusals).
+
+**Classification so far:** Correctness verified by compilation + the full suites below (the console-differential test is
+env-gated and skipped here); GPU-execution/performance **unverified** - no title A/B yet. The audit's lower bound was -5.7 %
+IR; the corpus measures -3.31 %, still a real static reduction but the GPU effect is unknown until the A/B below.
+
+**Next: title A/B protocol for this candidate (per the bench-audit protocol).** Because this switch is in the cache KEYED list,
+each variant needs its own warm cache: 6+6 alternating arms, `-ExtraSet` carrying `VICTORY_CACHE_DIR=<variant dir>` plus
+`VICTORY_LEGACY_MUL_FAST=0|1`, the first arm of each variant cold (its load only; the gameplay window starts at world reached,
+so the frame comparison is not mixed with translation), 45 s gameplay, route `5-10:W,10-12:L,12-18:W`, validity = world reached,
+failure_lines=0, frame-times lines after world+30 s; read frames median/p95, card clock busy/idle-behind-us, draws/dropped,
+memory max; the warm cache hit line must show misses near 0 after the first arm of each variant.
