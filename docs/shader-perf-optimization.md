@@ -35,3 +35,35 @@ whole-run summary), validity = world reached, failure_lines=0; removal-class arm
 
 **Classification so far:** Correctness verified (generated-code rewrite exercised + NVIDIA execution equivalence + full suite
 green); Generated-code improvement verified (deterministic Stage 0); GPU execution / in-game FPS: **pending the corrected block**.
+
+## 2. Round 1b (same revision): the A/B method is rebuilt from the task-90 audit before any measurement is trusted
+
+The first corrected attempt still could not answer the question, and the read-only method audit (task-90) found the two reasons
+with source evidence:
+
+- **The translator switch never reached the process.** `VICTORY_LEGACY_MUL_FAST` exported in the parent shell is erased by
+  `victory play`'s leftover clearing (not in the launcher's KEPT list, `play.rs:154-173,175-178`); a switch must go through
+  `--set` (which play applies after clearing), and only then does the shader-cache KEYED fingerprint differ. The old block's
+  "on" arms were therefore the default translator.
+- **A plain repeat of title arms cannot make a fresh cache dir warm.** The shader cache is kill-safe and warm from arm two
+  (each translation is renamed into place, `victory-pipeline/src/cache.rs:120-142`), but the **host-pipeline library**
+  (`host-pipelines.bin`, 119.4 MB) is saved only at graceful exit or by pressure-gated intervals (`library.rs:944-1063`), and the
+  harness force-kills the process: the variant dirs held a 6 KB-0.7 MB library and 1-11 early-pipeline keys instead of
+  119 MB/2,051. The previous reading ("cache hits very low") was a log-cadence artefact: the hits/misses line prints only at
+  power-of-two frames >=256 and is a stale snapshot.
+
+**The audited method now in use:** two persistent variant cache dirs under the one shared `VICTORY_HOME`, seeded only with the
+translation-independent pipeline state (`known-shaders.bin`, `known-pipelines.bin`, `early-pipelines.txt`, `slow-pipelines.txt`;
+never `host-pipelines.bin`, whose entry names include the translated DXIL, nor `static-samplers.txt`); one unmeasured
+`victory play --preload` arm per variant, which runs the child `victory preload` with play's exact KEYED environment and saves
+that variant's library (forced save via `keep_library`, not interval-gated); then unmeasured warm-gate verification arms until a
+strict gate passes: last cache line `hits >= 2000` and `misses = 0`, `pipeline_library_loaded_bytes >= 100 MB`,
+`pipelines_loaded >= 1000`, `pipelines_to_start_early ~ 2051`, **zero new shader-cache files during the arm**, world reached and
+`failure_lines = 0`. Only then 6+6 alternating measured arms with the same gate applied per arm, read with the banded window
+(`perf-stats.ps1`/`arm-compare.ps1`), never run-perf's whole-run median; removal-class arms are invalid and not attributed.
+
+**Harness changes (in `C:\work\victory-test`, lead-owned, not in the repository):** `run-perf.ps1` gained `-Preload`,
+`-CacheDir`, `-WarmGate` and the gate thresholds; the summary now records the cache line (hits/misses), pipeline-library
+loaded/saved bytes, early-list size, made/loaded, card busy/idle, first-frame and layer world markers, the per-arm shader-file
+delta, `warm_gate=PASS|FAIL` and `invalid_reasons`. Two cache dirs were seeded and the two preload arms are running; results land
+in the next entry.
