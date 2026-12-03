@@ -959,3 +959,39 @@ Extend the S2 measurement to >=3 arms/side alternating warm (list present) vs th
 pipeline made/loaded/started_early, prefetch wanted/described/started, memory high-water (DXGI local/shared, commit), failure lines and
 removals. Then decide whether to bound/cap the list (`EARLY_MAX`, the prefetch description and start order) and only after that touch
 the C candidates (the 238 MB stale `pipelines-old`, the 189 MB `known-shaders.bin`) - each with versioned invalidation and a fallback.
+
+## 24. Round 23 (2026-12-03, HEAD 1ce71ce): S2 warm-vs-cold A/B attempted - two arms invalid (known device-removal class) and a harness bug left only one truly warm arm, so the end-to-end benefit is NOT established; mechanism verified, next run must fix the harness
+
+The pre-registered A/B (3 warm arms vs 3 pre-S2/cold arms, alternating, same route/cap/45 s) was run as six arms on the warm home. Two
+problems make it non-decisive:
+- **w2 and w3 ended in the known pre-existing device-removal class** (`0x887A0006`, 'the device was lost before fence value ...'), so
+  they are invalid arms by the protocol (they are also why their frame rows are 45/0 frames). The class is OPEN and window-correlated
+  since before this mission; no attribution to S2 is claimed.
+- **A harness bug**: after each cold arm the script copied the cold-grown (81-line) list over the warm backup, so w2 and w3 started
+  with 81 lines, not the warm list. Only **w1** was truly warm.
+
+Valid, clean arms:
+
+| arm | early list at start | prefetch | world | frames | fps | median | p95 |
+|---|---|---|---|---|---|---|---|
+| s2w1 | 1,674 | described=1,643, started=947 in 1.42 s | +57 s | 213 | 4.77 | 163.9 ms | 556.9 ms |
+| s2c1 | 72 | described=69, started=39 in 1.23 s | +57 s | 365 | 7.87 | 112.1 ms | 340.1 ms |
+| s2c2 | 72 | described=68, started=42 in 1.55 s | +48 s | 108 | 2.63 | 508 ms | 600.5 ms |
+| s2c3 | 72 | described=68, started=42 in 1.22 s | +46 s | 292 | 6.76 | 138 ms | 511.3 ms |
+
+The mechanism is verified again (a warm list makes the run describe/start ~1,600/~950 pipelines at startup vs ~70/~40, and
+`started_early` 3,160 vs 157-175), but **no end-to-end benefit is shown**: the one clean warm arm was not better than the cold arms in
+frames, and its load-to-world was the same 57 s. The cold arms spread 2.63-7.87 fps, which is the regime's variance, so one arm per side
+cannot resolve a smaller effect either.
+
+**Decision: S2 stays implemented (tiny, atomic, no whole-library serialise, mechanism verified) but the end-to-end benefit remains
+UNPROVEN; no further default change is made on this evidence.** A fixed harness is written (`C:\work\victory-test\s2-ab2.ps1`: the warm
+list is only ever updated by a warm arm, the cold arm starts from a fixed 72-line seed, and an arm that hits a device removal does not
+update the warm list) for the next round. If three clean warm vs three clean cold arms still show no benefit, the next change bounds the
+prefetch (EARLY_MAX / at most N described-and-started) or turns the separate list writer off by default, and the C candidates
+(238 MB `pipelines-old`, 189 MB `known-shaders.bin`) get the next slot.
+
+### 24.1 Next action
+
+Run `s2-ab2.ps1` (three clean warm vs three clean cold arms), then decide S2's default and prefetch cap from load-to-world, first-60 s
+frame windows, made/loaded/started_early, prefetch described/started, memory high-water and removal counts; only then move to C.
