@@ -1404,3 +1404,33 @@ dirty records to go up (or clamp from the title's refreshed bytes) before it rea
 then arms (>=6 a side) with `VICTORY_INDIRECT_CLAMP_RING=1` to compare removal counts and the 25/352 figure. If the fix removes the class
 or cuts the dirty-record clamp readings to 0 with no frame regression, it becomes a candidate for default-on (it addresses the mission's
 no-device-loss requirement). Record that the earlier keep-in-flight result stays unproven.
+
+## 36. Round 35 (2026-12-03, HEAD c83ca26): erratum - the round-34 '25 dirty-record clamp readings' are expected behaviour, not staleness evidence; the send-barrier fix arm shows no significant removal change (5 clean + 1 removal in 6 arms)
+
+**Erratum for section 35:** the clamp-source check's own documentation (draw.rs 7018-7035, 7052-7062) says: 'At recording time the coming
+submission's send set is not formed yet: the copy's dirty ranges are what that submission will send, so a record in them is one the send puts
+on the card side before the lists run.' A record in the dirty set is therefore **normal** - the GPU clamp pass runs after the send prelude, so
+it reads the sent bytes. The 25 'records in the copy's dirty set' readings in clamp-3 are **not** evidence of a stale clamp source; the round-34
+sentence calling them 'the first direct evidence for H1's mechanism' is withdrawn. The check's actual purpose is the barrier arm: 352 of
+20,179 clamp recordings read a copy with **no before hash**, i.e. a copy whose card side was just written by a send with no closing
+transition - the D3D12 copy->shader-read visibility hazard (`VICTORY_SEND_BARRIER=1` adds the transition; the earlier pair was contradictory
+and it stayed off).
+
+**Send-barrier A/B** (`VICTORY_SEND_BARRIER=1`, 6 arms, 45 s/120/route, plain release 9500E39E): 5 clean (medians 103.1/114.7/197.1/125.4/
+136.7 ms) and **1 removal** (bar-2, world reached, median 11.1 - invalid). Baseline from rounds 31-33 is 5/15 removals (33 %); 1/6 (17 %) is
+not a significant change (p ~0.6), so the closing transition is **not confirmed** as the fix - consistent with the earlier contradictory pair.
+The keep-in-flight arm (round 34) remains 6/6 clean but unproven, and its window was not the one the removal showed.
+
+**Where the class stands:** the removal is a stall inside an ExecuteIndirect of a host list (round 34 audit), not a page fault, not a
+list/allocator/fence lifetime violation, not the batch-scratch reuse window (0/0 in every arm). The two remaining source-level leads are (a)
+the missing closing transition on sends into copies with no before hash (352/20,179 clamp readings read such a copy; the barrier arm does not
+yet show a removal reduction at this power), and (b) stale bindings / data-derived descriptors (the DRED report's root arguments named
+view-heap slots 9948/9949 and placed descriptor tables rewritten continuously - the catalogued non-record class).
+
+### 36.1 Next action
+
+(1) **Power**: run an interleaved control-vs-barrier block long enough to matter (>=8 a side, same route/cap, read removals plus the clamp
+source line with `VICTORY_CLAMP_RING=1`), and the same for control-vs-keep; only a large, consistent difference justifies a default. (2)
+**Audit (b) read-only**: from the caught DRED reports, trace the view-heap slots 9948/9949 and the placed descriptor tables the failing
+ExecuteIndirect named through the view-heap/descriptor code paths (descriptor/host.rs, resource.rs, host/indirects.rs) to see whether a
+data-derived descriptor can be stale at the moment of the clamp, and propose the smallest guard.
