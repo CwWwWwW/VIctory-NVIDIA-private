@@ -942,6 +942,9 @@ fn save_after_loads() -> bool {
 /// seconds (default 180; 20 as before); the save when the queue runs dry and
 /// the one at exit are as they were.
 pub(crate) fn save_while_busy() {
+    // The two lists first: they are what the next run's prefetch reads, and this path runs after
+    // every make, so a killed run still leaves them (the whole-library save below is minutes apart).
+    save_lists();
     // Not while a load is in the driver: the serialise waits for it and every
     // load after waits behind the serialise. One run's second save held 20.8 s
     // for 26 MB and the title froze 15 s; its first, between loads, took
@@ -1108,7 +1111,9 @@ pub(crate) fn save(now: bool) {
     };
     // Through `used`: a process that asked for none yet (`victory shaders`)
     // must not write the earlier runs' list over with nothing.
-    let used: Vec<String> = used().iter().flatten().cloned().collect();
+    let mut used: Vec<String> = used().iter().flatten().cloned().collect();
+    // Sorted, as the separate list writer writes them: a rewrite of unchanged sets is the same file.
+    used.sort();
     store_waiting(library);
     let library_written = if bytes > 0 { replace_library(&shared, &tmp) } else { Ok(()) };
     if bytes > 0 && library_written.is_ok() {
@@ -1125,7 +1130,8 @@ pub(crate) fn save(now: bool) {
             )
         });
     }
-    let slow: Vec<String> = slow_ones().iter().flatten().map(|(key, ms)| format!("{key} {ms}")).collect();
+    let mut slow: Vec<String> = slow_ones().iter().flatten().map(|(key, ms)| format!("{key} {ms}")).collect();
+    slow.sort();
     let written = library_written
         .and_then(|()| write_atomically(&dir.join(SLOW_FILE), slow.join("\n").as_bytes()))
         .and_then(|()| write_atomically(&dir.join(EARLY_FILE), used.join("\n").as_bytes()));
@@ -1362,6 +1368,25 @@ fn write_atomically(path: &std::path::Path, bytes: &[u8]) -> std::io::Result<()>
 /// How long each title pipeline that took long to make took, in ms (beside
 /// the early list; a key may be there more than once).
 const SLOW_FILE: &str = "slow-pipelines.txt";
+
+/// The early and slow lists' bytes, sorted so a rewrite of unchanged sets is the same file: the
+/// used set is a HashSet, whose iteration order is not stable between processes.
+fn list_payload(early: &HashSet<String>, slow: &std::collections::HashMap<String, u64>) -> (Vec<u8>, Vec<u8>) {
+    let mut early: Vec<&String> = early.iter().collect();
+    early.sort();
+    let early = early.iter().map(|s| s.as_str()).collect::<Vec<_>>().join("\n");
+    let mut slow: Vec<(&String, &u64)> = slow.iter().collect();
+    slow.sort_by(|a, b| a.0.cmp(b.0));
+    let slow = slow.iter().map(|(key, ms)| format!("{key} {ms}")).collect::<Vec<_>>().join("\n");
+    (early.into_bytes(), slow.into_bytes())
+}
+
+/// Writes the two lists at `dir`, each atomically (a reader never sees half a list).
+fn write_lists(dir: &std::path::Path, early: &[u8], slow: &[u8]) -> std::io::Result<()> {
+    write_atomically(&dir.join(SLOW_FILE), slow)?;
+    write_atomically(&dir.join(EARLY_FILE), early)
+}
+
 /// A pipeline that takes this long is one ([`slow`]).
 pub(crate) const SLOW_MS: u64 = 1000;
 static SLOW: Mutex<Option<std::collections::HashMap<String, u64>>> = Mutex::new(None);
@@ -1404,7 +1429,7 @@ pub(crate) fn slow_ms(key: &str) -> u64 {
 pub(crate) fn note_time(key: &str, ms: u64) {
     if ms < SLOW_MS {
         if slow_ones().as_mut().and_then(|s| s.remove(key)).is_some() {
-            USED_CHANGED.store(true, Ordering::Relaxed);
+            lists_changed();
         }
         return;
     }
@@ -1413,7 +1438,7 @@ pub(crate) fn note_time(key: &str, ms: u64) {
     if ms > *known {
         *known = ms;
         // With the next save of the early list.
-        USED_CHANGED.store(true, Ordering::Relaxed);
+        lists_changed();
     }
 }
 
@@ -1453,12 +1478,78 @@ pub(crate) fn early_keys() -> HashSet<String> {
     used().clone().unwrap_or_default()
 }
 
+
+/// Whether a list write is due: the sets changed and at least `secs` passed since the last one
+/// (pure, for the test).
+fn lists_due(changed: bool, since_ms: u64, secs: u64) -> bool {
+    changed && since_ms >= secs.saturating_mul(1000)
+}
+
+/// `VICTORY_LIBRARY_LIST_S`: how often the early and slow lists are written on their own, in
+/// seconds (10; 0 turns the separate writer off, leaving them to the library's save as before).
+/// The lists are tiny and are what the next run's in-run prefetch and `preload --used` read; the
+/// library's own save is throttled to minutes, so before this writer a run's observed pipelines
+/// reached the next run only if the whole (over a gigabyte) library was saved.
+fn list_every_s() -> u64 {
+    static SECS: OnceLock<u64> = OnceLock::new();
+    *SECS.get_or_init(|| std::env::var("VICTORY_LIBRARY_LIST_S").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(10))
+}
+
+/// How many changes of the used/slow sets have been made (`note_used`, `note_time`).
+static LISTS_VERSION: AtomicU64 = AtomicU64::new(0);
+/// The version the lists were last written at.
+static LISTS_SAVED: AtomicU64 = AtomicU64::new(0);
+/// Serializes the separate list writer with itself.
+static LISTS_WRITING: Mutex<()> = Mutex::new(());
+
+/// The used or slow set changed: the write of the lists is due with the next `save_lists`.
+fn lists_changed() {
+    USED_CHANGED.store(true, Ordering::Relaxed);
+    LISTS_VERSION.fetch_add(1, Ordering::Relaxed);
+}
 /// A draw or dispatch requested the title pipeline with `key`.
 pub(crate) fn note_used(key: &str) {
     let mut used = used();
     let set = used.get_or_insert_with(HashSet::new);
     if set.len() < EARLY_MAX && set.insert(key.to_owned()) {
-        USED_CHANGED.store(true, Ordering::Relaxed);
+        lists_changed();
+    }
+}
+
+/// Persists the early and slow lists (not the library) when they changed and their interval passed:
+/// called from the pipeline workers after a make, so a run that is killed - every measure run is -
+/// still leaves the next run what this one used. The library's own save stays as it was; this is a
+/// tiny text write, not the gigabyte serialise. `VICTORY_LIBRARY_LIST_S=0` turns it off.
+pub(crate) fn save_lists() {
+    static LAST: Mutex<Option<std::time::Instant>> = Mutex::new(None);
+    let every = list_every_s();
+    if every == 0 {
+        return;
+    }
+    let Some(dir) = DIR.get() else { return };
+    let version = LISTS_VERSION.load(Ordering::Relaxed);
+    if version == LISTS_SAVED.load(Ordering::Relaxed) {
+        return;
+    }
+    let _writing = LISTS_WRITING.lock().unwrap_or_else(|e| e.into_inner());
+    {
+        let mut last = LAST.lock().unwrap_or_else(|e| e.into_inner());
+        let since = last.map_or(u64::MAX, |t| t.elapsed().as_millis() as u64);
+        if !lists_due(true, since, every) {
+            return;
+        }
+        *last = Some(std::time::Instant::now());
+    }
+    let (early, slow) = {
+        let used = used();
+        let early: HashSet<String> = used.clone().unwrap_or_default();
+        let slow: std::collections::HashMap<String, u64> = slow_ones().clone().unwrap_or_default();
+        list_payload(&early, &slow)
+    };
+    LISTS_SAVED.store(version, Ordering::Relaxed);
+    match write_lists(dir, &early, &slow) {
+        Ok(()) => tracing::debug!(early = early.len(), slow = slow.len(), "pipeline lists saved"),
+        Err(e) => tracing::warn!(error = %e, "pipeline lists not saved"),
     }
 }
 
@@ -1471,6 +1562,27 @@ mod tests {
     fn a_save_buffer_the_host_cannot_give_is_refused() {
         assert!(zeroed(usize::MAX / 2).is_none());
         assert_eq!(zeroed(100).as_deref(), Some(&[0u8; 100][..]));
+    }
+
+    #[test]
+    fn the_pipeline_lists_are_sorted_and_stable() {
+        let mut early = HashSet::new();
+        early.insert("b".to_owned());
+        early.insert("a".to_owned());
+        let mut slow = std::collections::HashMap::new();
+        slow.insert("b".to_owned(), 5u64);
+        slow.insert("a".to_owned(), 9u64);
+        let (early, slow) = list_payload(&early, &slow);
+        assert_eq!(String::from_utf8(early).unwrap(), "a\nb", "the early list is sorted");
+        assert_eq!(String::from_utf8(slow).unwrap(), "a 9\nb 5", "the slow list is sorted with its milliseconds");
+    }
+
+    #[test]
+    fn the_pipeline_lists_are_written_only_after_their_interval_and_a_change() {
+        assert!(!lists_due(false, u64::MAX, 10), "nothing changed: no write");
+        assert!(!lists_due(true, 9_999, 10), "inside the interval: no write");
+        assert!(lists_due(true, 10_000, 10), "the interval passed and the sets changed");
+        assert!(lists_due(true, u64::MAX, 10), "never written yet");
     }
 
     /// Names spread over the shards by their first hex digits; a name that

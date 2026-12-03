@@ -922,3 +922,40 @@ Implement A/F's highest-value safe change - **S2: persist `early-pipelines.txt`/
 sets change** (in `victory-gpu/src/pipeline/library.rs`, ~20-40 lines; no whole-library save needed, so no serialise hitch), then verify:
 unit tests for the debounce/write path, a title run reading `title pipelines to start early pipelines=` and the prefetch
 wanted/described/started figures, and a warm-vs-cold A/B (startup time, PSO made/loaded, first-60 s frame windows, memory high-water).
+
+## 23. Round 22 (2026-12-03, HEAD 61177ae): A/F S2 implemented and first run measured - the used-pipeline list now reaches the next run (72 -> 1,638 lines; 1,609 described / 925 started in 1.43 s at startup)
+
+Mission A-F's highest-value safe change: `victory-gpu/src/pipeline/library.rs` now persists `early-pipelines.txt` and
+`slow-pipelines.txt` **on their own**, on a debounce, instead of only inside the whole-library save (which is throttled to minutes
+and, in the measured runs, never happened: the early list stayed at its launch size of 72 and every run created ~1,300 PSOs again).
+
+Implementation (source-confirmed, default on; `VICTORY_LIBRARY_LIST_S=0` turns the separate writer off):
+- `list_payload(early, slow)` - both lists sorted (the used set is a `HashSet`, whose order is not stable between processes), slow ones
+  with their milliseconds; `write_lists` writes both atomically; `lists_due(changed, since_ms, secs)` is the pure debounce predicate.
+- `lists_changed()` (bumps a version and the existing `USED_CHANGED`) replaces the bare `USED_CHANGED.store` in `note_used`/`note_time`;
+  `save_lists()` writes when the version changed and `VICTORY_LIBRARY_LIST_S` (default 10 s) passed, holding its own lock; called from
+  `save_while_busy()` - which runs after every pipeline made - so a run killed mid-game (every measure run) still leaves the next run
+  what this one used. The whole-library path is unchanged except that its two lists are now sorted too.
+- Tests: `the_pipeline_lists_are_sorted_and_stable`, `the_pipeline_lists_are_written_only_after_their_interval_and_a_change`;
+  `cargo test -p victory-gpu --lib`: **1018 passed / 0 failed / 61 ignored**. Release 2AF5F13C.
+
+**First title measurement (two consecutive runs on the same warm home, 45 s gameplay, cap 120, fixed route, READ_STAT=1):**
+
+| run | early list at start | prefetch | world reached | frames | fps | median | p95 | failures |
+|---|---|---|---|---|---|---|---|---|
+| s2-a | 72 lines | started_early=155 | +60 s | 240 | 5.37 | 181.3 ms | 392.1 ms | 0 |
+| s2-b | **1,638 lines** | **described=1,609, started=925 in 1,426 ms** | **+48 s** | 262 | 5.63 | 147.3 ms | 505.7 ms | 0 |
+
+After s2-a the list was 1,638 lines / 54 KB; after s2-b 1,674 lines (slow-pipelines.txt still 0: no pipeline took >= 1 s). Both runs:
+world reached, failure_lines=0, SEND_UNMAPPED=0. The startup prefetch cost (1.43 s before the world's first frame) is the intended
+pre-execution work; the whole-library save was not needed and did not happen. The frame numbers are one arm per side in the known noisy
+regime (s2-b logged a host-memory-pressure warning), so they are **an observation, not a claimed gain**; p95 was worse in b. The
+mechanism is verified end to end: what a run used is now what the next run pre-starts.
+
+### 23.1 Next action
+
+Extend the S2 measurement to >=3 arms/side alternating warm (list present) vs the pre-S2 baseline (list absent: run once with
+`VICTORY_LIBRARY_LIST_S=0` after restoring a 72-line list) with the same route/cap, and read load-to-world, first-60 s frame windows,
+pipeline made/loaded/started_early, prefetch wanted/described/started, memory high-water (DXGI local/shared, commit), failure lines and
+removals. Then decide whether to bound/cap the list (`EARLY_MAX`, the prefetch description and start order) and only after that touch
+the C candidates (the 238 MB stale `pipelines-old`, the 189 MB `known-shaders.bin`) - each with versioned invalidation and a fallback.
