@@ -1596,3 +1596,37 @@ relay's wait at the end of a frame), and the counters already printed. Establish
 queue depth? our own relay?), whether it can be reduced without breaking pacing/correctness, and the smallest bounded candidate (e.g. one
 fewer frame in flight, or not waiting the prepare thread on the previous present) with its expected frame/latency effect; then implement and
 A/B with frames median/p95 and the present-wait counter as endpoints.
+
+## 42. Round 41 (2026-12-03, HEAD b3bdd3c): the present wait is the async-submit lane's back-pressure gate, and `VICTORY_SUBMIT_FRAMES=2` removes it (0 ms) with a preliminary frame gain - confirmation block needed, plus the latency trade-off
+
+**Audit (task-81, read-only):** 'waited ... at presents' is the title `Present` call blocking in `behind::present` on the lane's Mutex/Condvar
+until the `victory-submit` worker has executed the previous Present job (`behind.rs:43-45, 274-280, 1018-1031`); the bound is `frames_most()`
+= `VICTORY_SUBMIT_FRAMES`, default 1 (`behind.rs:823-829`), confirmed by each arm's startup line 'frames=1'. In the launcher's shipped config
+(`VICTORY_RELAY=2`, no `VICTORY_LATE_WAIT` -> stage 3) the present copy is sent ahead and does no GPU wait; the waiting is the **tail of the
+submit worker's CPU send/prepare backlog** (verified: 651 world-phase 1-s samples from the round-40 logs give median 38.3 ms, p90 180.3, p95
+272.6, p99 645 ms; 4-52 % of each arm's frame median, median 26 %; the worker's per-frame job 81-125 ms, preparing 61-103 ms, card waits
+1-64 ms inside it). Not a flip-queue, pacing, relay-fence or line-room wait (room/drain/forced all 0).
+
+**Candidate P1 (switch only): `VICTORY_SUBMIT_FRAMES=2`** - the present returns with up to two presents in the line, so the title records the
+next frame while the worker finishes the previous present. Lane order (present ordering) is unchanged, bounded at 2 presents, other bounds
+unchanged; cost is at most one extra frame of present depth (a latency trade-off), revertible with one env var.
+
+**6+6 A/B (interleaved, 45 s/120/route; startup frames=1 vs frames=2 confirms the manipulation):** every two-present arm measured **`waited ...
+at presents` = 0 ms on every sample** (median/p90/max 0), the ctrl arms 8-34 ms medians (max 2-14 s load spikes). Valid arms: 6 control, 4
+two-present (sf-two1 world false, sf-two5 removed). Frames: control medians 183.8 / 199.1 / 176.2 / 149.8 / 146.3 / 181.1 (mean 172.7, fps
+5.0-6.8) vs two-present 96.4 / 161.0 / 109.1 / 127.7 (mean 123.6, fps 7.8-10.4) - **4 of 4 valid pairs better, mean median -28 %**; p95 mixed
+(two2 292 much better, others similar); memory unchanged (committed max two 17.5-17.8 GB vs control 16.7-17.7 GB, card-local similar). Two of
+six two-present arms were lost to the known removal class, so the block is not clean enough to change a default.
+
+**Trade-off to record honestly:** one more present in the line means at most one extra frame of latency (~100-170 ms at these frame times).
+The mission names input-to-display latency as an objective, so a default change must be presented as 'frames for one frame of latency', not a
+free win.
+
+### 42.1 Next action
+
+Confirm with a clean 8+8 interleaved block control vs `VICTORY_SUBMIT_FRAMES=2` (same route/cap; DRED both sides; validity world/
+failure_lines; record at-present should be 0 on every test arm, frames median/p95, fps, memory, lane depth). If the frame gain holds in >=6
+valid pairs with p95 not worse beyond the control spread and no new failures, make `VICTORY_SUBMIT_FRAMES=2` a launcher default in the
+SETTINGS list (with the one-frame latency trade-off documented in the commit, handoff and perf-goal) and re-measure at that stage; if it does
+not hold, record the gate as back-pressure of the CPU producer (not a frame lever) and move to the send/copy path the audit names ('copies in
+the card's memory' 47.8-63.2 ms/frame, now the largest measured CPU term) as the next candidate.
