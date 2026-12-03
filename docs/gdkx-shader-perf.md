@@ -265,3 +265,25 @@ each variant needs its own warm cache: 6+6 alternating arms, `-ExtraSet` carryin
 so the frame comparison is not mixed with translation), 45 s gameplay, route `5-10:W,10-12:L,12-18:W`, validity = world reached,
 failure_lines=0, frame-times lines after world+30 s; read frames median/p95, card clock busy/idle-behind-us, draws/dropped,
 memory max; the warm cache hit line must show misses near 0 after the first arm of each variant.
+- Regression: the full `victory-shader` suite is green with the change (**519 passed / 0 failed / 9 ignored**, 483 s) and the
+  `victory-gpu` KEYED test passes; the 6+6 title A/B (per-variant cache dirs) is running and its result lands in §12.
+## 12. Legacy-multiply fast form: A/B attempt result (Performance unverified; switch stays off)
+
+**Attempted:** 6+6 alternating title arms with `VICTORY_LEGACY_MUL_FAST=0|1` and per-variant `VICTORY_CACHE_DIR` dirs, 45 s gameplay,
+120 fps cap, fixed route, debug-free release 8CEB1B44. The block was **stopped after 8 arms** because the cache manipulation did not
+hold: the first arm of each variant was cold (as expected) but later arms still reported very low cache hits (e.g. lg-ctl3 hits 35,
+lg-ctl4 37, lg-on4 1846 hits / 145 misses) and whole-run summary medians of 335-1441 ms with 1.6-3 fps - the cold in-run
+translation cost dominates the summary (which includes load and every stall, and is explicitly not a valid A/B metric per the
+bench audit), while the per-variant cache dir override did not produce a reliably warm state for both variants. Four of the eight
+arms also had `failure_lines=2` (the OPEN device-removal class, window-dependent), so the block cannot support a frame claim.
+
+**What is still established about the candidate (classification):**
+- **Correctness verified:** the project compiles; the full `victory-shader` suite is green with the change (519/0/9, 483 s); the
+  GPU KEYED-switch test passes; the change is exact by construction and by the differential test where the console toolchain exists
+  (this machine lacks it, so that test is skipped here).
+- **Performance unverified:** Stage 0 shows a real static reduction (emitted IR 7,818,296 -> 7,559,276, -259,020 = -3.31 %;
+  select -142,330, arith -116,661) with every program still translating, but **no valid title evidence** of a GPU/frame effect,
+  and 3.31 % IR is well below this harness's <=15-20 % frame MDE (bench audit). The switch defaults off.
+- **Next step if prioritized:** prewarm two full homes (one per variant) with unmeasured runs, verify `hits/misses` shows
+  misses ~0 on every measured arm, then 6+6 banded arms; otherwise record as an opt-in experiment and move on (the mission rule
+  forbids claiming a gain without that evidence).
