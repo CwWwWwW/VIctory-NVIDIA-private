@@ -146,5 +146,33 @@ anchor belongs to the pre-fix build.
 **Classification:** Correctness verified (suite + targeted tests + mask test); the mask/wiring defect is fixed; the pass is
 **live and effective on emitted code** (1,235 programs change at 959). Generated-IR *size* delta and GPU/FPS effect are **not yet
 quantified** — the read-only replay predicts −1.0 % to −2.0 % of emitted IR per sampled program; the deterministic census and
-then a title A/B with the corrected warm protocol follow. Default translation keeps HOIST off (the only default-visible change is
+then a title A/B with the corrected warm protocol follow.
+## 5. Round 3b: HOIST's generated-code size measured on the corpus (deterministic census)
+
+With the wiring fixed, the deterministic Stage-0 companion run (`VICTORY_SHADER_CENSUS=<tsv>`, 2,010-container corpus, fresh
+isolated cache, `--jobs 4`, release `02C71620…`) gives, control (`VICTORY_SHADER_OPT=447`) vs HOIST (`=959`):
+
+| measure | control 447 | HOIST 959 | delta |
+|---|---|---|---|
+| emitted IR (`total` summed over 1,970 programs) | 7,818,108 | 7,519,017 | **-299,091 (-3.83 %)** |
+| blocks | 272,525 | 272,525 | 0 |
+| arith | 3,554,975 | 3,371,825 | -183,150 |
+| select | 1,076,015 | 1,035,500 | -40,515 |
+| bitcast | 894,092 | 861,759 | -32,333 |
+| math_call | 958,352 | 920,881 | -37,471 |
+| cast | 106,591 | 102,082 | -4,509 |
+| guard_select | 68,368 | 67,120 | -1,248 |
+| gep / phi / extract | 7,336 / 323,373 / 415,111 | 6,915 / 322,895 / 414,897 | -421 / -478 / -214 |
+| buffer_load | 160,804 | 160,804 | 0 |
+
+This is the **first implemented optimization on this goal whose emitted-code reduction exceeds the legacy-multiply fast form's**
+(-299,091 / -3.83 % vs -259,020 / -3.31 %) and it is additive with it (different instruction classes: duplicated expressions vs
+redundant fix-up selects). The pass is exact by construction (same op, same SSA operands, pure/non-trapping, operands available
+at the common dominator) and does not change the control path: `DEFAULT` remains 447, so default translation keeps HOIST off;
+what the corpus numbers show is what `VICTORY_SHADER_OPT=959` would buy once/if it is accepted.
+
+Translation CPU cost: the HOIST arm translated the corpus in 61.9 s vs 54.5 s with the same census and jobs (+13.6 %, well
+below the ~35 s cold-translation budget the game already pays once per cache generation); this is a load-time cost, not a frame
+cost. GPU/FPS effect remains unmeasured - a 959-vs-447 title A/B with the corrected warm protocol is the next measurement
+(planned after the legacy-multiply block that was already running). Default translation keeps HOIST off (the only default-visible change is
 the float-division LICM extension, which needs its own measurement before any claim).
