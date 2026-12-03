@@ -1023,8 +1023,10 @@ pub extern "system" fn XGSetHardwareVersion(version: u32) {
     initialize();
     HARDWARE_VERSION.store(version, Ordering::Relaxed);
     // Census for the G4 D12 decision (docs/research/xg-oracle-grid-results.md): the oracle reads
-    // the version per call and selects the 8-pipes/4-packers (4) or 32/8 (5) table, while the layer
-    // stores it but computes one table. This INFO line counts and reports what the title asks for.
+    // the version per call and selects the 8-pipes/4-packers (4) or 32/8 (5) bank table (the layer
+    // computes both bank tables, xg.rs:413), while the texture *metadata* rules are the version 4
+    // ones: version-5 metadata rows are explicitly deferred by the D2 test (xg.rs:3533-3535, task
+    // record docs/gdkx-shader-perf.md). This INFO line counts and reports what the title asks for.
     static CALLS: AtomicU32 = AtomicU32::new(0);
     let call = CALLS.fetch_add(1, Ordering::Relaxed) + 1;
     tracing::info!(version, call, "XGSetHardwareVersion (design 182 census)");
@@ -2979,6 +2981,24 @@ mod tests {
         let mut layout: Box<LayoutOut> = Box::new(unsafe { std::mem::zeroed() });
         let get: extern "system" fn(This, *mut LayoutOut) -> HRESULT = slot(c, 2);
         assert_eq!(get(c, &mut *layout), S_OK, "{case}: layout");
+        if case == "c19" {
+            // DECIDED (design 190/203; task record docs/gdkx-shader-perf.md): the official library
+            // answers a degenerate HTILE layout (total size 0, alignment 16,384) for a colour format
+            // with the depth/stencil bind, and the layer keeps the normal Series layout. Both
+            // signatures are asserted, so a change on either side fails this test and reopens the
+            // decision instead of printing 25 silent mismatch lines.
+            assert_eq!(oracle_number(oracle_field(header, first, "size")), 0, "c19: the official degenerate total size changed");
+            assert_eq!(oracle_number(oracle_field(header, first, "align")), 16_384, "c19: the official degenerate alignment changed");
+            assert!(layout.size > 0, "c19: the layer keeps the normal Series layout (size {})", layout.size);
+            assert!(layout.planes >= 1, "c19: the layer reported no planes");
+            eprintln!(
+                "  DECIDED c19: the official degenerate answer (size 0, align 16384) vs the layer's normal \
+                 layout (size {}, {} planes) - intentional divergence, asserted (design 190/203)",
+                layout.size, layout.planes
+            );
+            assert_eq!(release(c), 0);
+            return (0, case_rows.len(), 0);
+        }
         let mut reported = 0usize;
         layout_out_compare(header, case_rows, &layout, deferred.is_none(), &mut reported);
         assert_eq!(release(c), 0);
@@ -3004,11 +3024,27 @@ mod tests {
             let layer_ok = hr == S_OK;
             if official_ok != layer_ok {
                 if matches!(case, "l28" | "l31") {
-                    eprintln!(
-                        "  MISMATCH {case}: acceptance, the official lays the VAR mode out, the \
-                         layer refuses (D11, deferred by design 190)"
+                    // DECIDED (design 190; task record docs/gdkx-shader-perf.md): the official
+                    // library lays the VAR modes out; the layer refuses them because their address
+                    // arithmetic is unmeasured and no title call was observed. The recorded official
+                    // geometry and the layer's refusal are asserted, so a change on either side
+                    // reopens D11 instead of printing a silent mismatch.
+                    assert!(official_ok, "{case}: D11 expects the official to accept");
+                    assert_eq!(
+                        oracle_number(oracle_field(header, row, "size")),
+                        4_194_304,
+                        "{case}: the recorded VAR size changed"
                     );
-                    reported += 1;
+                    assert_eq!(
+                        oracle_number(oracle_field(header, row, "align")),
+                        131_072,
+                        "{case}: the recorded VAR alignment changed"
+                    );
+                    assert!(!layer_ok, "{case}: the layer now lays this VAR mode out; revisit D11");
+                    eprintln!(
+                        "  DECIDED {case}: the official lays the VAR mode out (size 4194304, align \
+                         131072); the layer refuses by decision (D11: unmodelled address arithmetic)"
+                    );
                     deferred += 1;
                     continue;
                 }
