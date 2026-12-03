@@ -1434,3 +1434,39 @@ source line with `VICTORY_CLAMP_RING=1`), and the same for control-vs-keep; only
 **Audit (b) read-only**: from the caught DRED reports, trace the view-heap slots 9948/9949 and the placed descriptor tables the failing
 ExecuteIndirect named through the view-heap/descriptor code paths (descriptor/host.rs, resource.rs, host/indirects.rs) to see whether a
 data-derived descriptor can be stale at the moment of the clamp, and propose the smallest guard.
+
+## 37. Round 36 (2026-12-03, HEAD fead529): binding audit names the late-mirror H2 lead and a 10-line guard (G1); the 8+8 power block was a quiet window (0 removals in 16 arms), so the barrier remains unconfirmed and fix trials need hot windows
+
+**Audit (task-79, read-only): stale bindings / data-derived descriptors.** The failing execution's root args u5/u6/u7/u8 are heap-slot
+indices the translated shader reads via SM 6.6 ResourceDescriptorHeap (the DXIL for `0452fc2d2e2fc4c3` has 24 `createHandleFromHeap`, index
+from cbuffer data; 0 back edges). Root-constant words are recorded inline at bind and not rewritten after recording; the table s0 entries
+are mirrored into host descriptors at bind. **But the heap-slot descriptors the shader computes are rewritten continuously, with documented
+late-mirror windows: CONSTANT/PLACED records wait in `copied_wait` for a draw/table (COPIED_GRACE=4 frames; tabled up to COPIED_FRAMES=8;
+descriptor.rs:796-800), and the dynamically-picked buffer-view pass runs once per frame per heap with a 'seen a frame late' shortcut
+(draw.rs:3300-3308).** Measured 4.9 s before the removal: 21,644 + 821 view-slot writes/frame, 283 changed heap pages/frame, 16,908.5
+records mirrored, 9,763 waited for a draw, 16.5 submissions sent ahead of the frame. There is no per-list freeze or slot versioning, so **a
+later submission's heap-sync/mirror write can land while an in-flight list's ExecuteIndirect is queued and change the slot the shader
+reads** - the H2 lead. DRED cannot separate H1 from H2 here: the host descriptions of the named slots (17, 9949, 9948) are identical at
+record and removal, but the report prints the host's made record, not the title heap bytes, and no clamp ring was active in that run. A
+second H2 lead: on this NVIDIA host the title view heap is capped to 737,855 mirrored title slots + 262,144 dynamic slots; a data-derived
+index past the mirrored range names a dynamic/null slot, i.e. a wrong-type descriptor (undefined on the GPU).
+
+**Recommended guard (G1, ~10 lines, behind a switch):** (a) in `sync_heaps`, do not defer CONSTANT/PLACED records whose view is a buffer -
+make the host slot now instead of `copied_wait` (keep the deferral for placed textures); (b) in `heap_buffers`, when the frame pass already
+ran and `host.buffer_changes()` is non-empty, run the changed-slot pass again before returning. Correctness impact: none to records/data,
+only earlier host descriptors/stride entries; cost bounded by the 283 changed pages/frame. Deterministic test: extend
+`contiguous_descriptor_copies_replay_pending_and_update_live_slots` (descriptor.rs:3381-3411) to copy a placed-buffer record after the
+frame's heap pass and assert the host slot and SLOT_STRIDES word are made immediately (control today: left for 4 frames).
+
+**8+8 power block (control vs VICTORY_SEND_BARRIER=1, interleaved, 45 s/120/route):** **all 16 arms clean - 0 removals on either side**
+(medians control 122.8-177.5 ms, barrier 72.4-201.1 ms). The recent 5/15 rate (33 %) does not hold in this window (0/16; probability ~0.5 %
+if it did), so the block cannot discriminate the barrier, and the removal rate is **window-dependent**: the two caught removals happened at
+committed 16,478/17,110 MB with the card near its budget, while these arms stayed lighter. Fix trials must be run in a hot window
+(established by a preceding arm sample), not merely in more arms.
+
+### 37.1 Next action
+
+Implement G1 behind `VICTORY_HEAP_SYNC_BUFFERS=1` with the deterministic descriptor test (control = unchanged), then run fix trials in a
+hot window: sample arms until the recent-window removal rate shows (or until the memory profile matches the caught events, >=16 GB
+committed / card near budget), then run interleaved G1-on/off arms in that window and count removals. In parallel add the audit's capture
+instrumentation (slot_story at record and removal + the title record triple + heap-cap line) to distinguish H1 from H2 if a removal occurs.
