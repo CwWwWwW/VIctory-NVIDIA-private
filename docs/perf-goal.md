@@ -1721,3 +1721,35 @@ Split the setup with three more counters (same switch, indices 4-6): `card_dirty
 joins/sorts with sorted-run merging or reuse the already-sorted runs of the copy; keep the declaration order and the twin's bytes identical).
 A/B it 6+6 with `VICTORY_PREP_WHO` as the local endpoint (the setup must fall by the change's budget) and frames median/p95; if the setup falls
 but frames/p95 do not, record the setup as hidden by the lane and stop the card-term line at its floor.
+
+## 46. Round 45 (2026-12-03, HEAD 64b7592 + code): the take's setup is **the declarations** - `declare_pre_state` costs 15.8-29.5 ms/frame (75-95 % of the setup), while `card_dirty` is 0.3-0.8 ms and the hash twin 0.1-1.0 ms; the next candidate is moving/parallelizing the declaration fills
+
+**Code:** `PREP_WHO` grown to 8 counters: [4] `card_dirty` (the copy's changed CPU side), [5] the declaration loop over the declared copies
+(`declare_pre_state`), [6] the hash twin (`card_make_before` loop). Same `VICTORY_PREP_WHO=1` switch, off by default; the printed line now ends
+"of the setup X ms what changed, Y ms the declarations, Z ms the hashes' first bytes". Tests **1021 passed / 0 failed / 62 ignored**; release
+7087DAC0.
+
+**Attribution (3 arms; pw2-3 removed, the other two valid):**
+
+| arm | setup | of which what changed | declarations | hashes' first bytes |
+|---|---|---|---|---|
+| pw2-1 | 19.0 / 18.6 / 16.5 | 0.3 / 0.4 / 0.5 | **17.9 / 17.9 / 15.8** | 0.7 / 0.2 / 0.1 |
+| pw2-2 | 19.4 / 18.2 / 16.8 | 0.6 / 0.5 / 0.8 | **18.6 / 17.5 / 15.9** | 0.2 / 0.2 / 0.1 |
+| pw2-3 (invalid) | 30.6 / 29.6 / 30.4 | 0.4 / 0.3 / 0.4 | 29.5 / 28.1 / 29.4 | 0.5 / 1.0 / 0.6 |
+
+**Finding:** the setup is **entirely the declarations** (75-95 %): `declare_pre_state` -> `ensure_declared` makes the sparse pre-state reference
+for every declared title range - installing the holder (`promote`) and, for each 64 KiB piece the holder does not have, a fill of title memory
+(`copy_mapped`), with the earlier-flight pieces deliberately left alone (design sections 148/150). `card_dirty` and the hash twin are noise. So
+the largest reducible CPU term inside the card part is **15.8-29.5 ms/frame of declaration fills on the submitting thread**, done serially
+before the submission is sent.
+
+### 46.1 Next action
+
+Read-only audit of whether the declaration work can be moved off the critical path safely: which pieces must exist before what (the merge at
+landing reads them as reference; the card's shaders write the ranges after the submission runs), what synchronizes a fill against a merge / a
+landing / another declaration (the `merging` lock, `pending`, the relays' per-range flight counts, the sparse race witness), and whether (a) the
+fills of distinct copies can be spread over the existing helper threads (`wide_each_scoped`/land pools) with the same per-copy order, or (b) the
+whole declaration can be deferred to a helper after the submission is sent but before its flight lands (the window the merge needs the reference
+in). Then implement the smallest safe variant behind a switch with the existing sparse tests plus a deterministic new one, A/B 6+6 reading
+`VICTORY_PREP_WHO` (declarations must fall by the budget) and frames median/p95; if the declarations fall but frames do not, record them as
+lane-hidden and stop the card-term line at its floor.

@@ -5374,7 +5374,7 @@ fn split_send() -> bool {
 /// (the copy's CPU side brought up to date: dirty ranges, declarations, hashes),
 /// [2] `send::take` itself (taking the title's bytes), [3] recording the card's
 /// lists (the sync list and the compare list). Zero cost when off (a flag load).
-static PREP_WHO: [std::sync::atomic::AtomicU64; 4] = [const { std::sync::atomic::AtomicU64::new(0) }; 4];
+static PREP_WHO: [std::sync::atomic::AtomicU64; 8] = [const { std::sync::atomic::AtomicU64::new(0) }; 8];
 
 /// Whether [`PREP_WHO`] is measured (`VICTORY_PREP_WHO=1`; off by default).
 fn prep_who() -> bool {
@@ -8139,10 +8139,14 @@ impl Host {
         // now, filled from title memory for the declared ranges - the sparse 64 KiB pieces, or (the
         // rare refused copy) the lazy dense stock fallback. The send, the merge and the landings
         // then find the copy with its reference.
+        let who_decl = prep_who().then(std::time::Instant::now);
         for (shadow, ranges) in &declared {
             if shadow.title_sends() && !shadow.declare_pre_state(ranges) {
                 fail(format_args!("the pre-state of a copy in the card's memory could not be made at its first declared shader write"));
             }
+        }
+        if let Some(started) = who_decl {
+            PREP_WHO[5].fetch_add(started.elapsed().as_nanos() as u64, std::sync::atomic::Ordering::Relaxed);
         }
         // (Of a copy with a declared range here, that says it.)
         let looked: Vec<crate::picked::Range> =
@@ -8155,8 +8159,12 @@ impl Host {
             None => 0,
         };
         let gathering = crate::timeline::span("copies in the card's memory: what changed");
+        let who_dirty = prep_who().then(std::time::Instant::now);
         let mut dirty = crate::shadow::card_dirty(sent_as);
         gathering.end();
+        if let Some(started) = who_dirty {
+            PREP_WHO[4].fetch_add(started.elapsed().as_nanos() as u64, std::sync::atomic::Ordering::Relaxed);
+        }
         if declared.is_empty() && dirty.is_empty() && looked.is_empty() {
             return None;
         }
@@ -8168,6 +8176,7 @@ impl Host {
         // A copy whose shader writes are declared for the first time gets
         // its bytes from before, whole.
         let mut whole: Vec<Arc<crate::shadow::Shadow>> = Vec::new();
+        let who_twin = prep_who().then(std::time::Instant::now);
         for shadow in declared.iter().map(|d| &d.0).chain(looked.iter().map(|l| &l.0)) {
             if shadow.card_make_before(|size| {
                 let before = self.uav_buffer(crate::shadow::card_hash_bytes(size))?;
@@ -8179,6 +8188,9 @@ impl Host {
                     dirty.push((shadow.clone(), Arc::new(Vec::new())));
                 }
             }
+        }
+        if let Some(started) = who_twin {
+            PREP_WHO[6].fetch_add(started.elapsed().as_nanos() as u64, std::sync::atomic::Ordering::Relaxed);
         }
         if let Some(started) = who_setup {
             PREP_WHO[1].fetch_add(started.elapsed().as_nanos() as u64, std::sync::atomic::Ordering::Relaxed);
@@ -13381,15 +13393,20 @@ fn submit_split_line(frames: f64) {
         ms[15],
     );
     if prep_who() {
-        let [before, setup, take, record] = PREP_WHO.each_ref().map(|n| n.swap(0, Ordering::Relaxed));
+        let [before, setup, take, record, dirty, decl, twin] =
+            [0, 1, 2, 3, 4, 5, 6].map(|i| PREP_WHO[i].swap(0, Ordering::Relaxed));
         let per = |n: u64| n as f64 / 1e6 / frames;
         tracing::info!(
             "the card term's parts per frame (VICTORY_PREP_WHO): {:.1} ms before the card's lists, {:.1} ms setting the take up, \
-             {:.1} ms taking the title's bytes, {:.1} ms recording the card's lists",
+             {:.1} ms taking the title's bytes, {:.1} ms recording the card's lists; of the setup {:.1} ms what changed, {:.1} ms \
+             the declarations, {:.1} ms the hashes' first bytes",
             per(before),
             per(setup),
             per(take),
             per(record),
+            per(dirty),
+            per(decl),
+            per(twin),
         );
     }
     if std::env::var_os("VICTORY_FLUSH_STAT").is_some_and(|v| v == "1") {
