@@ -1656,3 +1656,37 @@ read-only what 'copies in the card's memory' contains (host.rs preparing split),
 what the recorded 'send READ_SITE clustering' note in perf-goal 276-280 already ruled out), then pick the smallest candidate with a measured
 MB/ms budget and A/B it against a control block with frames median/p95 and the preparing split as endpoints. Do not re-test the lane gate or the
 queue lock.
+
+## 44. Round 43 (2026-12-03, HEAD 772941d): preparing-split audit - the card term is 61-71 % the (irreducible) send take plus 18-21 ms of recording; the timeline capture landed on light frames; the card meter shows the title's own GPU work at 23-145 ms/frame vs our card-side copies 0.1-1.3 ms
+
+**Audit (task-82, read-only):** the sampled heavy-second split lines are exactly three 1-s lines in `run-df-ctrl1` (control arm, round-40; fps
+120, route, world reached): totals 95.1 / 111.4 / 107.9 ms with **copies in the card's memory 47.8 / 50.9 / 63.2 ms**, lists' steps 23.5 /
+37.2 / 17.2, heaps' records 16.1 / 13.7 / 14.7, sending 1.4 / 1.6 / 1.6. The card term = `SPLIT[4]` (host.rs:13326/13152): after the snapshots
+to the publish branch. Its parts: **the send take** (`send::take`, host/send.rs:737; the bytes are the title's own writes that must be at the
+card when its lists run - the at-prepare rule) is **61 / 59 / 71 % = 29.2 / 30.1 / 45.2 ms for 18.3 / 21.7 / 19.8 MB** (456-618 runs, 1.39-2.28
+ms/MB = 0.44-0.72 GB/s); the remainder **18.6 / 20.8 / 18.0 ms** is card_dirty + declare + recording of 268-283 hash and 330-332 compare
+passes and 456-618 CopyBufferRegions per frame (release counters do not split it: UNKNOWN, INFERRED recording-dominated at ~31-35 us per
+pass). The take is **irreducible by every recorded route**: at-prepare rule; payload/latency-bound with checked path 0-30 ns/call; fewer calls
+no faster; span batching negative; carded Direct, Mapped class, V1' GPU-side send all recorded negatives. The only open part is the recording
+remainder; a plausible driver is per-piece linear scans (`ensure_declared`'s `earlier.iter().any`, shadow.rs:9132; `SentRuns` re-merge) but
+attribution is UNKNOWN. C1 (recommended, zero risk): three atomics behind an off-by-default switch to attribute card_dirty+declare / sync-list
+record / check-list record; C2 (only if record-bound): sorted-lookup replacement of the per-piece scan (result-identical, ceiling the whole
+18-21 ms/frame, expected frame effect ~0-5 %, below this protocol's MDE). Verdict: preparing is mostly hidden by the lane; reducing the card
+term should move the split and possibly the present/tail, not fps beyond the block's power.
+
+**Timeline capture attempt (diagnostics build 1FAEA5B7, `VICTORY_TIMELINE` at 25/32/40 s, 2-3 frames):** the records landed on light frames
+(0.2-8.6 ms frames, card segments 0.02-0.13 ms) while the same arms' medians were 113.8-227.3 ms - a 2-3 frame trace at a fixed time is too
+likely to miss the heavy state, so timeline is **not** the attribution tool here; the C1 counters are.
+
+**Card meter (plain release 58D25766, `VICTORY_CARD_METER=1`, 2 arms):** the card's time per frame on **the title's own 90-538 lists and our
+present copies is 23.5-144.5 ms/frame**, while **our card-side copies are 0.1-1.3 ms/frame** - the GPU is substantially busy with the title's
+translated work (a large, variable share of the 145.7 / 183.1 ms medians) and our card-side bookkeeping lists are negligible. The frame is
+limited by a mix of title GPU work (~25-145 ms) and the submit CPU path (~60-100 ms); the card-side copies are not worth optimizing.
+
+### 44.1 Next action
+
+Implement C1 (attribution only, off by default) - three nanos counters around card_dirty+declare, the sync-list recording and the compare-list
+recording, printed in the preparing split when `VICTORY_PREP_WHO=1` - then run 2-3 arms on/off; if the recording remainder dominates, C2
+(sorted lookup, result-identical, randomized interval test) with a 6+6 paired A/B reading the split and frames median/p95. Keep the honest
+expectation: the ceiling is 18-21 ms/frame (≈10-14 % of the split) and the protocol's MDE is larger, so this line is only worth continuing if C1
+shows the remainder is one hot bookkeeping term with a clean fix; otherwise record the card term at its floor and stop.
