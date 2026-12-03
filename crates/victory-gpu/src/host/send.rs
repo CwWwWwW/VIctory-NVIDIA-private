@@ -1007,38 +1007,31 @@ pub(super) fn take(host: &Host, dirty: &[(std::sync::Arc<Shadow>, crate::shadow:
             // the dense pre-state side had before S4.2 (its last valid bytes). The skipped bytes and
             // chunks are counted for `host::log_send_unmapped` (design section 155's round-136
             // hypothesis).
-            let kept: Mutex<Vec<Vec<(usize, usize, usize)>>> = Mutex::new(vec![Vec::new(); title_moves.len()]);
+            let kept: Mutex<Vec<Option<Vec<(usize, usize, usize)>>>> = Mutex::new(vec![None; title_moves.len()]);
             let merged = merged_reads();
             // VICTORY_SEND_DIRECT: the copies whose copy-only placement exists are read from title
             // pages by the COPY queue into this submission's memory, the CPU waiting for the copies
             // before it goes on; every other move keeps the checked CPU read below.
             let gpu_kept = send_direct_kept(host, &memory, dirty, &title_moves);
-            let one = |i: usize| {
+            // The moves a span read or the COPY queue carried whole are kept as they are; only the
+            // rest are read here (a served move must not pay a slot allocation: a span take serves
+            // tens of thousands of them).
+            let whole: Vec<bool> = served.iter().zip(&gpu_kept).map(|(&a, &b)| a || b).collect();
+            let pending: Vec<usize> = (0..title_moves.len()).filter(|&i| !whole[i]).collect();
+            let one = |k: usize| {
+                let i = pending[k];
                 let (from, to, len, _) = title_moves[i];
-                if served[i] {
-                    // The span's one checked read carried this move whole: keep it, as a merged read does.
-                    let mut slots = kept.lock().unwrap_or_else(|e| e.into_inner());
-                    slots[i] = vec![(from, to, len)];
-                    return;
-                }
-                if gpu_kept[i] {
-                    // The COPY queue wrote exactly the planned bytes for this move: the run is kept
-                    // whole, as a successful merged read keeps it.
-                    let mut slots = kept.lock().unwrap_or_else(|e| e.into_inner());
-                    slots[i] = vec![(from, to, len)];
-                    return;
-                }
                 // SAFETY: the destination is the submission's own memory at this run's planned offset
                 // (the layout reserved the whole run), and the source is title memory the copy's span
                 // was recorded for. The checked read reports an unmapped source page instead of
                 // reading it as zeros; a failed merged read falls back to the same chunk walk.
                 let runs = read_title_move(from, to, len, merged);
                 let mut slots = kept.lock().unwrap_or_else(|e| e.into_inner());
-                slots[i] = runs;
+                slots[i] = Some(runs);
             };
-            if title_moves.len() > 1 {
-                crate::land::each_under(title_moves.len(), &one);
-            } else {
+            if pending.len() > 1 {
+                crate::land::each_under(pending.len(), &one);
+            } else if pending.len() == 1 {
                 one(0);
             }
             // The plan's runs are the chunks that were read, joined where they are contiguous in the
@@ -1047,8 +1040,12 @@ pub(super) fn take(host: &Host, dirty: &[(std::sync::Arc<Shadow>, crate::shadow:
             // unused), so every kept run keeps the offset it was planned at.
             let mut kept = kept.into_inner().unwrap_or_else(|e| e.into_inner());
             let mut kept_runs: Vec<Vec<(usize, usize, usize)>> = vec![Vec::new(); copies.len()];
-            for (i, runs) in kept.iter_mut().enumerate() {
-                kept_runs[title_moves[i].3].append(runs);
+            for (i, &(from, to, len, copy)) in title_moves.iter().enumerate() {
+                if whole[i] {
+                    kept_runs[copy].push((from, to, len));
+                } else if let Some(runs) = kept[i].as_mut() {
+                    kept_runs[copy].append(runs);
+                }
             }
             for (i, copy) in copies.iter_mut().enumerate() {
                 if !copy.title {

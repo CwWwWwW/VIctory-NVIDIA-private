@@ -1226,3 +1226,35 @@ Run 3 arms a side alternating (off vs on, same route/cap/45 s) with the new span
 counters: spans laid out a frame, spans read whole, runs served, fallbacks (a fallback rate near zero is required). Accept and default it
 only if the take is consistently lower and sent MB/frames show no regression; otherwise revert and turn to the D/E candidates (textures
 2-22 ms, copying back 8.9-19 ms in the split line).
+
+## 31. Round 30 (2026-12-03, HEAD 9e6c5b3): span batching after removing the served-move overhead - calls fall 36-65 % but the send take does not; recorded negative, `VICTORY_SEND_SPANS` stays off
+
+First A/B (round 29) showed the span path paying for every served move as if it were read: the checked branch still walked every
+`title_moves` entry through `each_under`, allocating a per-move slot and locking a mutex even for the tens of thousands a span read had
+already carried. Fixed: the whole/served moves (span or copy-queue) are kept directly in the per-copy kept list, only the genuinely unread
+moves go to `each_under` and the slot vector, and the reconstruction iterates moves with the whole-flag instead of slots.
+
+`cargo test -p victory-gpu --lib`: 1019 passed / 0 failed / 62 ignored; release 0EEFC148. Re-run, 2 arms a side alternating (45 s/120/fixed
+route, READ_STAT=1, all four clean, world reached, failures 0, SEND_UNMAPPED 0):
+
+| arm | send take | send-title calls | sent MB | split | card part | frames | fps | median | p95 | span counters |
+|---|---|---|---|---|---|---|---|---|---|---|
+| off1 | 10.2 ms | 2,708 | 16.3 | 75.0 | 36.8 | 182 | 3.99 | 161.7 | 1,443.9 | - |
+| on1 | **11.0 ms** | 1,733 | 17.5 | 74.9 | 36.8 | 269 | 5.33 | 138.1 | 1,452 | 1,145 spans, 46,012 runs served, 0 fell back |
+| off2 | 10.9 ms | 6,637 | 17.7 | 89.6 | 40.7 | 282 | 5.77 | 106.6 | 3,119.5 | - |
+| on2 | **11.0 ms** | 2,327 | 18.2 | 85.0 | 42.0 | 382 | 7.62 | 145.7 | 595.4 | 2,740 spans, 117,345 runs served, 0 fell back |
+
+**The call reduction is real and large (-36 % and -65 %), the fallback rate is zero, and the frame data is mixed** (on1 better median, on2
+worse), **but the send take itself does not fall** (10.2/10.9 -> 11.0/11.0 ms). That matches round 27's finding: the take is bandwidth/
+latency-bound, and the original path already spreads its many small reads across threads (`each_under`), so fewer, larger reads only trade
+call overhead for the same bytes (and the spans read their gap bytes too). **Decision: recorded negative - `VICTORY_SEND_SPANS` stays off**
+(implementation and counters stay behind the switch, like the other recorded negatives, so a future pass does not redo the work). The send
+take is measured to be at its floor for this architecture: fixed overhead 0-30 ns/call (round 27), fewer calls no faster (this round), and
+the GPU/host-side alternatives were all rejected (Direct, Mapped, V1').
+
+### 31.1 Next action
+
+Turn to the D/E workstream with the frame-line shares still unexamined: in the split line the per-frame `textures` part (2-22 ms) and
+`copying back` part (8.9-19 ms) are the largest remaining CPU-side items after the card part. First a read-only decomposition from saved
+control logs (which textures, how many MB a frame, how much copy-back vs upload, which sites) to establish whether either is a reducible
+on-path cost; only then a candidate and an A/B.
