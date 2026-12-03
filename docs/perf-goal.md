@@ -823,3 +823,44 @@ V1': (1) the copy-queue read-speed micro-measurement of a copy-only placed heap 
 the go/no-go); (2) if viable, prototype `VICTORY_SEND_DIRECT` (copy-only placed source, copy at `card_take` on the COPY queue, wait before the
 submission continues, fallback to the checked CPU read), with the deterministic take-time-bytes test and the 120-180 s A/B; if not viable, record it
 and return to the copy path's own cost (send take / refresh) as the only remaining CPU lever.
+
+## 20. Round 20 (2026-12-03, HEAD ad9ff1e): V1' go/no-go measured on the hardware - the COPY queue reads a placed heap at 14.1 GB/s, so the GPU-side send is GO
+
+The go/no-go input task-75 named (13.7 GB/s was a DIRECT-queue figure) is now measured on this PC, with the exact shape V1'
+would use: 64 MiB of private memory committed whole (the send source's backing), a placed buffer opened over it with
+`place_part`, the buffer used **only** as a `CopyBufferRegion` source (COMMON, never bound to a shader, never transitioned),
+the destination a device-local buffer, and the memory freed at the end.
+
+**Result (`cargo test -p victory-gpu --lib copy_queue_reads_a_placed_heap -- --ignored --nocapture`, RTX 5050 Laptop, b324520+):**
+`placed heap read (64 MB): direct queue 4.79 ms (14.0 GB/s), copy queue 4.77 ms (14.1 GB/s)` - the COPY queue reads the
+placed heap as fast as the DIRECT queue. The test also re-verified the probe's no-pin case on the hardware (the copy-only
+placement was dropped and the title-like memory freed successfully).
+
+**Why this is GO:** a frame's send volume is ~22 MiB in 796-28,747 runs (measured 5.77-23.82 ms of CPU `send::take`); the same
+bytes moved by a GPU copy at ~14 GB/s cost ~1.6 ms of copy-queue time and **no CPU read**. The destination, the send number, the
+merge reference and every downstream invariant stay exactly as today (V1': the copy happens at `card_take`, the CPU waits for
+the copy queue before the submission continues, so the bytes are the at-prepare bytes). The CPU saving is the take cost; the
+GPU cost (~1.6 ms) is mostly hideable behind the card's 65-88 % idle and can be measured in the same A/B.
+
+Harness added: `Rig::new_copy` (a COPY-queue command queue/allocator/list) and `Rig::copy_ms_from` in the in-place probe's test
+rig, plus the ignored hardware test above. `cargo test -p victory-gpu --lib`: 1016 passed / 0 failed / 60 ignored.
+
+### 20.1 Next action
+
+Implement V1' behind `VICTORY_SEND_DIRECT` (default off, off byte-identical):
+1. `inplace::send_source(start,len)`: a copy-only source (heap opened with `place_part`, the placed buffer held in an `Arc`,
+   a charge cap `VICTORY_SEND_DIRECT_MB` default 512) and a registry by title range; `release_send_sources(at,len)` called from
+   `title_memory_release` after `host::release_at_rest()` closes the heaps before the title's memory call, so the 87 path stays
+   bounded as in round 16.
+2. `Shadow`: hold the source lazily (`Mutex<Option<Arc<SendSource>>>`), created on the first send for an openable copy and
+   cleared by the release path; every other copy keeps the checked CPU read as the fallback.
+3. `host::send::take` title branch: when a source exists, record one copy-queue `CopyBufferRegion` per run from the placed
+   buffer (bias + run offset) into the existing `Own.memory` destination, submit on the COPY queue, wait for its fence before
+   the prelude is recorded, and keep the rest of the path (Own::record, card side, compare/fetch/merge) unchanged; count the
+   time and the bytes; `VICTORY_READ_STAT` keeps the read-site attribution.
+4. Deterministic tests: (a) the take-time-bytes test - write title bytes, take, then write different title bytes, run the
+   prelude: the card must receive the take-time bytes (the as-stated late-read shape would fail it); (b) an ignored hardware
+   test that the copy-queue bytes equal the title's; (c) the fallback: a non-openable copy keeps the CPU read.
+5. A/B: off/on, alternating >=3 arms/side, 120-180 s windows, same route/cap: `send::take` ms/MB (CPU read gone for the
+   placed share), split/card part, GPU copy cost, failure_lines, removals, SEND_UNMAPPED; default only if banded medians
+   improve without failures and the GPU addition stays small.

@@ -1797,12 +1797,21 @@ impl Drop for Rig {
 
 impl Rig {
     pub(crate) fn new(device: &ID3D12Device) -> windows::core::Result<Rig> {
+        Rig::of_kind(device, D3D12_COMMAND_LIST_TYPE_DIRECT)
+    }
+
+    /// A rig on the COPY queue (`D3D12_COMMAND_LIST_TYPE_COPY`) of `device`: only copy commands run on
+    /// it, as the VICTORY_SEND_DIRECT question needs the copy engine's read of a placed heap.
+    fn new_copy(device: &ID3D12Device) -> windows::core::Result<Rig> {
+        Rig::of_kind(device, D3D12_COMMAND_LIST_TYPE_COPY)
+    }
+
+    fn of_kind(device: &ID3D12Device, kind: D3D12_COMMAND_LIST_TYPE) -> windows::core::Result<Rig> {
         // SAFETY: plain creation of objects of our own.
         unsafe {
-            let queue: ID3D12CommandQueue =
-                device.CreateCommandQueue(&D3D12_COMMAND_QUEUE_DESC { Type: D3D12_COMMAND_LIST_TYPE_DIRECT, ..Default::default() })?;
-            let allocator: ID3D12CommandAllocator = device.CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT)?;
-            let list: ID3D12GraphicsCommandList = device.CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, &allocator, None)?;
+            let queue: ID3D12CommandQueue = device.CreateCommandQueue(&D3D12_COMMAND_QUEUE_DESC { Type: kind, ..Default::default() })?;
+            let allocator: ID3D12CommandAllocator = device.CreateCommandAllocator(kind)?;
+            let list: ID3D12GraphicsCommandList = device.CreateCommandList(0, kind, &allocator, None)?;
             list.Close()?;
             let fence: ID3D12Fence = device.CreateFence(0, D3D12_FENCE_FLAG_NONE)?;
             let event = CreateEventW(None, false, false, None)?;
@@ -1901,6 +1910,11 @@ impl Rig {
     /// Milliseconds the card takes to copy `bytes` of `from` into its own
     /// memory, the best of three.
     fn copy_ms(&mut self, from: &ID3D12Resource, bytes: u64) -> windows::core::Result<f64> {
+        self.copy_ms_from(from, 0, bytes)
+    }
+
+    /// [`Rig::copy_ms`] from `offset` of `from`: what a placed buffer's `bias` needs.
+    fn copy_ms_from(&mut self, from: &ID3D12Resource, offset: u64, bytes: u64) -> windows::core::Result<f64> {
         let heap = D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_DEFAULT, ..Default::default() };
         let mut to: Option<ID3D12Resource> = None;
         // SAFETY: plain creation.
@@ -1912,7 +1926,7 @@ impl Rig {
         for _ in 0..3 {
             let started = std::time::Instant::now();
             // SAFETY: two live buffers of `bytes` bytes or more.
-            self.run(|list| unsafe { list.CopyBufferRegion(&to, 0, from, 0, bytes) })?;
+            self.run(|list| unsafe { list.CopyBufferRegion(&to, 0, from, offset, bytes) })?;
             best = best.min(started.elapsed().as_secs_f64() * 1000.0);
         }
         Ok(best)
@@ -2676,6 +2690,68 @@ pub(crate) mod tests {
         }
     }
 
+    /// The V1' go/no-go measurement (docs/perf-goal.md sections 18.2 and 19.1): how fast the COPY
+    /// queue reads a copy-only placed heap over title memory, against the DIRECT queue. Both copy the
+    /// same placed buffer into a device-local destination; the source stays COMMON, is never bound to a
+    /// shader and is never transitioned out of COMMON (the probe's no-pin case), and the memory is
+    /// released at the end - so this also re-tests the copy-only pin rule on the hardware. Run:
+    /// `cargo test -p victory-gpu --lib copy_queue_reads_a_placed_heap -- --ignored --nocapture`
+    #[test]
+    #[ignore = "measures the copy-queue read of a placed heap on the hardware"]
+    fn copy_queue_reads_a_placed_heap() {
+        use windows_sys::Win32::System::Memory as mem;
+        let Some(host) = crate::host::host() else { return };
+        let device = &host.device;
+        const SIZE: u64 = 64 << 20;
+        // SAFETY: an allocation of the test's own; the heap, the rigs and the destination are live
+        // until they are dropped at the end.
+        unsafe {
+            let base = mem::VirtualAlloc(
+                std::ptr::null(),
+                SIZE as usize,
+                mem::MEM_RESERVE | mem::MEM_COMMIT | MEM_WRITE_WATCH,
+                mem::PAGE_READWRITE,
+            )
+            .cast::<u8>();
+            assert!(!base.is_null(), "a 64 MiB allocation");
+            fill(base, SIZE as usize, 11);
+            let start = base as u64;
+            let placed = match place_part(device, start, SIZE) {
+                Ok(placed) => placed,
+                Err(e) => {
+                    eprintln!("not placed: {e:?}");
+                    mem::VirtualFree(base.cast(), 0, mem::MEM_RELEASE);
+                    return;
+                }
+            };
+            let mut direct = Rig::new(device).expect("a direct rig");
+            let mut copy = Rig::new_copy(device).expect("a copy rig");
+            let d = direct.copy_ms_from(&placed.buffer, placed.bias, SIZE).expect("the direct queue reads it");
+            let c = copy.copy_ms_from(&placed.buffer, placed.bias, SIZE).expect("the copy queue reads it");
+            let mb = SIZE as f64 / 1e6;
+            eprintln!(
+                "placed heap read ({} MB): direct queue {:.2} ms ({:.1} GB/s), copy queue {:.2} ms ({:.1} GB/s)",
+                SIZE >> 20,
+                d,
+                mb / d,
+                c,
+                mb / c
+            );
+            assert!(d.is_finite() && c.is_finite());
+            drop(placed);
+            drop(direct);
+            drop(copy);
+            let gone = (0..500).any(|_| {
+                if mem::VirtualFree(base.cast(), 0, mem::MEM_RELEASE) != 0 {
+                    true
+                } else {
+                    std::thread::sleep(std::time::Duration::from_millis(1));
+                    false
+                }
+            });
+            assert!(gone, "copy-only placed memory frees: {}", std::io::Error::last_os_error());
+        }
+    }
     /// Stage 1's own call on the software adapter: a title buffer that
     /// begins and ends off the 64 KiB lines is placed over its pages, the
     /// GPU reads the buffer's bytes at the offset the views use, and its
