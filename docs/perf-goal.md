@@ -1753,3 +1753,35 @@ whole declaration can be deferred to a helper after the submission is sent but b
 in). Then implement the smallest safe variant behind a switch with the existing sparse tests plus a deterministic new one, A/B 6+6 reading
 `VICTORY_PREP_WHO` (declarations must fall by the budget) and frames median/p95; if the declarations fall but frames do not, record them as
 lane-hidden and stop the card-term line at its floor.
+
+## 47. Round 46 (2026-12-03, HEAD bfe854a): P1 (parallel declaration fills) measured ineffective - declarations -2 %, frames noise - code reverted, card term at its floor; next candidate: a census of repeated fixed computations for table/memoization (owner's direction)
+
+**P1 as audited (task-83):** serial promotion pre-pass (`has_no_pre_state` + `promote`, so a refused holder's shared-buffer fallback stays
+single-threaded) then the declared-copy fills spread with `crate::shadow::wide_each_scoped(len, 1, ..)` (one job per copy, so a copy is never
+filled twice at once) behind `VICTORY_PREP_DECL_PARALLEL=1`, off by default. Tests **1021 passed / 0 failed / 62 ignored**; release 65DD2BAB.
+
+**6+6 interleaved A/B (45 s/120/route, both sides `VICTORY_PREP_WHO=1`):** invalid dp-on2, dp-on7, dp-on9 (removals/world), dp-off10; valid 5
+control / 3 parallel. Declarations ms medians: control 18.7 / 17.4 / 19.0 / 17.9 / 17.6 (mean 18.1) vs parallel 15.8 / 20.1 / 17.4 (mean 17.8) -
+**-2 %, no reduction**. Frames: control mean median 127.8 ms vs parallel 131.6 - noise. Per the audit's stop rule (<15 % declaration delta =
+ineffective) **P1 is rejected and the code reverted** (the `PREP_WHO` instrumentation stays; plain release rebuilt 1D02C668, tree clean).
+Likely reasons: the frame's declared copies are few (only 1,195 promotions in a whole run), each copy's fill is small, and the sparse piece
+arena is reached through a global mutex - the work does not spread. **The card-term line is closed at its floor** (take irreducible, setup's
+declarations unparallelizable at this shape); P2 (defer the declarations behind the landing) is not worth its risk: the landing thread's slack
+is 25.1 ms/frame vs 21.8-26.5 ms/frame of declarations, and that thread is not the frame limiter.
+
+**Owner's direction now followed: table the repeated, fixed computations.** Existing tables first (source-confirmed): shader translations on
+disk (`cache/shaders`, 29 k files), the pipeline library (113.6 MB) and `known-shaders.bin`/`known-pipelines.bin`; the early/slow pipeline
+lists (`early-pipelines.txt`, `slow-pipelines.txt`); on the hot path: the descriptor mirror's quick record cache, the heap's stride table and
+`heap_buffer_pass` per-slot range cache, the per-thread indirect command-signature cache (`host_signature`), the buffer range caches, and the
+same-key coalescing in `card_dirty`/`ranges_held_before`. What is *not* tabled: the per-call translation work (list calls, state setting, root
+constants, binds), format/layout decodes, and the per-piece math (`pieces_of`/`piece_at`) - recomputed every frame even when inputs repeat.
+
+### 47.1 Next action
+
+Census first (no behaviour change): instrument the per-frame calls that could be tabled and count exact-input repeats and their cost - (a)
+list-call translation (same call shape + same arguments), (b) root-signature/PSO/binding lookups, (c) format/layout/element decodes, (d)
+`pieces_of`/`piece_at` and `ranges_held_before` (`VICTORY_PREP_WHO`-style counters or a `VICTORY_TABLE_CENSUS=1` switch) - and read the hit rate
+and ms on 2-3 arms. Then implement the smallest table with a high hit rate and a bounded cache (key = the call's identity, value = its
+translation/record; invalidated by the resource/version inputs that can change: sizes, formats, heap slots, descriptor generations), with a
+randomized hit/miss test and a 6+6 A/B reading the census hit ms and frames median/p95. If no computation repeats enough to pay for its lookup,
+record that and stop; this is the last measured direction that can plausibly move CPU work off the frame.
