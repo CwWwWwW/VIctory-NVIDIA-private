@@ -995,3 +995,40 @@ prefetch (EARLY_MAX / at most N described-and-started) or turns the separate lis
 
 Run `s2-ab2.ps1` (three clean warm vs three clean cold arms), then decide S2's default and prefetch cap from load-to-world, first-60 s
 frame windows, made/loaded/started_early, prefetch described/started, memory high-water and removal counts; only then move to C.
+
+## 25. Round 24 (2026-12-03, HEAD ae7ca95): S2 warm-vs-cold 3v3 (fixed harness) - warm-list runs are faster, load-to-world equal, memory high-water equal; evidence supportive, attribution confound recorded
+
+The fixed harness (`C:\work\victory-test\s2-ab2.ps1`: warm list only ever updated by a warm arm, cold arms start from a fixed
+72-line seed, removal arms do not update the list) was run after one pre-warm arm regenerated the list to 1,718 lines. Six arms,
+45 s gameplay, cap 120, same route, alternating warm/cold:
+
+| arm | early list | prefetch (started) | preload call | world | frames | fps | median | p95 | local max | failures |
+|---|---|---|---|---|---|---|---|---|---|---|
+| s2xw1 | 1,718 | 1,003 | 14 ms | +50 s | 43 | 6.68 (summary 8.8) | 113.1 ms | 321.6 ms | 6,528/7,142 MB | 2 (removal, invalid) |
+| s2xc1 | 72 | 42 | 1,256 ms | +48 s | 205 | 4.39 (4.3) | 229.9 ms | 770.3 ms | 6,650 MB | 0 |
+| s2xw2 | 1,718 | 1,003 | 15 ms | +53 s | 189 | 4.43 (6.5) | 154.6 ms | 1,953.2 ms | 6,710 MB | 0 |
+| s2xc2 | 72 | 42 | 1,421 ms | +49 s | 135 | 3.17 (4.5) | 223.4 ms | 747.4 ms | 6,615 MB | 0 |
+| s2xw3 | 1,854 | 1,103 | 17 ms | +48 s | 263 | 6.36 (8.6) | 116.9 ms | 435.2 ms | 6,771 MB | 0 |
+| s2xc3 | 72 | 43 | 1,343 ms | +48 s | 215 | 4.61 (4.9) | 203.7 ms | 389.0 ms | 6,633 MB | 0 |
+
+(fps in parentheses are the whole-run summary figures; medians/p95 are the summary's frame-time figures; `local max` is the highest
+`memory now:` card-local use, every arm under the same 7,142 MB budget.)
+
+**What the evidence supports:** valid warm arms (w2, w3) had ~45 % and ~43 % lower median frame time than the cold arms, 1.6-1.9x
+the fps, the same load-to-world (48-53 s vs 48-49 s), no memory high-water increase (card-local max equal, shared max equal), and the
+preload call itself took 14-17 ms with the warm list against 1.2-1.4 s with the cold one (the small list is described and started
+synchronously; the big one is started across the workers). w1 is invalid by the known pre-existing device-removal class (0x887A0006) -
+not attributed to S2 - and is the only warm arm with a failure line.
+
+**What it does not establish:** the S2 change and the warm *list* are confounded with the pipeline/driver cache state, with arm order
+and with the regime's own 2.6-7.9 fps spread. The apparent size (~1.5-1.9x fps) is larger than an eager-PSO-creation effect should be,
+so the honest status is **supportive, not conclusive**. S2 stays implemented and default on (no new correctness or memory risk was
+observed), and the next measurement isolates the prefetch itself: the same 1,700-line list with `VICTORY_PIPELINE_PREFETCH=0` vs on,
+3+ arms per side, plus the memory high-water and removal fields.
+
+### 25.1 Next action
+
+Run the prefetch-isolation A/B (warm list held constant; arms alternate `VICTORY_PIPELINE_PREFETCH` unset vs `=0`) and read
+load-to-world, first-60 s frame windows, made/loaded/started_early, card-local and shared high-water, removals. If the prefetch arm is
+again faster, S2's default-on is recorded as supported; if not, the separate list writer and/or prefetch get bounded (EARLY_MAX /
+prefetch N) and the C candidates (238 MB `pipelines-old`, 189 MB `known-shaders.bin`) move up.
