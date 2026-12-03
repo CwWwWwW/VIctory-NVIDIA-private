@@ -1292,3 +1292,43 @@ frame line, the texture pass ms and its lock waits, textures evicted/re-made, fr
 high-water. If removals cluster on the eviction arms, stop and record it as a stability defect to investigate with DRED before any default;
 if it is clean and reduces the room waits without a frame regression, add `VICTORY_SLOT_EVICT=1` to the launcher defaults and re-measure;
 otherwise record and move to the texture-queue lock contention (C) with a read-only audit first.
+
+## 33. Round 32 (2026-12-03, HEAD 3c8948b): erratum - slot eviction was already ON by the launcher's defaults; the proper default-vs-off A/B shows it evicts almost nothing, so no default change; the device-removal class cost 2 of 6 arms
+
+**Erratum for section 32:** the line `textures let go with their slots under pressure (VICTORY_SLOT_EVICT), since the start: 0 ...` was read
+there as "eviction is off". It is not: `apps/victory/src/play.rs:136` has `("VICTORY_SLOT_EVICT", "1")` in the launcher's SETTINGS, so every
+harness run has it **on**; the crate's own switch default (off) only applies to a bare `victory` invocation. The round-31 A/B ("off" vs
+"on") therefore compared two identical configurations; the two on-arm device removals were the known random class, and the "2/2
+association" suspicion is withdrawn. What section 32 called "eviction not running" is better stated as: eviction is enabled but let go of
+nothing in the measured windows.
+
+Proper A/B this round: arms alternate `VICTORY_SLOT_EVICT=0` (off) vs the launcher default (on), 3 each, 45 s/120/fixed route. Valid arms
+(2 of 6 lost to the known device-removal class: se3-off1 and se3-on3, both `0x887A0006`, one before the world):
+
+| arm | eviction | median | p95 | fps | held-back-for-room (med) | eviction line |
+|---|---|---|---|---|---|---|
+| se3-off2 | off | 117.8 ms | 701.8 | 8.5 | 339 | none |
+| se3-off3 | off | 150.2 ms | 437.7 | 6.7 | 791 | none |
+| se3-on1 | on | 145.4 ms | 1,199.7 | 6.9 | 601 | none |
+| se3-on2 | on | 172.1 ms | 346.9 | 5.8 | 184 | **1 texture / 2.8 MB let go, 3 slots back** |
+| se3-on3 | on (invalid) | - | - | - | 103 | - |
+| se3-off1 | off (invalid) | - | - | - | 118 | - |
+
+**Findings:** with the launcher default on, eviction let go **one texture in the whole measured window** (2.8 MB) - it engages only above 85 %
+of the budget and protects slots shown recently, and the runs sat at 92-96 % with 400+ slots/frame held for room, so either the policy's
+protection excludes almost everything or the used figure the policy sees differs from the `memory now:` budget figure; that is a source
+question for the next investigation. Holding everything else, **eviction on showed no frame benefit** (medians 145.4/172.1 vs 117.8/150.2;
+p95 mixed) and only a small reduction in held-back-for-room (184/601 vs 339/791). **No default change** (the launcher already has it on;
+it neither helps nor hurts measurably here).
+
+Also recorded: the known device-removal class (`0x887A0006`) invalidated **2 of 6 arms** this round (and 2 of 4 in round 31's identical-arm
+run) - it is now the largest cost to measurement throughput, and its stability requirement is part of the mission.
+
+### 33.1 Next action
+
+Make the removal class the next investigation, because it invalidates the A/B evidence for everything else: build the diagnostics profile
+(`cargo build --profile diag -p victory --features diagnostics`), run the same 45 s arms with `VICTORY_D3D12_DEBUG=1`/DRED on, and read the
+device-removed breadcrumbs (`0x887A0006`, the last command, the last fence); record the failing command and the feature state at the removal
+time (slot count/eviction pass, texture pass, send spans/copy queue, relay landings). Only then decide whether it is a runner bug (fixable in
+the layer) or the pre-existing driver/engine interaction. If the removal is not attributable in a reasonable number of arms, record that and
+continue with the strongest remaining performance evidence.
