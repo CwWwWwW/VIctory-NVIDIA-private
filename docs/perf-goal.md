@@ -1564,3 +1564,35 @@ on both sides for validity), reading the per-site lock line (total/WRITE wait, p
 consistently with frames no worse, make `VICTORY_DUE_INDEX=1` a **launcher default** (it is an existing, source-documented, result-identical
 index over the same queue with a parity test `due_buckets_matches_flat_texture_queue`) and re-measure at the same stage. Size D1b (copy-out of
 the DUE scan) only if the index's residual wait is still the largest term.
+
+## 41. Round 40 (2026-12-03, HEAD b10b87d): DUE_INDEX confirmation - the queue-lock waits fall 34-77 % consistently, but frames do not improve (slightly worse in both blocks), so the index stays off by default and the queue lock is not a frame-rate lever; the next on-path candidate is the title's present waits (23-83 ms/frame typical)
+
+**Block A (8+8, interleaved, 45 s/120/route, DRED both sides):** valid arms 6 control / 5 due. Control lock waits 559 / 580 / 1,133 / 1,906 /
+1,920 / 2,095 ms per 5 s (mean 1,366; WRITE mean 1,143; the pass's own queue wait 54-395, mean 225). Due-index arms 302 / 379 / 392 / 316 /
+209 (mean 320, **-77 %**; WRITE mean 296, **-74 %**; the pass's own wait 13-55, mean 27, **-88 %**). Every due arm was below every control
+arm. Frames: control medians 120.7 / 114.1 / 118.7 / 115.5 / 120.7 / 223.9 (mean 135.6) vs due 214.5 / 131.0 / 119.4 / 143.9 / 178.1 (mean
+157.4) - **no frame benefit, direction slightly worse**.
+
+**Block B (6+6, no DRED, all 12 valid; frames-focused):** waits control 507 / 1,033 / 866 / 395 / 888 / 583 (mean 712) vs due 376 / 285 / 536
+/ 678 / 568 / 395 (mean 473, **-34 %**; 5 of 6 pairs lower); pass's own wait 46-133 (mean 89) vs 22-79 (mean 49, **-45 %**). Frames: control
+medians 186.6 / 156.8 / 134.8 / 206.8 / 119.7 / 194.7 (mean 166.6, fps 4.8-8.4) vs due 213.1 / 213.4 / 168.9 / 165.4 / 146.6 / 137.9 (mean
+174.2) - **+4.6 % mean, mixed (3 worse, 2 better)**: no end-to-end benefit.
+
+**Decision:** `VICTORY_DUE_INDEX=1` reduces a real CPU-side synchronization cost (the texture-queue lock waits, 34-77 % across two blocks, the
+pass's own wait 45-88 %) but **does not improve frames and is slightly worse in both blocks** - consistent with the earlier caveat that the
+queue's waits are not shown to delay the submitting thread. Per the mission's rule a lower local counter is not a win: the index **stays off by
+default**, recorded as a measured semantic-neutral CPU-contention improvement with no gameplay benefit, and D1b/D2 (further queue-lock work)
+are **not** worth doing for frame rate. This closes the queue-lock line.
+
+**Where the on-path time actually is:** in these same logs the title's threads wait **23-83 ms per frame at presents** (spikes 262-771 ms),
+with 0.0 ms waiting for room in the line - the present/pacing path, not the texture queue, is the largest title-thread exposure in the frame.
+That is the next candidate.
+
+### 41.1 Next action
+
+Audit the present path read-only before touching code: `queue/behind.rs` (the line that prints 'threads of the title waited ... at presents'),
+the present/swap-chain path (frame pacing, `VICTORY_FRAME_INTERVAL_US`, buffering depth, `VICTORY_SUBMIT_FRAMES`, max frames in flight, the
+relay's wait at the end of a frame), and the counters already printed. Establish what the 23-83 ms/frame waits for (GPU completion? flip
+queue depth? our own relay?), whether it can be reduced without breaking pacing/correctness, and the smallest bounded candidate (e.g. one
+fewer frame in flight, or not waiting the prepare thread on the previous present) with its expected frame/latency effect; then implement and
+A/B with frames median/p95 and the present-wait counter as endpoints.
