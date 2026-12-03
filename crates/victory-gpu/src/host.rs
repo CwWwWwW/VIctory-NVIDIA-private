@@ -5366,6 +5366,41 @@ fn split_send() -> bool {
         && host_made().is_some_and(|host| host.relay_copying().is_some())
 }
 
+/// `VICTORY_PREP_WHO=1` (off by default): the parts of the submitting thread's
+/// card term ([`Host::card_before`]'s region, `SPLIT[4]`) measured apart, so the
+/// remainder the release split cannot name (recording the card's lists) can be
+/// sized before any change is made to it. Nanoseconds since the last line:
+/// [0] before the card's lists (settle, picked, declared), [1] the take's setup
+/// (the copy's CPU side brought up to date: dirty ranges, declarations, hashes),
+/// [2] `send::take` itself (taking the title's bytes), [3] recording the card's
+/// lists (the sync list and the compare list). Zero cost when off (a flag load).
+static PREP_WHO: [std::sync::atomic::AtomicU64; 4] = [const { std::sync::atomic::AtomicU64::new(0) }; 4];
+
+/// Whether [`PREP_WHO`] is measured (`VICTORY_PREP_WHO=1`; off by default).
+fn prep_who() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_PREP_WHO").is_some_and(|v| v == "1"))
+}
+
+/// A timer that adds its elapsed time to [`PREP_WHO`] `index` when dropped,
+/// made only when [`prep_who`] is on (so every return path of a function
+/// counts without a timer at each of them).
+struct WhoTimer(Option<(usize, std::time::Instant)>);
+
+impl WhoTimer {
+    fn new(index: usize) -> Self {
+        Self(prep_who().then(|| (index, std::time::Instant::now())))
+    }
+}
+
+impl Drop for WhoTimer {
+    fn drop(&mut self) {
+        if let Some((index, started)) = self.0 {
+            PREP_WHO[index].fetch_add(started.elapsed().as_nanos() as u64, std::sync::atomic::Ordering::Relaxed);
+        }
+    }
+}
+
 /// What [`Host::submit`] took for copies in the card's memory, for
 /// [`Host::card_record`].
 struct CardTake {
@@ -8093,6 +8128,7 @@ impl Host {
     /// declared for the first time get the buffers of their hashes.
     fn card_take(&self, declared: &[Declared], picked: &crate::picked::Ranges, order: Option<&mut u64>) -> Option<CardTake> {
         use std::sync::Arc;
+        let who_setup = prep_who().then(std::time::Instant::now);
         if !crate::shadow::cards() {
             return None;
         }
@@ -8144,10 +8180,17 @@ impl Host {
                 }
             }
         }
+        if let Some(started) = who_setup {
+            PREP_WHO[1].fetch_add(started.elapsed().as_nanos() as u64, std::sync::atomic::Ordering::Relaxed);
+        }
         // The bytes as they are now, whatever later submissions put there.
         let taking = crate::timeline::span("copies in the card's memory: taken");
+        let who_take = prep_who().then(std::time::Instant::now);
         let own = if send::own() { send::take(self, &dirty) } else { None };
         taking.end();
+        if let Some(started) = who_take {
+            PREP_WHO[2].fetch_add(started.elapsed().as_nanos() as u64, std::sync::atomic::Ordering::Relaxed);
+        }
         Some(CardTake {
             declared,
             looked,
@@ -8162,6 +8205,7 @@ impl Host {
     /// taken goes to the queue (`order`, if held, is let go once it is
     /// there), and the compare of the declared ranges is recorded.
     fn card_record(&self, take: CardTake, order: Option<std::sync::MutexGuard<'_, u64>>, flown: bool) -> Option<CardPlan> {
+        let _who = WhoTimer::new(3);
         use std::sync::Arc;
         let CardTake {
             declared,
@@ -10303,6 +10347,7 @@ impl Host {
         // Copies in the card's memory: what changed on their CPU side goes
         // up ahead of the lists, and a compare of what the shaders may
         // write follows them in the same submission.
+        let who_before = prep_who().then(std::time::Instant::now);
         let flown = late && relay();
         // (Published: the thread that sends it waits, for the flights it sent.)
         if flown && !publish && self.card_results_low() {
@@ -10318,6 +10363,9 @@ impl Host {
             shadow.writing(*at, *len);
         }
         let declared = batch.take_declared();
+        if let Some(started) = who_before {
+            PREP_WHO[0].fetch_add(started.elapsed().as_nanos() as u64, std::sync::atomic::Ordering::Relaxed);
+        }
         // Published: what goes up is taken here, before the next
         // submission's steps and refreshes write the CPU sides ([`send`]);
         // the list that sends it is recorded by the thread that sends.
@@ -13332,6 +13380,18 @@ fn submit_split_line(frames: f64) {
         ms[14],
         ms[15],
     );
+    if prep_who() {
+        let [before, setup, take, record] = PREP_WHO.each_ref().map(|n| n.swap(0, Ordering::Relaxed));
+        let per = |n: u64| n as f64 / 1e6 / frames;
+        tracing::info!(
+            "the card term's parts per frame (VICTORY_PREP_WHO): {:.1} ms before the card's lists, {:.1} ms setting the take up, \
+             {:.1} ms taking the title's bytes, {:.1} ms recording the card's lists",
+            per(before),
+            per(setup),
+            per(take),
+            per(record),
+        );
+    }
     if std::env::var_os("VICTORY_FLUSH_STAT").is_some_and(|v| v == "1") {
         let p: Vec<f64> = FLUSH_PARTS.iter().map(|n| n.swap(0, Ordering::Relaxed) as f64 / 1e6 / frames).collect();
         tracing::info!(

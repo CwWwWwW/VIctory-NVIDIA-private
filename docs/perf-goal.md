@@ -1690,3 +1690,34 @@ recording, printed in the preparing split when `VICTORY_PREP_WHO=1` - then run 2
 (sorted lookup, result-identical, randomized interval test) with a 6+6 paired A/B reading the split and frames median/p95. Keep the honest
 expectation: the ceiling is 18-21 ms/frame (≈10-14 % of the split) and the protocol's MDE is larger, so this line is only worth continuing if C1
 shows the remainder is one hot bookkeeping term with a clean fix; otherwise record the card term at its floor and stop.
+
+## 45. Round 44 (2026-12-03, HEAD 772941d + code): C1 attribution built (`VICTORY_PREP_WHO=1`, off by default) - in the card term the take's **setup is 16-23 ms/frame**, the take itself 11-33 ms, and the recording only 2.7-9.5 ms; the audit's '18-21 ms recording remainder' is corrected
+
+**Code:** `PREP_WHO` (4 nanos counters) + `prep_who()` (`VICTORY_PREP_WHO=1`) + `WhoTimer` in host.rs. Segments: [0] before the card's
+lists (settle/picked/declared; measured 0.0), [1] the take's setup (inside `card_take` up to `send::take`: the copy's CPU side - dirty ranges,
+declarations, hash twin), [2] `send::take` itself, [3] `card_record` (the sync list and the compare list, all return paths via the guard).
+Printed as its own per-frame line only when the switch is on; off is a flag load. Tests **1021 passed / 0 failed / 62 ignored**; release
+C8BDF5E7.
+
+**Attribution (3 on arms, 2 off; pw-on2 and pw-off1 lost to the known removal class, others valid):** card term 44.3 / 54.8 / 62.9 ms/frame,
+and its parts (last three lines of each arm):
+
+| arm | before the lists | setting the take up | taking the bytes | recording the lists | card term |
+|---|---|---|---|---|---|
+| pw-on1 | 0.0 | 17.8 / 17.1 / 16.4 | 29.3 / 24.0 / 19.3 | 7.1 / 6.7 / 8.6 | 44.3 |
+| pw-on2 | 0.0 | 21.6 / 18.9 / 18.7 | 21.4 / 26.7 / 26.4 | 7.9 / 9.3 / 9.5 | 54.8 |
+| pw-on3 | 0.0 | 17.5 / 17.2 / 22.8 | 10.8 / 16.8 / 32.5 | 2.9 / 2.7 / 7.6 | 62.9 |
+
+**Findings:** the take's **setup is a first-class cost (16-23 ms/frame)**, comparable to the take itself (11-33 ms); **recording the card's lists
+is only 2.7-9.5 ms** - the round-43 inference that the unexplained 18-21 ms was 'recording-dominated' is corrected: it was the setup. Before the
+card's lists is nothing. So the remaining reducible CPU work in the card term is the setup: `card_dirty` (sort/dedup of TOUCHED, joining dirty
+ranges, relay `SentRuns` merge), `declare_pre_state` per declared range, and the hash twin (`card_make_before`). The take itself stays
+irreducible (at-prepare rule, all alternatives recorded negative).
+
+### 45.1 Next action
+
+Split the setup with three more counters (same switch, indices 4-6): `card_dirty`, `declare_pre_state` + write declarations, and the hash twin
+(`card_make_before`); then run 2-3 arms and attack the largest with the smallest result-equivalent change (e.g. replace per-piece linear
+joins/sorts with sorted-run merging or reuse the already-sorted runs of the copy; keep the declaration order and the twin's bytes identical).
+A/B it 6+6 with `VICTORY_PREP_WHO` as the local endpoint (the setup must fall by the change's budget) and frames median/p95; if the setup falls
+but frames/p95 do not, record the setup as hidden by the lane and stop the card-term line at its floor.
