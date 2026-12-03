@@ -746,3 +746,80 @@ treated as the separate latency/hitch direction (preload/warm/cache), not confla
 Implement T1+T2 behind `VICTORY_MAPPED_BUFFERS` per 18.1, with the pure admission tests and the deterministic CPU copy test first, then the ignored
 on-card test, then the 120-180 s A/B (arms A=off, B=mode 1, C=mode 2; lane counters: send-title calls/MB, take ms, card part, sent MB; banded medians
 and p95; failure_lines, removals, SEND_UNMAPPED, up-copy check).
+
+### 18.5 task-76 - precompiled/pre-translated shaders: the in-run cost is already pipeline creation, and the fix is persistence/coverage (G1)
+
+Audit over 766 saved runs. Measured: with a warm shader cache a run translates a median 2,008 containers for a summed thread time <10 s (median 2,296 ms;
+per line 0-1 ms = cache decode); after a translator change (cold cache) the same is 72-139 s summed (12 runs; per line median 8-14 ms, p95 112-237 ms,
+worst 1,627-2,970 ms) and same-round cold->warm pairs show it moves out of the title thread almost completely. **But the same pairs show no consistent
+change in the first-60 s of world frame windows** (medians 374-641 ms cold vs 389-488 ms warm) - in this corpus the translation cost is load-time/thread
+CPU, not a visible gameplay-frame cost (EV + INF). **Pipeline creation is the remaining in-run cost:** the final host-pipeline line over 762 runs shows
+median made=1,316 vs loaded=179 (~88 % created), and the early list that in-run prefetch and `preload --used` cover is only 72 pipelines because
+`early-pipelines.txt` is written only inside a whole-library save (no save timer by default; every run kills the title before the 180 s busy save) - the
+next run therefore re-creates ~1,300 PSOs. `make_ms_each` in the rare early saves is 0-1 ms (driver-cache hits), so first-compile cost in-run is UNK.
+
+Existing machinery (all in-tree): `victory shaders` (translate all containers), `victory translate --warm <file|all>`, `victory warm [--used]`, `victory
+preload` (translate -> warm -> library), `VICTORY_PIPELINE_BOOK`, the in-run early prefetch from the book, 8 pipeline workers, and the pipeline library
+with save/compact/keep. Keys: translator fingerprint = hashed victory-shader sources + Cargo.lock + toolchain + shader_cache.rs + KEYED switches + host
+settings; a victory-gpu switch adds nothing to it.
+
+**Smallest safe implementation, in value order:**
+- **S2 (code, ~20-40 lines, `pipeline/library.rs`): write `early-pipelines.txt`/`slow-pipelines.txt` on a debounce whenever the used/slow sets change,**
+  independent of the whole-library save (a ~40 KB text write; the 2.5 MB library save itself stays untouched). Effect: the next run's prefetch and
+  `preload --used` cover ~1,200 requested pipelines instead of 72. This is the highest-value precompile change and the one that addresses observed
+  in-run work.
+- S1 (harness, no code): run `victory shaders <game>` or `victory preload <game> --jobs 8` once after every build (translator fingerprint change) and
+  capture stdout; saved corpus has no preload output today.
+- S3 (env, no code): `VICTORY_LIBRARY_SAVE_TIMER_S=30-60` to persist the layer library mid-run (whole-file serialise hitch risk - A/B it).
+- S4 (no code): deterministic validation arm `VICTORY_WARP=1` + `translate --validate --pipelines`; warm exactly the hashes a run used via `translate --warm <log>`.
+- S5 (code, `play.rs` auto-preload gate): widen beyond VICTORY_FRAMEGEN if needed.
+
+A/B pre-registered: warm home (fresh, then one preload) vs cold fresh home, same binary/route/cap, alternate order, >=3 valid runs/arm; fields: translation
+count/sum and before/after world, cache misses, load-to-world, first-60 s frame windows (median/p95/longest, over-50/100 ms), final made/loaded/early
+pipelines, prefetch wanted/described/started, library save lines, pipeline failures, drops for unmade pipelines, removals; interpretation (a) warm
+translation sum <10 s vs cold >50 s, (b) warm loaded >> made, (c) warm first-60 s p95/longest >=20 % lower, (d) (a) true and (c) false => load-time-only
+optimization, recorded as such. Defer the A/B while the cold control's first-60 s median is still >200 ms (current degraded regime).
+
+Decision: implement S2 as the precompile/pre-warm change when the lane work reaches a stable A/B regime; it is orthogonal to the Mapped class and its
+expected end-to-end gain is load time and pipeline-creation hitches, not a guaranteed frame-rate gain - it will be reported as such.
+
+## 19. Round 19 (2026-12-03, HEAD e66910a): the Mapped class implemented behind `VICTORY_MAPPED_BUFFERS`; measured engagement is complete, the end-to-end result is negative - the host-side replacement classes are disproven for hot buffers
+
+Implementation (all off by default; `VICTORY_MAPPED_BUFFERS=0` byte-identical):
+- `shadow::mapped_buffers()` (0/1/2), `mapped_card_wanted()` (mode 1 read-only, mode 2 also writable),
+  `MappedCard` field on `Shadow`, `mapped_card_copy()` creation helper, the lookup admission after `card_admission` succeeds,
+  `Shadow::copy` mapped-card refresh branch (pre-state filled from title + title bytes written into the mapping),
+  `ensure_declared` writes a newly filled piece into the mapping too (first-declaration coherence for the 3-way merge),
+  `card_changed` guarded off (no send list), drop accounting for the card-budget charge, `MAPPED_CARD_BUFFERS` counters and a
+  placement-line class figure, WARP-free unit test of the mode policy.
+- Card comes from the existing machinery: the writable class keeps `Card`, pre-state, GPU compare, fetch and 3-way merge unchanged;
+  the read-only class is a mapped no-Card copy refreshed straight into the mapping.
+
+**Measured engagement (mode 2, mb-m2-a/b):** 3,616 / 3,762 copies, 702 / 706 MB, 690 / 688 MB writable; a single 174 MB title heap among
+them, and also 4/32/4096-byte buffers (the policy has no minimum size yet). The send chain is gone as designed: `take` 0 (control 9.5/12.2 ms),
+`sent` 0 MB (control 13.8/18), send-title read calls 12,425 of 0.6 MB vs 2,529-3,203 of 50-65 MB. Failure lines 0, world reached in all four
+arms; `SEND_UNMAPPED` 0. Shared budget 3,479 of 7,183 MB, DXGI local 6,564 of 7,099 MB in the mapped arm.
+
+**End-to-end (2 arms per side; the regime is degraded and noisy - control banded 161.2 ms / 6.2 fps and 408.6 ms / 2.45 fps):** the two mapped
+arms made 505 / 515 ms a frame and 2.37 / 2.7 fps overall, and **produced no banded rows at all** (their 5-s windows stayed below the 4,500-draw
+filter: 3,374-4,421 draws vs the control's 4,686-4,697) - i.e. the mapped arms could not sustain the control's draw rate. Split medians moved only
+slightly (75.9/83.0 vs 85.9/95.6 ms) because the refresh now does the two CPU passes (pre-state fill + mapping write) that the send path did, so the
+expected CPU win did not appear either. The likely cause is the memory class itself: `GPU_UPLOAD` is system memory the GPU reads over PCIe, and
+706 MB of it (including the 174 MB title heap) is the hot shader data - the same failure mode as round 17's Direct pages (34-51x slower for the GPU).
+
+**So: the Mapped class, as the design's D2 premise promised it, is not a win on this host - it moves the hot bytes from card memory to PCIe.** The
+copy mechanism (CPU sends into a device-local card copy) is confirmed as the right place for the hot buffers; the remaining host-side levers must
+keep the shader data in card memory. The one untested variant (minimum size + a small class cap, so only buffers whose send cost is material are
+mapped) is **not** pursued: the 174 MB heap is the largest send contributor and is exactly the kind of buffer the class would map, so a cap would
+either exclude the win or keep the regression.
+
+**Decision:** `VICTORY_MAPPED_BUFFERS` stays off by default as a recorded negative (like `VICTORY_INPLACE_CARDED`); no default change. The
+replacement direction that keeps the GPU on card memory is task-75's **V1' GPU-side send** (read title pages on the COPY queue into the existing
+upload/card side at `card_take`, CPU reads nothing, destination and all downstream semantics unchanged); it is the next lever.
+
+### 19.1 Next action
+
+V1': (1) the copy-queue read-speed micro-measurement of a copy-only placed heap (13.7 GB/s is the direct-queue probe figure; a copy-queue number is
+the go/no-go); (2) if viable, prototype `VICTORY_SEND_DIRECT` (copy-only placed source, copy at `card_take` on the COPY queue, wait before the
+submission continues, fallback to the checked CPU read), with the deterministic take-time-bytes test and the 120-180 s A/B; if not viable, record it
+and return to the copy path's own cost (send take / refresh) as the only remaining CPU lever.

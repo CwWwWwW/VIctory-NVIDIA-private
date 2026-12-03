@@ -818,6 +818,7 @@ fn placement_text(memory: Option<[[u64; 4]; 2]>, always: bool) -> Option<String>
     // unread because their pre-state had no piece there, and how much merged.
     let under = crate::shadow::under_writes_line().map_or_else(String::new, |line| format!("; {line}"));
     let mapped_readonly = crate::shadow::mapped_readonly_line();
+    let mapped_card = crate::shadow::mapped_card_line().map_or_else(String::new, |line| format!("; {line}"));
     // The in-flight reset check of design section 119 (host.rs): how many
     // resets, preludes given back and preludes re-recorded were checked, and
     // whether any found the submission that names the list still in the air.
@@ -832,7 +833,7 @@ fn placement_text(memory: Option<[[u64; 4]; 2]>, always: bool) -> Option<String>
          device-local {dl_n} ({dl_mb} MB), CPU-visible {cv_n} ({cv_mb} MB), staging {up_n} ({up_mb} MB), \
          readback {rb_n} ({rb_mb} MB), CPU-mapped VRAM {mv_n} ({mv_mb} MB), other {ot_n} ({ot_mb} MB); copies whose \
          GPU-visible side is system memory, alive {live_count} ({live_mb} MB){detail}, {total_count} ({total_mb} MB) \
-         made since the start{direct_detail}; DXGI local {local_used}/{local_budget} MB, shared {shared_used}/{shared_budget} MB; {placement}; {pre_state}; {mapped_readonly}; {allocator_trims}{under}{in_flight}"
+         made since the start{direct_detail}; DXGI local {local_used}/{local_budget} MB, shared {shared_used}/{shared_budget} MB; {placement}; {pre_state}; {mapped_readonly}{mapped_card}; {allocator_trims}{under}{in_flight}"
     ))
 }
 

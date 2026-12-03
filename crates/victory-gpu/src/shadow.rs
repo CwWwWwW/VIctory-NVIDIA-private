@@ -127,6 +127,11 @@ pub(crate) struct Shadow {
     /// Bytes this copy holds in the read-only mapped class ([mapped_readonly_for]), 0 otherwise:
     /// what the class's budget is counted with and given back when the copy goes.
     mapped_own: u64,
+    /// With `VICTORY_MAPPED_BUFFERS`: the copy's host buffer is in the card's memory and the CPU
+    /// maps it - the refresh writes the mapping, no send list is made, and (with a `card`) the
+    /// stock pre-state/compare/fetch/merge is the copy-back. The mapping itself, and the bytes the
+    /// class charged the card budget ([`MAPPED_CARD_BUFFERS`]).
+    mapped_card: Option<MappedCard>,
     /// With `crate::inplace`: not a copy at all. `buffer` is placed in a
     /// heap opened on the title memory itself, so shaders read and write
     /// the title's own bytes and nothing is copied either way. The heap,
@@ -713,6 +718,22 @@ fn mapped_readonly_for(size: u64) -> Option<(ID3D12Resource, *mut u8)> {
     made
 }
 
+/// The ledger's line for the mapped-card class (`VICTORY_MAPPED_BUFFERS`): copies, the bytes they
+/// hold, the buffers the policy kept on the card copy path, and the writable share (whose copy-back
+/// is the stock compare/merge).
+pub(crate) fn mapped_card_line() -> Option<String> {
+    if mapped_buffers() == 0 {
+        return None;
+    }
+    Some(format!(
+        "buffers in card memory the CPU maps: {} copies ({} MB, {} MB writable), {} MB kept on the card copy path",
+        MAPPED_CARD_BUFFERS[0].load(Ordering::Relaxed),
+        MAPPED_CARD_BUFFERS[1].load(Ordering::Relaxed) >> 20,
+        MAPPED_CARD_BUFFERS[3].load(Ordering::Relaxed) >> 20,
+        MAPPED_CARD_BUFFERS[2].load(Ordering::Relaxed) >> 20,
+    ))
+}
+
 /// The ledger's line for the read-only mapped class.
 pub(crate) fn mapped_readonly_line() -> String {
     format!(
@@ -834,7 +855,7 @@ fn arena_one_where(mapped_supported: bool, room: bool, under_cap: bool) -> Arena
 
 #[cfg(test)]
 mod arena_one_switch_tests {
-    use super::{ArenaOne, arena_one_switch, arena_one_where};
+    use super::{ArenaOne, arena_one_switch, arena_one_where, mapped_card_wanted};
 
     /// The S4.1 switch is on by default: unset and every value but exactly `0` take the one
     /// buffer; `0` keeps the two-sided path (the A/B control).
@@ -856,6 +877,14 @@ mod arena_one_switch_tests {
         assert_eq!(arena_one_where(false, true, true), ArenaOne::Shared, "no GPU upload heaps");
         assert_eq!(arena_one_where(true, false, true), ArenaOne::Shared, "no room on the card");
         assert_eq!(arena_one_where(true, true, false), ArenaOne::Shared, "the arena budget is full");
+    }
+
+    #[test]
+    fn the_mapped_class_takes_read_only_buffers_at_mode_one_and_writable_only_at_mode_two() {
+        assert!(!mapped_card_wanted(0, false) && !mapped_card_wanted(0, true), "off: both stay on the card copy path");
+        assert!(mapped_card_wanted(1, false), "mode 1: read-only buffers are mapped");
+        assert!(!mapped_card_wanted(1, true), "mode 1: writable buffers keep the card copy path");
+        assert!(mapped_card_wanted(2, false) && mapped_card_wanted(2, true), "mode 2: both classes");
     }
 }
 
@@ -881,6 +910,85 @@ fn buffer_sides(size: u64, make_card: fn(u64) -> Option<ID3D12Resource>) -> Opti
     }
     let (buffer, data) = host.shared_buffer(size)?;
     Some(Sides::One(buffer, data))
+}
+
+/// A title buffer's copy in the card's memory the CPU maps (`VICTORY_MAPPED_BUFFERS`, the Mapped
+/// class): one host buffer (`Host::mapped_card_buffer`: GPU_UPLOAD, CPU-mapped, shader read and -
+/// with `writable` - write), with no Card for a read-only copy (its refresh writes the mapping and
+/// nothing can write it back) and the stock `Card` for a writable one, whose pre-state, compare,
+/// fetch and merge are the existing machinery. The whole copy is uploaded once through the mapping
+/// at creation, so bytes the title never rewrites since the copy was made are right from the first
+/// ask. `None` leaves the caller to the card copy path (the switch off does).
+fn mapped_card_copy(start: u64, len: u64, size: u64, writable: bool) -> Option<Arc<Shadow>> {
+    if !mapped_card_wanted(mapped_buffers(), writable) {
+        return None;
+    }
+    let Some(host) = host() else {
+        MAPPED_CARD_BUFFERS[2].fetch_add(size, Ordering::Relaxed);
+        return None;
+    };
+    if !host.mapped_card_memory() {
+        MAPPED_CARD_BUFFERS[2].fetch_add(size, Ordering::Relaxed);
+        return None;
+    }
+    let most = card_limits().1;
+    if !reserve_card_copy_bytes(&CARD_BYTES[0], size, most) {
+        MAPPED_CARD_BUFFERS[2].fetch_add(size, Ordering::Relaxed);
+        return None;
+    }
+    let Some((buffer, data)) = host.mapped_card_buffer(size, writable) else {
+        CARD_BYTES[0].fetch_sub(size, Ordering::Relaxed);
+        MAPPED_CARD_BUFFERS[2].fetch_add(size, Ordering::Relaxed);
+        return None;
+    };
+    crate::host::name(&buffer, || {
+        format!("title buffer {start:#x}+{len:#x} in card memory the CPU maps")
+    });
+    tracing::info!(
+        start = format_args!("{start:#x}"),
+        len,
+        writable,
+        "a title buffer's host copy is card memory the CPU maps: the refresh writes the mapping, no send list is made"
+    );
+    // SAFETY: a live buffer.
+    let gpu = unsafe { buffer.GetGPUVirtualAddress() };
+    // A read-only copy's CPU side is the mapping itself (its refresh writes it there); a writable one
+    // has no CPU side pointer - the pre-state is its reference, and the mapping is written by the
+    // refresh's mapped-card branch.
+    let mut shadow = Shadow::new(buffer, if writable { std::ptr::null_mut() } else { data }, gpu, start, len);
+    shadow.mapped = true;
+    shadow.mapped_card = Some(MappedCard { data, bytes: size });
+    if writable {
+        PRE_STATE_NONE_BYTES.fetch_add(size, Ordering::Relaxed);
+        PRE_STATE_NONE_COPIES.fetch_add(1, Ordering::Relaxed);
+        shadow.card = Some(Card {
+            dense_side: std::sync::OnceLock::new(),
+            before: std::sync::OnceLock::new(),
+            before_lock: Mutex::new(()),
+            dirty: Mutex::default(),
+            sent: Mutex::default(),
+            touched: Default::default(),
+            me: std::sync::OnceLock::new(),
+            size,
+            arena: Arena::No,
+        });
+    }
+    // The whole copy once: the first refresh only covers what is asked for, and a shader may read
+    // bytes the title has not rewritten since the copy was made.
+    // SAFETY: inside the mapping (the copy's `len` bytes) and title memory is read fault-safe.
+    unsafe { crate::host::copy_mapped(data, start as *const u8, len as usize, false) };
+    read_site(READ_SITE_COPY, len as usize);
+    MAPPED_CARD_BUFFERS[0].fetch_add(1, Ordering::Relaxed);
+    MAPPED_CARD_BUFFERS[1].fetch_add(len, Ordering::Relaxed);
+    if writable {
+        MAPPED_CARD_BUFFERS[3].fetch_add(len, Ordering::Relaxed);
+    }
+    let shadow = Arc::new(shadow);
+    if shadow.card.is_some() {
+        carded(&shadow);
+        crate::host::upcheck::check_overlap(&shadow);
+    }
+    Some(shadow)
 }
 
 /// The sparse pre-state's figures are process-wide: the test modules that assert on them - and on
@@ -1536,6 +1644,16 @@ struct Card {
     arena: Arena,
 }
 
+/// The mapping of a copy whose host buffer is in the card's memory the CPU maps
+/// (`VICTORY_MAPPED_BUFFERS`): the pointer the refresh writes and the bytes charged to the card
+/// budget.
+struct MappedCard {
+    /// The buffer's first byte, as mapped by the CPU.
+    data: *mut u8,
+    /// The bytes charged to [`CARD_BYTES`] (the rounded copy size).
+    bytes: u64,
+}
+
 /// What a [`Card`] is of the ray-tracing arenas of title memory by address.
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Arena {
@@ -1582,6 +1700,38 @@ enum Arena {
 pub(crate) fn cards() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| std::env::var_os("VICTORY_CARD_BUFFERS").is_none_or(|v| v != "0"))
+}
+
+/// The mapped-card class's figures: copies made, bytes they hold, the buffers the policy kept on
+/// the card copy path, and the bytes of writable copies (the ones with the stock copy-back).
+pub(crate) static MAPPED_CARD_BUFFERS: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
+
+/// `VICTORY_MAPPED_BUFFERS`: 0/unset off (byte-identical), 1 the read-only big title buffers,
+/// 2 also the writable ones. The big buffers whose host copy is card memory the CPU maps: the
+/// refresh writes the mapping (one memcpy, no send list, no upload copy), shaders read/write it at
+/// card speed, and a writable copy keeps the stock pre-state/compare/fetch/merge copy-back - the
+/// Mapped class of docs/pc-native-memory.md D2 (docs/perf-goal.md section 18.1). Read once, logged
+/// once.
+pub(crate) fn mapped_buffers() -> u8 {
+    static MODE: std::sync::OnceLock<u8> = std::sync::OnceLock::new();
+    *MODE.get_or_init(|| {
+        let mode = match std::env::var("VICTORY_MAPPED_BUFFERS").ok().as_deref().map(str::trim) {
+            Some("1") => 1,
+            Some("2") => 2,
+            _ => 0,
+        };
+        if mode != 0 {
+            tracing::info!(mode, "big title buffers: the host copy is card memory the CPU maps (VICTORY_MAPPED_BUFFERS)");
+        }
+        mode
+    })
+}
+
+/// Whether a copy of `writable` bytes takes the mapped-card class under `mode`: the read-only
+/// buffers at mode 1, the writable ones only at mode 2 (they also need the stock copy-back). Pure,
+/// for the test.
+fn mapped_card_wanted(mode: u8, writable: bool) -> bool {
+    mode >= if writable { 2 } else { 1 }
 }
 
 /// Default `(min_mb, max_mb)` for [`card_limits`] chosen from the adapter's
@@ -6304,7 +6454,7 @@ impl Drop for Shadow {
         let window = self.window;
         if self.mapped && window {
             WINDOW_MAPPED_BYTES.fetch_sub(self.len, Ordering::Relaxed);
-        } else if self.mapped {
+        } else if self.mapped && self.mapped_card.is_none() {
             // A write-combined buffer's (`wc_bar`), counted with card sides.
             CARD_BYTES[0].fetch_sub(self.width(), Ordering::Relaxed);
         }
@@ -6337,6 +6487,10 @@ impl Drop for Shadow {
             if card.before.get_mut().is_some() {
                 CARD_BYTES[1].fetch_sub(card_hash_bytes(card.size), Ordering::Relaxed);
             }
+        }
+        // A read-only Mapped-class copy has no Card to give its card-budget charge back from.
+        if self.card.is_none() && let Some(mapped) = &self.mapped_card {
+            CARD_BYTES[0].fetch_sub(mapped.bytes, Ordering::Relaxed);
         }
     }
 }
@@ -7106,6 +7260,7 @@ impl Shadow {
             wc: AtomicU8::new(0),
             mapped: false,
             mapped_own: 0,
+            mapped_card: None,
             place: None,
             place_keep: None,
             place_charge: None,
@@ -7162,7 +7317,8 @@ impl Shadow {
         // (`VICTORY_WC_NO_BACK`, and always for `VICTORY_WC_BAR`'s copies,
         // which the CPU would read through the bus): what shaders write stays
         // on the card.
-        if (self.card.is_some() && wc_no_back_cutoff().is_some_and(|min| self.len >= min) || self.mapped && !self.window)
+        if (self.card.is_some() && wc_no_back_cutoff().is_some_and(|min| self.len >= min)
+            || self.mapped && self.mapped_card.is_none() && !self.window)
             && self.write_combined()
         {
             self.written.store(true, Ordering::Relaxed);
@@ -7191,7 +7347,8 @@ impl Shadow {
         if self.place.is_some() {
             return;
         }
-        if (self.card.is_some() && wc_no_back() && self.len >= wc_no_back_min() || self.mapped && !self.window)
+        if (self.card.is_some() && wc_no_back() && self.len >= wc_no_back_min()
+            || self.mapped && self.mapped_card.is_none() && !self.window)
             && self.write_combined()
         {
             self.written.store(true, Ordering::Relaxed);
@@ -8594,6 +8751,21 @@ impl Shadow {
         crate::host::upcheck::mark_if_on(8, self.id);
         let (start, end) = (self.start as usize, (self.start + self.len) as usize);
         let (from, to) = (from.max(start), to.min(end));
+        // A writable copy of the Mapped class: there is no send list. The reference (the pre-state)
+        // takes the title's bytes, as the send path's refresh does, and the card side is the mapping
+        // itself, which receives exactly those bytes here - so shaders read what a send would have
+        // put there and the merge's reference still describes what the card held at flight start.
+        if let Some(mapped) = &self.mapped_card
+            && self.card.is_some()
+        {
+            self.pre_state.fill_from_title(from as *const u8, from - start, to - from);
+            // SAFETY: inside the mapping (the copy's `len` bytes) and title memory is read
+            // fault-safe by copy_mapped.
+            unsafe { crate::host::copy_mapped(mapped.data.add(from - start), from as *const u8, to - from, false) };
+            read_site(READ_SITE_COPY, to - from);
+            self.changed(from - start, to - start);
+            return to - from;
+        }
         if self.title_sends() {
             // A copy whose sends read title memory: the refresh notes what must go up, and takes
             // the title's bytes into the reference here, on the title's thread - the sends
@@ -8684,6 +8856,10 @@ impl Shadow {
         let Some(card) = &self.card else {
             return;
         };
+        // The Mapped class has no send list: its refresh wrote the card side (the mapping) itself.
+        if self.mapped_card.is_some() {
+            return;
+        }
         let mut runs = runs.filter(|r| r.0 < r.1).peekable();
         if runs.peek().is_none() {
             return;
@@ -9001,6 +9177,15 @@ impl Shadow {
                 // SAFETY: the piece's mapping is `hi - lo` bytes, and title memory is read
                 // fault-safe; the copy's lines are inside its buffer.
                 crate::host::copy_mapped(ptr, (start + lo) as *const u8, hi - lo, false);
+                // The Mapped class has no send: the card side (the mapping) must receive the same
+                // bytes the reference just took, or the first flight's compare would find the card
+                // side differing from the reference by the title's own bytes.
+                if let Some(mapped) = &self.mapped_card {
+                    // SAFETY: inside the mapping (piece offsets of the copy) and title memory is read
+                    // fault-safe by copy_mapped.
+                    // SAFETY: as above: inside the mapping, and title memory read fault-safe.
+                    unsafe { crate::host::copy_mapped(mapped.data.add(lo), (start + lo) as *const u8, hi - lo, false) };
+                }
                 if race {
                     let after_gen = self.pre_state.stamp_of(lo);
                     if after_gen != before_gen {
@@ -10444,6 +10629,15 @@ fn lookup(address: u64, len: u64, any: bool) -> Option<Arc<Shadow>> {
         {
             let shadow = Arc::new(Shadow::placed(placed, key.0, len, false));
             remember_placed(&shadow);
+            entry.shadow = Some(shadow);
+            return entry.shadow.clone();
+        }
+        // The Mapped class (VICTORY_MAPPED_BUFFERS, off by default): the card budget admitted this
+        // copy, so its host side may be card memory the CPU maps instead of the device-local card
+        // buffer plus sends (docs/perf-goal.md section 18.1).
+        if admission.is_ok()
+            && let Some(shadow) = mapped_card_copy(key.0, len, size, writable)
+        {
             entry.shadow = Some(shadow);
             return entry.shadow.clone();
         }
