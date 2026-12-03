@@ -16266,6 +16266,7 @@ impl Meter {
                     .collect();
                 tracing::info!("title reads by size (VICTORY_READ_STAT=1): {}", parts.join("; "));
                 crate::host::send::log_span_census(frames);
+                crate::host::send::log_span_runtime(frames);
                 let sites = crate::shadow::read_site_stats();
                 let total: u64 = sites.iter().map(|s| s[0]).sum();
                 if total > 0 {

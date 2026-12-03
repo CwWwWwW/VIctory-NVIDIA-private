@@ -50,6 +50,33 @@ pub(crate) fn merged_reads() -> bool {
     })
 }
 
+/// Whether a send reads title memory in spans, merging the runs of a copy that lie within a small gap
+/// (`VICTORY_SEND_SPANS=1`, off for its A/B): one checked read per span (the gap bytes read and never
+/// sent; the plan and the prelude still carry exactly the runs), instead of one read per run. The
+/// census (round 28) measured 12-36x fewer reads for 0.2-0.8 % extra bytes at a 256 B cap.
+fn spans_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = crate::asked_for!("VICTORY_SEND_SPANS");
+        if on {
+            tracing::info!(
+                gap = spans_gap(),
+                "a send reads title memory in spans: the runs of a copy within the gap are one checked read (VICTORY_SEND_SPANS)"
+            );
+        }
+        on
+    })
+}
+
+/// The largest gap (bytes) between two runs of a copy that one span may cover (`VICTORY_SEND_SPANS_GAP`,
+/// 256 B).
+fn spans_gap() -> usize {
+    static GAP: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *GAP.get_or_init(|| {
+        std::env::var("VICTORY_SEND_SPANS_GAP").ok().and_then(|v| v.trim().parse().ok()).map_or(256, |g: usize| g.min(1 << 16))
+    })
+}
+
 /// The runs of `[from, from+len)` kept from title memory into `to..` (a destination region that is
 /// contiguous by layout): one run for the whole move when the merged read succeeds, else today's
 /// 64-KiB chunk walk, each chunk skipped and counted when its source pages are not mapped.
@@ -621,6 +648,34 @@ fn span_census(runs: &[(usize, usize)], cap: usize) -> (u64, u64) {
     (groups, span)
 }
 
+/// The span path's figures since the last line: spans laid out, spans read whole, the runs they served,
+/// the bytes they read (gaps included), and the spans that fell back to the per-run walk.
+pub(super) static SPAN_STATS: [AtomicU64; 5] = [const { AtomicU64::new(0) }; 5];
+
+/// Prints the span path's figures when any (`VICTORY_READ_STAT=1`).
+pub(super) fn log_span_runtime(frames: f64) {
+    let mut s = [0u64; 5];
+    let mut any = false;
+    for (i, slot) in SPAN_STATS.iter().enumerate() {
+        s[i] = slot.swap(0, Ordering::Relaxed);
+        any |= s[i] != 0;
+    }
+    if any {
+        tracing::info!(
+            "send spans (VICTORY_SEND_SPANS): {:.0} laid out, {:.0} read whole ({:.1} MB), {:.0} runs served, {:.0} fell back a frame",
+            s[0] as f64 / frames,
+            s[1] as f64 / frames,
+            s[3] as f64 / 1e6 / frames,
+            s[2] as f64 / frames,
+            s[4] as f64 / frames
+        );
+    }
+}
+
+/// A sanity bound on the number of spans one take lays out (the layout is the read plan; a runaway
+/// would be a bug, and the take then packs the runs as before).
+const SPANS_MOST: usize = 1 << 20;
+
 /// What the span census has seen since its last line: title runs, their bytes, and for the gap caps
 /// 256 B, 1 KiB, 4 KiB the spans a merge would read and their bytes (gaps included).
 pub(super) static SPAN_CENSUS: [AtomicU64; 8] = [const { AtomicU64::new(0) }; 8];
@@ -689,6 +744,12 @@ pub(super) fn take(host: &Host, dirty: &[(std::sync::Arc<Shadow>, crate::shadow:
     let mut at = 0u64;
     let mut copies = Vec::with_capacity(dirty.len());
     let mut chunk_plans: Vec<(usize, usize, usize, u64)> = Vec::new();
+    // VICTORY_SEND_SPANS: per copy, the spans its title runs are read in (global span id per copy), and
+    // per run the span it belongs to (usize::MAX when off), for the reading stage's kept marking.
+    let spans_on = spans_on() && super::send_unmapped();
+    let mut spans: Vec<(usize, usize, u64, usize)> = Vec::new();
+    let mut copy_spans: Vec<Vec<usize>> = Vec::with_capacity(dirty.len());
+    let mut copy_run_span: Vec<Vec<usize>> = Vec::with_capacity(dirty.len());
     let mut total_run_bytes = 0u64;
     let mut total_moves = 0usize;
     let mut total_pair_words = 0u64;
@@ -697,6 +758,10 @@ pub(super) fn take(host: &Host, dirty: &[(std::sync::Arc<Shadow>, crate::shadow:
         // only a two-sided by-address arena's copy sends its own CPU side's bytes.
         let title = shadow.title_sends();
         let mut runs = Vec::new();
+        // A title copy's runs are laid out after the loop: packed (as before) or span-based.
+        let mut raw_title: Vec<(usize, usize)> = Vec::new();
+        let mut run_span: Vec<usize> = Vec::new();
+        let mut my_spans: Vec<usize> = Vec::new();
         let mut words = 0usize;
         let mut chunk_start = 0usize;
         let mut chunk_words = 0usize;
@@ -707,6 +772,9 @@ pub(super) fn take(host: &Host, dirty: &[(std::sync::Arc<Shadow>, crate::shadow:
                 let w = len / 4;
                 words += w;
                 chunk_words += w;
+            } else if title {
+                raw_title.push((a, len));
+                total_run_bytes += len as u64;
             } else {
                 runs.push((a, at, len));
                 at += (len as u64).next_multiple_of(16);
@@ -721,6 +789,48 @@ pub(super) fn take(host: &Host, dirty: &[(std::sync::Arc<Shadow>, crate::shadow:
                 chunk_start = idx + 1;
             }
         }
+        // The title runs' layout: packed for a read a run, or span-based when VICTORY_SEND_SPANS is on
+        // (each span's gaps kept in the memory, so a span is one contiguous read and the prelude still
+        // carries only the runs).
+        if title {
+            raw_title.sort_unstable_by_key(|r| r.0);
+            if spans_on && raw_title.len() > 1 && spans.len() < SPANS_MOST {
+                let gap = spans_gap();
+                let mut i = 0;
+                while i < raw_title.len() {
+                    let span_start = raw_title[i].0;
+                    let mut span_end = span_start + raw_title[i].1;
+                    let mut j = i + 1;
+                    while j < raw_title.len() {
+                        let (a, len) = raw_title[j];
+                        if a.saturating_sub(span_end) > gap {
+                            break;
+                        }
+                        span_end = span_end.max(a + len);
+                        j += 1;
+                    }
+                    let span_len = span_end - span_start;
+                    at = at.next_multiple_of(16);
+                    let id = spans.len();
+                    spans.push((dirty_idx, span_start, at, span_len));
+                    my_spans.push(id);
+                    for &(a, len) in &raw_title[i..j] {
+                        runs.push((a, at + (a - span_start) as u64, len));
+                        run_span.push(id);
+                    }
+                    at += (span_len as u64).next_multiple_of(16);
+                    i = j;
+                }
+            } else {
+                for &(a, len) in &raw_title {
+                    runs.push((a, at, len));
+                    run_span.push(usize::MAX);
+                    at += (len as u64).next_multiple_of(16);
+                }
+            }
+        }
+        copy_spans.push(my_spans);
+        copy_run_span.push(run_span);
         // The plan's completeness (design section 84): the bytes taken from `card_dirty` against
         // the bytes this copy's plan carries. A range lost in the joined runs leaves the card side
         // old with nothing dirty to send later.
@@ -785,13 +895,18 @@ pub(super) fn take(host: &Host, dirty: &[(std::sync::Arc<Shadow>, crate::shadow:
     // The title reads, with the index of the copy each is for: a chunk kept from a read is kept for
     // the copy it is in.
     let mut title_moves: Vec<(usize, usize, usize, usize)> = Vec::new();
+    // The span each title move belongs to (usize::MAX: read run by run, as before).
+    let mut move_span: Vec<usize> = Vec::new();
     for (copy_idx, ((shadow, _), copy)) in dirty.iter().zip(&copies).enumerate() {
         if copy.runs.is_empty() {
             continue;
         }
         if copy.title {
             let from = shadow.span().0 as usize;
-            title_moves.extend(copy.runs.iter().map(|&(a, to, n)| (from + a, memory.data + to as usize, n, copy_idx)));
+            for (run, &(a, to, n)) in copy.runs.iter().enumerate() {
+                title_moves.push((from + a, memory.data + to as usize, n, copy_idx));
+                move_span.push(copy_run_span.get(copy_idx).and_then(|v| v.get(run)).copied().unwrap_or(usize::MAX));
+            }
         } else {
             let from = shadow.card_data() as usize;
             moves.extend(copy.runs.iter().map(|&(a, to, n)| (from + a, memory.data + to as usize, n)));
@@ -801,10 +916,60 @@ pub(super) fn take(host: &Host, dirty: &[(std::sync::Arc<Shadow>, crate::shadow:
     let mut title_run_count = 0usize;
     let mut unmapped_bytes = 0u64;
     if !title_moves.is_empty() {
+        // VICTORY_SEND_SPANS: read each laid-out span in one checked read straight into its memory span
+        // (gaps included, but never sent: the plan and the prelude carry only the runs). A failed span
+        // is read run by run below, so a hole inside one skips only its chunk, as the chunk walk did.
+        let span_ok: Mutex<Vec<bool>> = Mutex::new(vec![false; spans.len()]);
+        let mut served: Vec<bool> = vec![false; title_moves.len()];
+        if !spans.is_empty() && let Some(first) = spans.first() {
+            if spans.len() > 1 {
+                let one = |i: usize| {
+                    let (copy_idx, span_start, span_at, span_len) = spans[i];
+                    let from = dirty[copy_idx].0.span().0 as usize + span_start;
+                    // SAFETY: the destination is the submission's own memory at the span's laid-out
+                    // offset (the whole span was reserved) and the source is title memory the copy's
+                    // span was recorded for; the checked read reports an unmapped page.
+                    let ok = crate::host::copy_mapped_checked((memory.data + span_at as usize) as *mut u8, from as *const u8, span_len);
+                    SPAN_STATS[0].fetch_add(1, Ordering::Relaxed);
+                    if ok {
+                        SPAN_STATS[1].fetch_add(1, Ordering::Relaxed);
+                        SPAN_STATS[3].fetch_add(span_len as u64, Ordering::Relaxed);
+                    } else {
+                        SPAN_STATS[4].fetch_add(1, Ordering::Relaxed);
+                    }
+                    span_ok.lock().unwrap_or_else(|e| e.into_inner())[i] = ok;
+                };
+                crate::land::each_under(spans.len(), &one);
+            } else {
+                let (copy_idx, span_start, span_at, span_len) = first;
+                let from = dirty[*copy_idx].0.span().0 as usize + span_start;
+                // SAFETY: as above.
+                let ok = crate::host::copy_mapped_checked((memory.data + *span_at as usize) as *mut u8, from as *const u8, *span_len);
+                SPAN_STATS[0].fetch_add(1, Ordering::Relaxed);
+                if ok {
+                    SPAN_STATS[1].fetch_add(1, Ordering::Relaxed);
+                    SPAN_STATS[3].fetch_add(*span_len as u64, Ordering::Relaxed);
+                } else {
+                    SPAN_STATS[4].fetch_add(1, Ordering::Relaxed);
+                }
+                span_ok.lock().unwrap_or_else(|e| e.into_inner())[0] = ok;
+            }
+            let span_ok = span_ok.into_inner().unwrap_or_else(|e| e.into_inner());
+            for (i, ok) in span_ok.iter().enumerate() {
+                if *ok {
+                    let (_, _, _, span_len) = spans[i];
+                    crate::shadow::read_site(crate::shadow::READ_SITE_SEND_TITLE, span_len);
+                }
+            }
+            served = move_span.iter().map(|&s| s != usize::MAX && span_ok.get(s).copied().unwrap_or(false)).collect();
+            SPAN_STATS[2].fetch_add(served.iter().filter(|s| **s).count() as u64, Ordering::Relaxed);
+        }
         // Contiguous runs are one read: the dirty ranges arrive page by page, and a `copy_mapped` a
         // page is overhead enough to show (design section 56: the class's title sends cost 459-597 ms
         // of preparing a frame against 76-161 ms with mirrors; batching the reads is the first fix).
-        if title_moves.len() > 1 {
+        // (With spans on, the moves are not joined: the served marking is per move and the spans
+        // already batch the reads.)
+        if title_moves.len() > 1 && spans.is_empty() {
             title_moves.sort_unstable();
             let mut at = 0usize;
             for i in 1..title_moves.len() {
@@ -850,6 +1015,12 @@ pub(super) fn take(host: &Host, dirty: &[(std::sync::Arc<Shadow>, crate::shadow:
             let gpu_kept = send_direct_kept(host, &memory, dirty, &title_moves);
             let one = |i: usize| {
                 let (from, to, len, _) = title_moves[i];
+                if served[i] {
+                    // The span's one checked read carried this move whole: keep it, as a merged read does.
+                    let mut slots = kept.lock().unwrap_or_else(|e| e.into_inner());
+                    slots[i] = vec![(from, to, len)];
+                    return;
+                }
                 if gpu_kept[i] {
                     // The COPY queue wrote exactly the planned bytes for this move: the run is kept
                     // whole, as a successful merged read keeps it.

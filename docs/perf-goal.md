@@ -1192,3 +1192,37 @@ walk for that span (the existing unmapped-skip behaviour). The reads then are ~5
 4. A/B: off (`VICTORY_SEND_SPANS=0`) vs on, 3 arms each, 45 s/120/fixed route, fields: send take ms and calls (site line), split/card part,
    sent MB (must be unchanged), banded medians/p95, failure_lines/removals. Accept only if take drops materially (target <=6 ms from 12.4)
    with sent MB unchanged and no new failures.
+
+## 30. Round 29 (2026-12-03, HEAD edabc23): `VICTORY_SEND_SPANS` implemented (span layout, one checked read per span, per-run fallback); first 2v2 A/B mixed - more arms and the new span counters before any default
+
+Implementation (default off; `VICTORY_SEND_SPANS=1` turns it on, `VICTORY_SEND_SPANS_GAP` default 256 B; the census switches and the
+`VICTORY_SEND_DIRECT`/`VICTORY_SEND_UNMAPPED` paths unchanged): in `host::send::take`, a title copy's runs are sorted and grouped at the gap
+cap; the submission memory is laid out **with the gaps kept**, each run's memory offset inside its span; each span is then one
+`copy_mapped_checked` straight into its memory span (parallel across spans with `land::each_under` when more than one), and a span whose
+checked read fails falls back to the existing per-run `read_title_move` chunk walk for that span's runs. The prelude and the plan still carry
+only the runs, so the card receives exactly the same bytes as before; the gap bytes are read from title memory and never sent. New counters
+(printed with the read stats under `VICTORY_READ_STAT=1`): spans laid out, spans read whole and their bytes, runs served, and spans that
+fell back a frame.
+
+`cargo test -p victory-gpu --lib`: **1019 passed / 0 failed / 62 ignored**; release AC15C0B0. First A/B (2 arms a side, alternating,
+45 s/120/fixed route, READ_STAT=1, all arms clean: world reached, failure_lines=0, SEND_UNMAPPED=0):
+
+| arm | send take | send-title calls | split | card part | sent MB | frames | fps | median | p95 |
+|---|---|---|---|---|---|---|---|---|---|
+| span-off1 | 11.3 ms | 2,992 | 85.6 | 40.2 | 17.0 | 201 | 4.82 | 205.4 | 455.2 |
+| span-on1 | **6.2 ms** | 1,779 | **61.5** | **32.9** | **15.0** | 303 | 6.77 | 127.9 | 307.3 |
+| span-off2 | 11.3 ms | 4,909 | 82.2 | 40.9 | 17.3 | 285 | 6.69 | 122.5 | 366.9 |
+| span-on2 | **13.2 ms** | 2,725 | 95.5 | 46.5 | 18.6 | 381 | 7.79 | 149.1 | 742.2 |
+
+The mechanism engages (the activation line is in the on arms' logs, gap=256) and the first pair shows the intended effect (take 11.3 ->
+6.2 ms, split 85.6 -> 61.5, calls -40 %, median 127.9 vs 205.4), but the second pair went the other way (take 13.2 ms, sent MB 18.6 vs
+17.3 - a different window and sent volume). **Two arms a side cannot decide it**: the regime's spread is that large and the site-call
+counts are per report interval. No default change is made.
+
+### 30.1 Next action
+
+Run 3 arms a side alternating (off vs on, same route/cap/45 s) with the new span counters, and decide on: send take ms (target <=6 ms from
+11.3), send-title calls, sent MB (the same within a window), split/card part, banded medians/p95, failures/removals; also read the
+counters: spans laid out a frame, spans read whole, runs served, fallbacks (a fallback rate near zero is required). Accept and default it
+only if the take is consistently lower and sent MB/frames show no regression; otherwise revert and turn to the D/E candidates (textures
+2-22 ms, copying back 8.9-19 ms in the split line).
