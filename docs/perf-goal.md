@@ -1258,3 +1258,37 @@ Turn to the D/E workstream with the frame-line shares still unexamined: in the s
 `copying back` part (8.9-19 ms) are the largest remaining CPU-side items after the card part. First a read-only decomposition from saved
 control logs (which textures, how many MB a frame, how much copy-back vs upload, which sites) to establish whether either is a reducible
 on-path cost; only then a candidate and an A/B.
+
+## 32. Round 31 (2026-12-03, HEAD 06ffc2f): D/E decomposition of the texture pass and copy-back; slot eviction A/B attempted but both on-arms hit the known device-removal class, so it is unproven and off
+
+Read-only decomposition from a clean control log (`run-spanx-off3`, 10.5 fps window; 5-s report figures divided by 47 frames there):
+- **Frame line**: 95.1-145.5 ms/frame, of it preparing 71.7-76.9 ms = **copies 12.2-14.1 ms for 34-38 MB** and **textures 0.5-2.5 ms for
+  6.8-33 MB**; **copying back 8.9-11.4 ms for 1.1-1.2 MB**; 'on the GPU' 90-238 (the known ~5x divisor trap -> 18-48 ms).
+- **Texture pass (a worker thread, not the submitting thread)**: 344 ms per 5 s (~7.3 ms/frame): 47 frame passes 177 ms (3.8 ms/frame), 47
+  early passes 166 ms (3.5 ms/frame), 155 ms not told apart; inside it 25 ms telling the queue, 9 ms reading records, 60 ms slots shown,
+  100 ms taking the slots due; **lock waits: 169 ms/5 s by the pass (3.6 ms/frame) and 862 ms/5 s by other threads (18.3 ms/frame)**;
+  46,699 slots taken per 5 s of which **19,855 held back for room** (~422/frame), and the frame line shows 14,045-20,761 textures waiting,
+  71k uploaded (3.9 GB).
+- **Copy-back is the landing thread**: the relay line says 17 flights landed in 12.6-13.7 landings, that thread waited 35-36 ms/frame for the
+  card with nothing to land, 4.4-4.5 ms for fetches, and was 20-23.6 ms landing (the frame line's 'copying back' is its time).
+- **Eviction is not running**: `VICTORY_SLOT_EVICT` is off by default and the runs log 0 textures let go, while the sampled-marks line shows
+  18,706 textures (1,507 MB) shown by index slots but marked by no shader within the idle time.
+
+**Candidate A (no code, existing switch): `VICTORY_SLOT_EVICT=1`** - the owner rule is that a correct universal feature should end up on by
+default, so this is the 'run the conditions' case. A/B ran 2 arms a side (45 s/120/route): **both on-arms hit the known pre-existing
+device-removal class (`0x887A0006`)**, one before the world (invalid) and one after it (invalid; unmapped_bytes 793,296), while both off arms
+were clean; the arms cannot be used, and the 2/2 association is noted as a suspicion (base rate ~16 % of saved runs) - the removal class is
+OPEN and window-correlated, unattributed to any feature. It does not justify a default change; it does justify retrying with more
+repetitions and, if the removals cluster on the eviction side, looking at DRED first.
+
+**Candidate B (code, higher risk): the landing/copy-back thread** (20-24 ms/frame busy, 35 ms/frame waiting with nothing to land) and the
+**texture-queue lock contention** (18.3 ms/frame of other threads' waits, 48,665 'noting a slot's record' takes/5 s) are the two remaining
+measured worker-side blocks; neither is shown to block the submitting thread yet.
+
+### 32.1 Next action
+
+Retry the slot-eviction A/B with >=3 valid runs a side (same route/cap), reading: 'held back for room' per pass, waiting textures from the
+frame line, the texture pass ms and its lock waits, textures evicted/re-made, frames/median/p95, failure_lines/removals, DXGI local/shared
+high-water. If removals cluster on the eviction arms, stop and record it as a stability defect to investigate with DRED before any default;
+if it is clean and reduces the room waits without a frame regression, add `VICTORY_SLOT_EVICT=1` to the launcher defaults and re-measure;
+otherwise record and move to the texture-queue lock contention (C) with a read-only audit first.
