@@ -1785,3 +1785,26 @@ and ms on 2-3 arms. Then implement the smallest table with a high hit rate and a
 translation/record; invalidated by the resource/version inputs that can change: sizes, formats, heap slots, descriptor generations), with a
 randomized hit/miss test and a 6+6 A/B reading the census hit ms and frames median/p95. If no computation repeats enough to pay for its lookup,
 record that and stop; this is the last measured direction that can plausibly move CPU work off the frame.
+
+## 48. Round 47 (2026-12-03, HEAD 5a6e4aa): the frame limiter measured across arms - the card is 57-84 % busy in steady windows and idle 10-20 ms/frame **behind our submitting thread**, so CPU exposure is real but bounded; the largest remaining CPU term is the lists' steps (17-37 ms, of which ~20 ms is refresh-range processing)
+
+**Card-busy evidence (same logs as rounds 45-46):** 'the card's clock per frame' samples: dp-off1 61/84/73 % busy with card idle 33.1/27.6/18.9 ms
+and idle-behind-us 12.0/15.2/10.6; dp-off4 47-71 %; dp-off5 23-68 %; dp-off8 43-73 %; dp-off11 26-61 %; dp-on3 57-60 %; dp-on6 50-61 %;
+dp-on12 10-62 %; pw2-1 32-68 %; pw2-2 60-72 %. In steady windows the card is **57-84 % busy**, and **10-20 ms/frame of its idle is while the
+submitting thread is still working** (load/spike windows reach far more). So the frame is GPU-dominated but the prepare path leaves the card
+idle a measurable 10-20 ms/frame: speeding preparing can at best recover that exposure, not go past the GPU's own 60-70 % occupancy.
+
+**Where the remaining prepare time is (rounds 44-46):** card term 44-63 ms (send take 20-45 irreducible; setup 16-29 of which declarations
+15.8-18.6 proved unparallelizable), **lists' steps 17-37 ms**, heaps' records 13-16 ms, refresh copies 12-16 ms (33-35 MB), textures 1-7 ms,
+copying back 7-8 ms. The largest reducible-looking term is the lists' steps: a heavy sample has 46.9 ms with 'refreshes 20.2 ms in 44 flushes of
+8,795, 8,161 of them known to copy nothing, 4,130 on several threads' - the flush processes 8,795 refresh ranges to find that 93 % copy nothing.
+
+### 48.1 Next action
+
+Read-only audit of the lists' steps' refresh flush (`host.rs`'s preparing split 'in the lists' steps / refreshes', the flush path that walks the
+queued refresh ranges of the host copies, the 'known to copy nothing' marking, the several-threads split): what per range is recomputed, why 93 %
+are known to copy nothing, and whether the ranges that cannot have changed since the last check can be skipped with a cheaper test (e.g. reuse
+the watch-touched marks / the page hashes already made by `sync_heaps` / the buffer's dirty set) without weakening the byte-visibility rule; then
+the smallest bounded change behind a switch with a randomized range test (skip-vs-process yield identical copies and identical copy-nothing
+decisions), A/B 6+6 reading the split's lists' steps ms and frames median/p95 plus the card idle-behind-us figure. If the flush is already
+minimal, record it and stop the CPU-prepare line (the card's 60-70 % occupancy is then the practical ceiling for this session).
