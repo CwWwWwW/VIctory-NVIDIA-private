@@ -596,6 +596,85 @@ fn send_direct_kept(
     }
     kept
 }
+/// The send take's span-batching census (diagnostics only, behind `VICTORY_READ_STAT=1`): for the
+/// runs of one copy, and a gap cap, the spans a merge would read and their bytes (gaps included).
+/// Pure, for the test.
+fn span_census(runs: &[(usize, usize)], cap: usize) -> (u64, u64) {
+    let (mut groups, mut span) = (0u64, 0u64);
+    let mut cur: Option<(usize, usize)> = None;
+    for &(a, len) in runs {
+        let end = a + len;
+        match cur {
+            Some((start, last)) if a >= last && a - last <= cap => cur = Some((start, end)),
+            Some((start, last)) => {
+                groups += 1;
+                span += (last - start) as u64;
+                cur = Some((a, end));
+            }
+            None => cur = Some((a, end)),
+        }
+    }
+    if let Some((start, last)) = cur {
+        groups += 1;
+        span += (last - start) as u64;
+    }
+    (groups, span)
+}
+
+/// What the span census has seen since its last line: title runs, their bytes, and for the gap caps
+/// 256 B, 1 KiB, 4 KiB the spans a merge would read and their bytes (gaps included).
+pub(super) static SPAN_CENSUS: [AtomicU64; 8] = [const { AtomicU64::new(0) }; 8];
+const SPAN_CAPS: [usize; 3] = [256, 1024, 4096];
+
+/// Notes one title copy's runs for the census (`VICTORY_READ_STAT=1`): what a span merge would read.
+fn note_span_census(runs: &[(usize, u64, usize)]) {
+    let mut by_at: Vec<(usize, usize)> = runs.iter().map(|&(a, _, len)| (a, len)).collect();
+    by_at.sort_unstable();
+    let run_bytes: u64 = by_at.iter().map(|&(_, len)| len as u64).sum();
+    SPAN_CENSUS[0].fetch_add(by_at.len() as u64, Ordering::Relaxed);
+    SPAN_CENSUS[1].fetch_add(run_bytes, Ordering::Relaxed);
+    for (i, &cap) in SPAN_CAPS.iter().enumerate() {
+        let (groups, span) = span_census(&by_at, cap);
+        SPAN_CENSUS[2 + 2 * i].fetch_add(groups, Ordering::Relaxed);
+        SPAN_CENSUS[3 + 2 * i].fetch_add(span, Ordering::Relaxed);
+    }
+}
+
+/// The census, taken: runs, run bytes, and per gap cap the spans and span bytes.
+fn span_census_stats() -> [u64; 8] {
+    let mut out = [0u64; 8];
+    for (i, slot) in SPAN_CENSUS.iter().enumerate() {
+        out[i] = slot.swap(0, Ordering::Relaxed);
+    }
+    out
+}
+
+/// Prints the take's span census when it saw runs (`VICTORY_READ_STAT=1`): the calls a span merge at
+/// each gap cap would make, against the calls the take made, and the extra bytes its spans would read.
+pub(super) fn log_span_census(frames: f64) {
+    let s = span_census_stats();
+    if s[0] == 0 {
+        return;
+    }
+    let parts: Vec<String> = SPAN_CAPS
+        .iter()
+        .enumerate()
+        .map(|(i, &cap)| {
+            format!(
+                "cap {cap} B: {:.0} calls ({:.1} MB, +{:.1} MB gaps)",
+                s[2 + 2 * i] as f64 / frames,
+                s[3 + 2 * i] as f64 / 1e6 / frames,
+                (s[3 + 2 * i].saturating_sub(s[1])) as f64 / 1e6 / frames
+            )
+        })
+        .collect();
+    tracing::info!(
+        "send span census (VICTORY_READ_STAT=1): {:.0} title runs a frame, {:.1} MB of runs; {}",
+        s[0] as f64 / frames,
+        s[1] as f64 / 1e6 / frames,
+        parts.join("; ")
+    );
+}
 /// Takes what `dirty` sends up: out of title memory for a title-address copy (every copy in the
 /// card's memory since stage S4.2), out of its own CPU side for the two-sided by-address arena's.
 /// The shipping send reads title memory here, at prepare, under the same submission lock as every
@@ -691,6 +770,12 @@ pub(super) fn take(host: &Host, dirty: &[(std::sync::Arc<Shadow>, crate::shadow:
         total_pair_words += words as u64;
         copies.push(Copy { runs, pairs: (at, words as u32), title });
         at += (words as u64 * 8).next_multiple_of(16);
+    }
+    // The span-batching census (VICTORY_READ_STAT=1 only): what a merge of each copy's runs would read.
+    if crate::host::read_stat() {
+        for copy in copies.iter().filter(|c| c.title && c.runs.len() > 1) {
+            note_span_census(&copy.runs);
+        }
     }
     if at == 0 {
         return None;
@@ -1036,7 +1121,16 @@ impl Own {
 
 #[cfg(test)]
 mod tests {
-    use super::{COPY_TASK_BYTES, pack_copy_tasks};
+    use super::{COPY_TASK_BYTES, pack_copy_tasks, span_census};
+
+    #[test]
+    fn the_span_census_merges_runs_within_the_gap_cap() {
+        // (offset in the copy, bytes): two runs touching, a third 150 bytes behind, one far away.
+        let runs = [(0usize, 100usize), (100, 50), (300, 50), (1000, 10)];
+        assert_eq!(span_census(&runs, 256), (2, 360), "gaps of 0 and 150 merge; 650 does not");
+        assert_eq!(span_census(&runs, 64), (3, 210), "only the touching pair merges");
+        assert_eq!(span_census(&[(0, 0)], 256), (1, 0), "an empty run is a span of no bytes");
+    }
 
     #[test]
     fn pack_copy_tasks_splits_large_and_groups_small() {

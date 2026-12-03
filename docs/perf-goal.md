@@ -1151,3 +1151,44 @@ would remove for gap caps (e.g. 256 B, 1 KiB, 4 KiB); read it from one 45 s cont
 (say >=2x fewer calls at a small added-byte fraction), implement span batching behind a switch with the deterministic takes-time-bytes test
 and an off/on A/B (send take ms, split/card part, frames); otherwise record the take as at its floor and promote D/E candidates
 (texture preparation/copy-back, whose split-line shares are 2-22 ms textures and 8.9-19 ms copying back).
+
+## 29. Round 28 (2026-12-03, HEAD 511d832): the send span census - a 256 B gap cap makes ~12-36x fewer title reads for <1 % extra bytes: span batching is GO
+
+A diagnostics-only census was added behind `VICTORY_READ_STAT=1` (no behavior change): per send take, for each title copy with more than one
+run, `span_census` groups its runs (sorted by copy offset) at gap caps 256 B / 1 KiB / 4 KiB and counts the spans and their bytes; the frame
+report prints `send span census (VICTORY_READ_STAT=1): ...`. Unit test `the_span_census_merges_runs_within_the_gap_cap` pins the grouping
+(0/150-byte gaps merge at 256, a 650-byte gap does not; cap 64 merges only the touching pair). Run: one 45 s control arm (`census-a`, cap 120,
+fixed route, READ_STAT=1, world reached, failure_lines=0).
+
+| report line | title runs | run MB | cap 256 B calls (MB, gaps) | cap 1 KiB calls | cap 4 KiB calls |
+|---|---|---|---|---|---|
+| 1 | 11,933 | 52.6 | **592 (52.8, +0.1)** | 546 | 492 |
+| 2 | 12,839 | 74.6 | **1,041 (74.8, +0.2)** | 837 | 762 |
+| 3 | 25,950 | 60.7 | **947 (61.0, +0.4)** | 738 | 660 |
+| 4 | 34,653 | 73.7 | **1,130 (74.1, +0.4)** | 907 | 794 |
+| 5 | 54,436 | 100.6 | **1,502 (101.3, +0.7)** | 1,090 | 937 |
+| 6 | 34,624 | 165.0 | **1,942 (165.4, +0.4)** | 1,668 | 1,525 |
+
+(The report's own divisor is unreliable for absolute per-frame figures - the same divisor trap the read lines have - but the call ratios
+and byte ratios are divisor-free: **12.3x to 36.3x fewer read calls at a 256 B gap cap, for 0.2-0.8 % extra bytes read**; a 4 KiB cap
+still gives 8-22x for <=1 % extra.)
+
+**Decision: GO for span batching.** The mechanism: group each title copy's runs at a small gap cap, lay the submission memory out **with
+the gaps kept** (the extra bytes are read from title memory but never sent: the prelude copies only the planned runs, so the card receives
+exactly the same bytes as today and the declared-write/merge semantics are untouched), read each span with one `copy_mapped_checked` from
+title memory straight into its memory span (no scratch, no second copy), and on a failed checked span fall back to the per-run 64 KiB chunk
+walk for that span (the existing unmapped-skip behaviour). The reads then are ~500-2,000 sequential ~50-100 KB spans a frame instead of
+~10,000-60,000 scattered ~2-5 KB runs, which is where the 1.2 us/read and the 12.4 ms take go.
+
+### 29.1 Implementation plan (next round, behind `VICTORY_SEND_SPANS`, default off for the A/B)
+
+1. In `host::send::take`'s title planning: per copy, sort its runs, group at `VICTORY_SEND_SPANS_GAP` (default 256 B), allocate each span's
+   full length in the submission memory, and emit the runs with memory offsets inside their span. Non-title copies unchanged.
+2. Read each span with `copy_mapped_checked` into its memory span; on failure read that span's runs with `read_title_move` as today (the
+   kept-runs reconstruction handles skipped chunks; it must now map through the span base).
+3. Tests: the span payload equals the run bytes concatenated with title bytes in the gaps; gaps are **not** in the run list the prelude
+   records (a gap's bytes never reach the card side); a hole inside a span falls back and skips only its chunk; the take-time-bytes test
+   from round 18 still holds.
+4. A/B: off (`VICTORY_SEND_SPANS=0`) vs on, 3 arms each, 45 s/120/fixed route, fields: send take ms and calls (site line), split/card part,
+   sent MB (must be unchanged), banded medians/p95, failure_lines/removals. Accept only if take drops materially (target <=6 ms from 12.4)
+   with sent MB unchanged and no new failures.
