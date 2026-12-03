@@ -1068,3 +1068,45 @@ Move to the C workstream: the host caches' size/ownership (238 MB stale `pipelin
 change (bounded retention/compaction with an invalidation test); only if it has a measured startup/RAM effect does it ship. Alternatively,a
 B/C candidate with a measured on-path cost (e.g. the send take 12.4 ms/frame already in the control arms) whose replacement keeps the data
 in card memory.
+
+## 27. Round 26 (2026-12-03, HEAD 64957a0): C cache audit - the host caches are not on the gameplay critical path; the one measured waste is disk-only, and the write-gating candidate could not be shown to matter in this regime, so no cache code ships
+
+Read-only audit (task-77) of the host caches, confirmed by source and by the test home's files. Measured now (the round-21 record was stale):
+`cache/shaders` **1,234.8 MiB in 29,028 files**; `cache/pipelines` **351.1 MiB** (known-shaders.bin 198,522,406 B / 19,106 records,
+known-pipelines.bin 56,006,219 B / 93,567 records, **host-pipelines.bin 113.6 MB** - not 2.4 MB - early list 67,682 B, static-samplers,
+lock); `cache/pipelines-old` **238.2 MiB** (no code owner: an external rename at 11-30 16:36:58, inferred manual/harness); `cache/images`
+233.3 MiB. Total cache ~2.06 GiB.
+
+Findings:
+- **The book (`known-*.bin`) is not fingerprinted and does not go stale by generation**: shader hash = blake3(container), pipeline key
+  = blake3(stages+hashes+graphics state), both valid across translator changes; growth is content convergence (88,562->93,567 recipes
+  over the window). It is append-only, read on a background thread (`title pipelines known ...` at +1.30 s in the measured run), never
+  mmap'd, hash sets ~4.5 MB RAM. No critical-path cost.
+- **The library is mmap'd** (113.6 MB, loaded +176 ms, trimmed after idle), and the whole-file saves rename atomically; the 1 GB
+  compaction runs only at a graceful title end (0 events in the 80 newest logs).
+- **Real waste, disk-only: 1,001.5 MiB (81 %) of the shader cache is byte-identical duplicates** - 29,028 entries but only 5,237 distinct
+  translations; multiplicity up to 226 (same-second waves), split between translator-fingerprint generations and link/mask variants
+  (exact attribution UNKNOWN without a build). Old fingerprints are never deleted (only `victory clear-shaders` or preload migrations).
+- **The 45 s A/B regime cannot even show the audit's write-amplification** (113.6 MB rewrites for 15-22 new pipelines): in four arms
+  (two default, two old rule) **no whole-library save happened at all** (saves=0, file unchanged 113,584,250 B), frames 120.6-170.5 ms
+  medians, all arms clean (world reached, failure_lines=0).
+
+**Decision (mission's reject-without-net-benefit rule):** no cache change ships. The candidates and their status:
+- `pipelines-old` 238 MiB: not code-owned; operator-level removal, not a code change (and never a blind delete in code).
+- Generation-scoped shader cache with retain-2 (the 1,001.5 MiB duplicate waste): real and safe (misses re-translate), but it is disk
+  hygiene, changes the cache layout (one-time cold translate if migrated) and has no measured frame/load effect - recorded as an opt-in
+  idea for a future pass with a startup-time measurement, not shipped.
+- Book bounding: rejected - the book is not stale and is the recipe store for `victory warm`; bounding would lose warm coverage for
+  ~240 MiB of disk.
+- Whole-library write gating (save only after >=64 new pipelines for a warm library): implemented and unit-tested (test passed) but the
+  A/B could not exercise it (no saves in the regime); **reverted** rather than shipped on no evidence. `VICTORY_LIBRARY_SAVE_MIN` is
+  not in the tree.
+
+### 27.1 Next action
+
+Return to a candidate with a measured on-path cost. The largest identified is the send take (12.4 ms/frame in the control arms, ~18 MB,
+~10,000 calls/frame - overhead-dominated after Tier-1's merged reads); the sound direction is to reduce the per-call/read cost without
+changing what bytes go up (e.g. the checked-read path's per-call work, or a batching scheme whose gaps are provably not declared writes).
+Before code: measure the per-call composition (READ_STAT buckets: calls, bytes, ns by size) from a control run and split it into payload
+bandwidth vs fixed overhead; only implement if the fixed-overhead share is material (>=3 ms/frame) and the change keeps all send
+semantics (at-prepare bytes, unmapped-chunk skipping, declared-write merge).
