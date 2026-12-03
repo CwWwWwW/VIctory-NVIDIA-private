@@ -1110,3 +1110,44 @@ changing what bytes go up (e.g. the checked-read path's per-call work, or a batc
 Before code: measure the per-call composition (READ_STAT buckets: calls, bytes, ns by size) from a control run and split it into payload
 bandwidth vs fixed overhead; only implement if the fixed-overhead share is material (>=3 ms/frame) and the change keeps all send
 semantics (at-prepare bytes, unmapped-chunk skipping, declared-write merge).
+
+## 28. Round 27 (2026-12-03, HEAD 415f127): the send take is payload/latency-bound, not overhead-bound - the fixed-overhead candidate is rejected by measurement; span batching is the only remaining safe direction and needs a gap census first
+
+Question: the control arms' send take (12.4 ms/frame, ~18 MB, ~10,000 reads/frame, ~1.8 KB a read) is dominated by per-call fixed work or
+by payload? Measured two ways.
+
+**From the saved control log (`run-sd-off-a`, READ_STAT=1):** send-title reads are 20,735-40,800 a second at **3.3-7.8 KB a call**, and the
+title read time line reports **2,068-3,665 ns a call** across all sites; in the gameplay windows a call costs ~1.2 us for the send path's
+~1.8 KB average (10,222 calls and 12.4 ms of take in the t1-stat). The size buckets there are dominated by `<=4 KiB` (35-57k calls), with
+13-23k in `<=64 KiB` and only 369-1,060 above.
+
+**Micro-benchmark on the hardware** (new ignored test `what_a_checked_title_read_costs_a_call`, committed): random reads inside a committed
+64 MB buffer through the exact checked path (`copy_mapped_checked` -> `read` -> `materialize` + fault-safe `rep movsb`) against plain
+`copy_nonoverlapping`:
+
+| size | checked | plain | fixed (checked - plain) |
+|---|---|---|---|
+| 1 KiB | 177 ns (5.8 GB/s) | 148 ns | **29 ns** |
+| 4 KiB | 307 ns (13.3 GB/s) | 311 ns | 0 |
+| 8 KiB | 478 ns (17.1 GB/s) | 453 ns | 25 ns |
+| 32 KiB | 1,293 ns (25.3 GB/s) | 1,262 ns | 31 ns |
+| 64 KiB | 2,318 ns (28.3 GB/s) | 2,596 ns | 0 |
+
+**Conclusion:** the checked path adds **0-30 ns a call** over a plain copy (<=0.3 ms/frame at 10,000 calls) - there is no fixed overhead
+to remove. The in-run 1.2 us a call is the random-access latency of scattered 1.8 KB reads across the title's multi-GB memory (cold
+TLB/cache), which a plain copy pays too. **The fixed-overhead optimization is rejected on measurement.**
+
+The only remaining safe direction is fewer, larger reads: read a source span into scratch and scatter only the planned runs into the
+submission memory (gap bytes read and discarded, so nothing unplanned is sent to the card - the declared-write/merge semantics are
+untouched), with the layout keeping the span's gaps so the prelude still copies exactly the run bytes. Whether that pays depends on how
+small the gaps between a frame's runs are, which the logs cannot answer: a census counter must first tell, for consecutive runs of a copy,
+what a span-merge would save (calls and bytes added vs calls removed).
+
+### 28.1 Next action
+
+Add a diagnostics-only census (behind the existing READ_STAT path, no behavior change) that, for each send take, accumulates over
+consecutive runs of a copy: pairs considered, span bytes vs run bytes (the gap bytes a span read would add), and the calls a span merge
+would remove for gap caps (e.g. 256 B, 1 KiB, 4 KiB); read it from one 45 s control arm. If the census shows a material call reduction
+(say >=2x fewer calls at a small added-byte fraction), implement span batching behind a switch with the deterministic takes-time-bytes test
+and an off/on A/B (send take ms, split/card part, frames); otherwise record the take as at its floor and promote D/E candidates
+(texture preparation/copy-back, whose split-line shares are 2-22 ms textures and 8.9-19 ms copying back).

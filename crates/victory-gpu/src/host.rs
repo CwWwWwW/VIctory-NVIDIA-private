@@ -19732,4 +19732,61 @@ mod read_bench {
         // SAFETY: our page.
         unsafe { VirtualFree(page.cast(), 0, MEM_RELEASE) };
     }
+
+    /// What one checked title read costs a call, by size, against a plain copy (mission A-F round 27: the
+    /// send take is ~10,000 reads a frame at 3-8 KB each - the question is how much of its ~1-2 us a
+    /// call is payload and how much is the checked path's fixed work). Run:
+    /// `cargo test -p victory-gpu --lib what_a_checked_title_read_costs_a_call -- --ignored --nocapture`
+    #[test]
+    #[ignore = "timing"]
+    fn what_a_checked_title_read_costs_a_call() {
+        use windows_sys::Win32::System::Memory::{MEM_COMMIT, MEM_RELEASE, MEM_RESERVE, PAGE_READWRITE, VirtualAlloc, VirtualFree};
+        const BIG: usize = 64 << 20;
+        // SAFETY: an allocation of the test's own; freed at the end.
+        let page = unsafe { VirtualAlloc(std::ptr::null(), BIG, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE) }.cast::<u8>();
+        assert!(!page.is_null());
+        // SAFETY: the allocation's `BIG` bytes.
+        unsafe { std::ptr::write_bytes(page, 0x5A, BIG) };
+        let mut dst = vec![0u8; 64 << 10];
+        let mut seed = 0x1234_5678u64;
+        for &size in &[1024usize, 4096, 8192, 32768, 65536] {
+            let n = ((256 << 20) / size).clamp(1000, 200_000);
+            let mut offsets = Vec::with_capacity(n);
+            let mut state = 0x9E37_79B9u64;
+            for _ in 0..n {
+                state = state.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+                let off = (state as usize) % (BIG - size);
+                offsets.push(off & !63);
+            }
+            let mut checked = f64::MAX;
+            for _ in 0..3 {
+                let began = std::time::Instant::now();
+                for &off in &offsets {
+                    // SAFETY: the source is inside the allocation, the destination inside `dst`.
+                    assert!(super::copy_mapped_checked(dst.as_mut_ptr(), unsafe { page.add(off) }, size));
+                }
+                checked = checked.min(began.elapsed().as_secs_f64() * 1e9 / n as f64);
+            }
+            let mut plain = f64::MAX;
+            for _ in 0..3 {
+                let began = std::time::Instant::now();
+                for &off in &offsets {
+                    // SAFETY: both ranges are the test's own live memory.
+                    unsafe { std::ptr::copy_nonoverlapping(page.add(off), dst.as_mut_ptr(), size) };
+                }
+                plain = plain.min(began.elapsed().as_secs_f64() * 1e9 / n as f64);
+            }
+            seed = seed.wrapping_add(checked as u64);
+            eprintln!(
+                "checked title read: {size} B: {checked:.0} ns a call ({:.1} GB/s), plain copy {plain:.0} ns ({:.1} GB/s), fixed {:.0} ns",
+                size as f64 / checked,
+                size as f64 / plain,
+                (checked - plain).max(0.0)
+            );
+        }
+        assert!(dst.iter().any(|&b| b == 0x5A), "the reads landed");
+        let _ = seed;
+        // SAFETY: our allocation.
+        unsafe { VirtualFree(page.cast(), 0, MEM_RELEASE) };
+    }
 }
