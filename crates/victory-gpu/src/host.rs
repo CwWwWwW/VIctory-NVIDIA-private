@@ -4635,7 +4635,11 @@ unsafe fn card_pass(list: &ID3D12GraphicsCommandList, span: &crate::shadow::Card
     // the page hashes are made once and the piece hash follows from them (the callers bound the
     // same buffers: the copy at slot 1, the hashes at 2 and `differs` at 3).
     let fits = at as usize + span.pieces as usize <= (SUB_MASKS / 4) as usize;
-    let page = if card_subhash() && fits && !subhash_bisect("nopage") {
+    let page = if card_subhash()
+        && fits
+        && !subhash_bisect("nopage")
+        && !subhash_bisect("nopagepass")
+    {
         CARD_SHARED.get().and_then(|s| s.page.as_ref())
     } else {
         None
@@ -8924,7 +8928,9 @@ impl Host {
                             let dispatches = if let Some((root, pso)) = shared
                                 .page_batch
                                 .as_ref()
-                                .filter(|_| !subhash_bisect("nopage"))
+                                .filter(|_| {
+                                    !subhash_bisect("nopage") && !subhash_bisect("nopagebatch")
+                                })
                             {
                                 // SAFETY: the caller's list and buffers (the same slots as the
                                 // coarse batch).
@@ -9184,7 +9190,9 @@ impl Host {
                                 let dispatches = if let Some((root, pso)) = shared
                                     .page_batch
                                     .as_ref()
-                                    .filter(|_| !subhash_bisect("nopage"))
+                                    .filter(|_| {
+                                        !subhash_bisect("nopage") && !subhash_bisect("nopagebatch")
+                                    })
                                 {
                                     // SAFETY: the caller's list and buffers (the same slots as the
                                     // coarse batch).

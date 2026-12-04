@@ -331,9 +331,11 @@ task-94 用同一个 release 二进制（02C71620）重新翻译并对照 2026-1
 **已排除/不重复**：先取 hash（已是设计）、twin 字节（399MB，run 75 已移除）、fetch 去重（实测 0.0MB）、更大/batch fetch（已是每 landing 一个 list、~0.7–0.8MB/fetch）、默认 RELAY_COPY=1（launcher 已默认）。
 
 **下一步（按任务建议排序）**：
-## A.26 单遍 page compare 的 batch 版完成（WARP 等价测试通过），但开关臂仍 device removal（WIP）
+## A.27 page-mode 双向 bisect：page batch 与 page 单遍各自都会 device removal → 暂停 P1 单遍路线
 
-- 新增 `CARD_COMPARE_PAGE_BATCH`：与 `CARD_COMPARE_BATCH` 相同的 slot 布局（t0 copy、t1 jobs、u0 hashes、u1 differs），每 group 处理一个 `[piece, out_at]` job；constants 6 个（skew、size、job_base、compare、sub_base、mask_half），一遍内完成页 hash、页 mask、piece hash、coarse flag。`CardShared::page_batch` 仅开关时创建。sync/check 的 batch dispatch 在开关时改走 `card_page_batch_pass`（同绑定）。
-- 新 WARP 测试 `warp_card_compare_page_batch_matches_single_pass`：与 per-span page compare 的 coarse dword、mask、已存储 hash 逐字节相等；mode 0/1/2、页位、skew 全部通过。`victory-gpu` 套件 **1028 passed / 0 failed / 62 ignored**。
-- **开关臂仍失败**：C5 探针再次 0x887A0006 device removal（world_reached=False）。C4（nopage、batch 开）曾有效通过，说明问题出在 page 模式本身（page batch 或 page non-batch 某一路径），尚未定位到最小复现。
-- 当前状态：page shader/测试/管线/wiring 都在，**默认 off、默认路径不受影响**；开关打开路径尚不可用，已如实记录。下一步：用 `nopagebatch`/`nopagepass` 二选一 bisect 定位（page batch vs page non-batch），若不能稳定修好则归档为“未验证原型”并回退 wiring。
+- C6（`nopagepass`，只留 page batch dispatch）：0x887A0006，随后报 `no host list for a state prelude`（设备已失去后的连锁错误）。
+- C7（`nopagebatch`，只留 card_pass page 单遍）：0x887A0006（relay 等待 fence 时发现设备已失去）。
+- C4（`nopage`，两条 page 路径都关、batch 开）是唯一有效的开关臂。
+- 结论：**page 模式本身在真实硬件上就会触发 device removal**，与 batch/non-batch 无关；WARP 测试（逻辑、等价性）全过，说明问题在硬件层面的 shader/绑定交互（未定位到最小原因；可疑点：8 个 root constants 的 page RS、coarse+sub 双存储、thread0 汇总；诊断 build 才可能命名出错命令）。继续投入的边际收益低。
+- **决定**：P1 单遍路线 **REVISE/暂停**（保留 WIP 代码与 WARP 测试、默认 off，不做收益声明）；两遍版此前已实测的 **fetch −62%** 仍是该方向的有效机制证据。
+- 转向下一个机会：**bindless heap pass 的精确 range**（Phase A 实测该 pass 每帧 10–16.7 ms，做 1.3–1.5 GB 的 min/max span 遍历，而精确 per-slot range 本已持有）——CPU 侧、预期收益更大、风险更低，先做代码核查与实现。
