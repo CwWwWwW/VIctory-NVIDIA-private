@@ -318,3 +318,20 @@ task-94 用同一个 release 二进制（02C71620）重新翻译并对照 2026-1
 **结论 1（EXPERIMENTALLY-VERIFIED）**：A.13/A.10 里“declarations 的线性 `earlier.iter().any` 扫描→二分”这个 Phase B 备选**基本没有价值**——扫描本身 0.1 ms，省不出东西。declarations 的真实成本在 **per-piece 的 BTreeMap 探测 + 非 earlier piece 的 `copy_mapped` 填充（refill）**。若要继续做，方向是“避免重复 refill”（需要 title-epoch/merge 代际标记，改动更大、正确性风险更高），或先给 fill 加字节/次数计时算账（下一步）。
 
 **结论 2**：CARD 回读放大在多个场景下稳定存在（6.7–8.7 MB/帧取回，~2.3–2.7 ms 等待），是当前最具体的 P3/D 目标；等 card-readback 审计（task-98）给出“取回的是什么、能否 hash-first/减少 piece 大小/重叠等待”的结论后再决定原型。
+## A.21 task-98 审查：7–8 MB/帧到底是什么（A.19 的假设被修正）与下一步路线
+
+**修正 A.19**：7–8 MB/帧**不是**可以把“先取 16B hash”消掉的回读。hash 比较已经在**卡上**完成（compare shader 对每 64KiB piece 做 128-bit hash 比较），CPU 只从映射的 write-back `differs` buffer 读 **每 piece 一个 dword 的 flag**（无 PCIe 拷贝）；7–8 MB 是**hash 确实变化的 ~210–240 个 piece 的字节内容**，为 3-way merge 取回。因 piece 被 declared range 裁剪，平均 ~32–34 KB/piece（不是 16B）。
+
+**两个计数器标签原先写反了（已修正）**：CARD_STATS[2] = **pieces compared on the card**（每个 declared piece 都参与，无采样；每帧 2.8–3.6k），[3] = **pieces fetched for merging**（实际变化的那 ~210–240 个，每帧 6.7–8.7 MB）。打印行已改为“pieces compared on the card, X of them fetched for merging”。
+
+**2.4–3.0 ms 等待**：是 relay 线程每 landing 一次 copy-queue list + signal + event 的 8–11 次往返（~0.24–0.30 ms/次），不是拷贝时间（0.7MB ≈ 0.05ms）；它在提交线程之外，不占提交锁。
+
+**真正的杠杆：子 piece 粒度 hash（U6）**。已有 land 计数实测：按 4 KiB 粒度只会有 678–735 个 4KiB 页变化（2.6–2.9 MB/帧，**−63%**）；1 KiB 预计 ~1.2–2.0 MB（−73–83%，需先补一个计数器确认）。代价是 hash 存储从 16B/piece 涨到 256B/piece（+4.5MB @4KiB）/1KB（+17MB @1KiB），differs 从 1 dword 变 2 dwords，merge/fetch 的 key 变为子范围。不改变提交顺序/fence/合并顺序，无 API 或同步语义变化；开关 `VICTORY_CARD_SUBHASH_KB=4` 默认 off，关闭即回旧布局。
+
+**已排除/不重复**：先取 hash（已是设计）、twin 字节（399MB，run 75 已移除）、fetch 去重（实测 0.0MB）、更大/batch fetch（已是每 landing 一个 list、~0.7–0.8MB/fetch）、默认 RELAY_COPY=1（launcher 已默认）。
+
+**下一步（按任务建议排序）**：
+1. **M0 测量（低风险，先做）**：在 `safecopy::merge` 返回 32B 变化块 bitmask，land 计数出 1KiB/256B 的预期 fetch 量，决定 1KiB 是否值得；默认 off，无行为变化。
+2. **P1 = 4KiB 子 hash 原型（推荐第一个实现）**：预计 fetch 7.4 → 2.6–2.9 MB/帧，merge 输入 −63%，等待再省 ~0.3ms，**net 估计 −0.5…−1.5 ms/帧 + DMA/PCIe 缓解**；主要价值是带宽/延迟余量，帧时间低于 MDE 不能当 FPS 证据。
+3. P2 = 1KiB 子 hash（等 M0）；P3 = fetch 往返批量化（预计省 1.0–1.5ms，但有 landing 延迟风险，P1 之后再看）。
+4. 验证：扩展 WARP compare 测试（逐页 mask、各 mode、skew、页边界）、CPU mirror 测试、host filter/merge/land 测试；title A/B 用同一 probe 协议，读 CARD 行的 fetched MB（目标 2.5–3.1MB）、land PAGES/NEW_PAGES、copying back 不变、及有效性过滤；`victory replay --skip-hash-passes` 确认 compare pass 成本不升。

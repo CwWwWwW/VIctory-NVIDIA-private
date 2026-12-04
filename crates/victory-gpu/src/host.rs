@@ -16008,7 +16008,7 @@ impl Meter {
         // the bytes copied question the performance audit asks).
         if card[0] + card[1] + card[2] + card[3] + card[5] > 0 {
             tracing::info!(
-                "card refresh work per frame: {:.1} MB sent in {:.0} ranges, {:.0} pieces hashed, {:.0} pieces compared ({:.1} MB fetched in {:.0} fetches, {:.2} ms waiting); copies in the card's memory: {} ({} MB, twins {} MB)",
+                "card refresh work per frame: {:.1} MB sent in {:.0} ranges, {:.0} pieces compared on the card, {:.0} of them fetched for merging ({:.1} MB in {:.0} fetches, {:.2} ms waiting); copies in the card's memory: {} ({} MB, twins {} MB)",
                 card[0] as f64 / 1e6 / frames,
                 card[1] as f64 / frames,
                 card[2] as f64 / frames,
