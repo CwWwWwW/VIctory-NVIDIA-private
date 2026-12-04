@@ -289,3 +289,20 @@ task-94 用同一个 release 二进制（02C71620）重新翻译并对照 2026-1
 **最终决定（Phase B 候选 1）：REVISE → 归档为“机制局部验证、收益低于可测门槛”，保持默认 off，不默认开、不计入性能收益。** 不再继续投入 scoped 方向；下一步转向 Phase B 备选（declarations 线性扫描→二分，或先做 Phase C 的 per-pipeline GPU 热度确认）以及 Phase D 的 memory/copy 机会（descriptor heap sync 过度读取、bindless heap pass span、copy-back/landing）。
 
 **方法论收获**：本次完整走通了“实现→独立审查→修缺陷→重测→机制计数→否定假设→归档”的流程；这条流程和计数器（SCOPED_GATE、ANY_TWICE、scoped 行）都留在代码里作为后续测量基础设施。
+## A.19 测量增强落地：CARD_STATS 新行给出“每帧扫描/比较/取回字节”，并发现 7–8 MB/帧的回读比较量
+
+**实现**（crates/victory-gpu/src/host.rs）：`shadow::card_stats()` 本来每 1 s 已经 swap 了这些计数器，但只有 [7]/[8] 被使用；现在把 [0..6] 打印为每帧值：
+
+`card refresh work per frame: {MB sent} MB sent in {ranges} ranges, {pieces hashed} pieces hashed, {pieces compared} pieces compared ({MB fetched} MB fetched in {fetches} fetches, {ms waiting} ms waiting); copies in the card's memory: {n} ({MB}, twins {MB})`
+
+字段：CARD_STATS[0]=发往卡侧字节、[1]=ranges、[2]=哈希 pieces、[3]=比较 pieces、[4]=取回字节、[5]=取回次数、[6]=等待 µs；[7..9] 是常驻 gauges（卡内拷贝数/字节/twins）。只在有活动时打印，1 s 窗口、除以帧数，与其它 1 s 行一致。
+
+**首测（一个有效臂：world reached、failure_lines=0、new shader files=0、warm_gate PASS；20 s gameplay 窗口）**：
+- **每帧 16.6–18.7 MB 发往卡侧内存**（0.5–4k ranges/帧）
+- **每帧 2.8–3.6k 个 64 KiB pieces 被哈希**
+- **每帧只有 211–241 个 pieces 进入比较，但为此取回 7.1–7.8 MB，用 8–11 次 fetch，等待 2.4–3.0 ms**
+- 卡内拷贝常驻约 2,246 份 / 1,092 MB，twins 0 MB
+
+**新线索（Phase D/P3 候选）**：取回 7–8 MB/帧只为比较 200 多个 pieces，而帧行显示真正改写回标题内存的只有 ~0.8–1.3 MB/帧——**约 6–7 倍的回读放大 + 2.5–3 ms/帧等待**。下一步值得查：比较是否必须整 piece 取回（还是可以先取 16 B hash、只在 hash 变化时取 piece），以及比较/取回能否与提交重叠；需要读 host.rs 的 `card_back`/compare 路径（~8330–8720、9160–9180、9520–9540）并用 CARD_STATS 逐项验证。
+
+**测量基础设施收益**：这条线补上了“扫描量/变化量/复制量”的算术依据（之前只有一个“copies X ms Y MB”的粗值），后续任何 CPU/卡侧优化都能用它判定是否真的减少了工作。

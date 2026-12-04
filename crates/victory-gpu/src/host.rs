@@ -15996,6 +15996,24 @@ impl Meter {
         let planes = crate::resource::PLANES[0].swap(0, Ordering::Relaxed) as f64 / frames;
         // Copies in the card's memory (`crate::shadow::cards`).
         let card = crate::shadow::card_stats();
+        // The counters the card-path bookkeeping already kept but never said: how much goes to the
+        // card's memory and how much comes back compared per frame (the ranges scanned/changed and
+        // the bytes copied question the performance audit asks).
+        if card[0] + card[1] + card[2] + card[3] + card[5] > 0 {
+            tracing::info!(
+                "card refresh work per frame: {:.1} MB sent in {:.0} ranges, {:.0} pieces hashed, {:.0} pieces compared ({:.1} MB fetched in {:.0} fetches, {:.2} ms waiting); copies in the card's memory: {} ({} MB, twins {} MB)",
+                card[0] as f64 / 1e6 / frames,
+                card[1] as f64 / frames,
+                card[2] as f64 / frames,
+                card[3] as f64 / frames,
+                card[4] as f64 / 1e6 / frames,
+                card[5] as f64 / frames,
+                card[6] as f64 / 1e3 / frames,
+                card[7],
+                card[8] >> 20,
+                card[9] >> 20,
+            );
+        }
         #[cfg(feature = "diagnostics")]
         let slow = crate::watch::slow_asks();
         // Over the same frames as the counts above.
