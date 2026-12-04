@@ -218,3 +218,60 @@ task-94 用同一个 release 二进制（02C71620）重新翻译并对照 2026-1
 2. **第一个低风险 CPU 优化（switch 保护、默认 off）**：优先 `VICTORY_AHEAD_SCOPED`——对 `Step::Copy`/`Step::Fill` 等精确目标范围的 title 写，只失效与写范围相交的 `Batch.ahead`/`Deferred.refreshed` 条目，其余保留；未知范围写保持全清。已有测试：`refreshed_ranges_hold_title_memory`、`unchanged_ranges_are_known`、`landings_title_writes_and_light_refreshes_at_once`、`only_what_the_title_wrote_goes_up`、watch/land 相关测试；需加“保守路径 vs scoped 路径逐字节比较”的随机差分测试，并跑全套件。
 3. **独立 A/B**：6+6 交错、固定 route/120 cap、两变体各自预热缓存并过 warm gate（hits≥2000/misses=0、new files=0、world、failure=0、无 OOM/removal），读 requested bytes/askings/SPLIT[6]/frame_ms_weighted/p95/card clock；内存条件必须干净（本轮诊断窗口 free 中位仅 1.6GB，commit 30.9GB，属于压力降级，不能作 A/B 基线）。
 4. 若 AHEAD_SCOPED 的收益被证伪（askings/requested 不降或字节可见性问题），回退 switch 并转向 declarations 线性扫描→二分（更小但更安全）。
+## A.15 Phase B 第一个原型：`VICTORY_AHEAD_SCOPED`（范围化 refresh 失效，默认 off）
+
+**动机（来自 A.11/A.13）**：每帧约 23k 次 refresh 请求、~11.8 GB span，实际只复制 30–43 MB（0.26–0.36%）；其中一部分来自“任何 title 写都全局清空已问过的答案”。`Deferred::refreshed`/`gpu_written`（HostList）与 `Batch.ahead` 在已知范围的 `Step::Copy`/`Step::Placed` 写时被整体清空（host.rs:4764-4770、14097-14101 及调用点 12256/13019/13069），导致后续 flush 重新 ask/page-stamp walk 未受影响的拷贝。
+
+**实现**（crates/victory-gpu/src/host.rs；默认 off，行为与旧路径一致）：
+- 新 switch `ahead_scoped()`（`VICTORY_AHEAD_SCOPED`，`crate::switch::on`，OnceLock 缓存）与纯函数 `title_write_touches(at,len,a,b)`（len=0 视为不重叠）、`drop_ahead_outside(...)`。
+- `HostList::title_written_at(at,len)`：仅当 switch 开时，从 `refreshed`/`gpu_written`/`filled`/`constants` 中只移除与写范围相交的条目；`textures` 仍全清（staging 地址无 title range 可比较）。switch 关时调用原 `title_written()`（全清）。
+- `Batch::title_written_at(at,len)`：switch 开时 `flush()` 后只 retain 不与写范围相交的 `ahead` 条目；`textures` 仍全清。
+- 调用点：`HostList::defer_copy` 用 `(dst,len)`；`Batch` 处理 `Step::Copy` 用 `(dst,len)`、`Step::Placed`（free 分支）用 `(p.dst,p.len)`；`Step::Run`（未知范围）与其他路径保持全清。
+
+**测试**：新增 `host::batch::a_title_write_touches_only_the_ranges_it_overlaps`（边界/覆盖/空写）与 `host::batch::a_scoped_write_keeps_the_refreshed_ahead_answers_beside_it`（相交删除、旁侧保留、二次写）；既有 `refreshed_ranges_hold_title_memory`、`unchanged_ranges_are_known`、`landings_title_writes_and_light_refreshes_at_once`、`only_what_the_title_wrote_goes_up` 全部通过。
+
+**分类**：Correctness verified（单元/既有测试）；Generated-code/CPU 收益 **未验证**——需要 6+6 A/B（switch on/off 同二进制、同一预热缓存）读 requested bytes/askings/SPLIT[6]/整体 frame_ms_weighted/p95/card clock，并按目标要求做无效跑过滤。若 requested/askings 不降或出现字节可见性问题 → 回退 switch 并转向 declarations 线性扫描→二分。
+## A.16 task-97 独立审查结论与 Phase B 原型的修正（Correctness: 待再验证；ON 路径暂仅供测量）
+
+**审查结论：NEEDS CHANGES**（只读审查，HEAD 9560906）。审查确认 switch 关闭路径逐字节等价、地址空间一致、直接重叠判定正确；但发现：
+- **F1（高，`VICTORY_JOIN_COPIES=1` 时）**：合并 copy 的早退分支在失效之前 return，scoped 保留的旧答案可能让合并写后缺少 refresh。开关默认 off，但真实缺陷。
+- **F2（中，别名）**：title 物理页可在多个 VA 显示；写 A 可能改变 B 的字节而不与 B 范围相交，scoped 的“不相交即未变”前提不成立。需要 `shown_elsewhere_in` 扩展失效或保守回退；超过 `MANY_VIEWS` 的页也要回退。
+- **F3（中，行为漂移）**：`Deferred::title_written_at` 增加了 `textures.clear()`，而旧的 `Deferred::title_written` 故意不清；这些 first-use key 决定后续 upload vs zeros 分支。
+- **F4（低/未知）**：`gpu_written` 被 scoped 保留，旧代码每次全清，理由无记录；建议保守全清。
+- **F5（方法）**：此前引用的“既有测试”并不走 scoped 分支；A.15 的“Correctness verified”应降级。
+
+**已应用的修正（crates/victory-gpu/src/host.rs、inplace.rs）**：
+1. **F1**：`defer_copy` 的 join 分支改为先做 `title_written_at(dst,len)`，再合并长度（先判定 joins，再在 `last_mut` 里加 `n`）；非 join 路径不变。
+2. **F2**：新增 `inplace::shown_in_too_many_views_in`（> MANY_VIEWS 的页检测）与 host 的 `title_write_aliased(at,len)`；`Deferred/Batch::title_written_at_scoped` 在范围被别名或 >MANY_VIEWS 时**回退全清**，否则才 scoped。
+3. **F3**：删除 `Deferred` scoped 路径里的 `textures.clear()`（保持旧语义）；`Batch` 仍清（旧行为）。
+4. **F4**：`gpu_written` 在 scoped 路径仍**全清**；`refreshed/filled/constants` 才做范围保留。
+5. **F5**：把 switch 作为参数传入的 `*_at_scoped(at,len,scoped)` 便于测试；新增 `a_scoped_title_write_drops_only_the_refresh_answers_it_touches`（相交删除/旁侧保留/gpu_written 全清/textures 不动）与 `the_off_path_still_clears_everything_but_first_use_keys`（off 路径全清、textures 保留）；连同既有两个 scoped helper 测试、`refreshed_ranges_hold_title_memory`、`unchanged_ranges_are_known` 全部通过。
+
+**分类更新**：ON 路径仍为 **Correctness pending**（别名/join 已保守处理，但仍缺随机化差分与真正走 scoped 分支的端到端测试）；switch 默认 off，**ON 臂只能用于测量 CPU/请求量，不能作为“安全可默认开”的证据**。重跑 A/B 前必须用修正后的二进制；若 A/B 显示 requested/askings 不降，或任何字节可见性/渲染异常，则回退 switch 并转 declarations 优化。
+## A.17 Phase B A/B 结果：机制成立但无 CPU/帧收益 → **REVISE（保持默认 off）**
+
+**跑法**：修正后二进制 `B95F687E…`（含 task-97 修复），预热缓存 `diag-phaseA-cache`（25,850 shaders），`VICTORY_AHEAD_SCOPED=0/1` 经 `--set` 传入，逐臂 warm gate 检查；exe/缓存/route 固定。
+
+**有效性**：6 对中 3 对两臂都有效（pair1、pair4、pair5）；pair2 off 有 4 个新 shader 文件、pair3 off 命中设备移除类（failure_lines=2）、pair6 on 有 1 个新 shader 文件 → 这些臂作废，不参与配对。所有 on 臂 header 均显示 `VICTORY_AHEAD_SCOPED=1`（开关确实生效）。
+
+**局部计数（world+30s 窗口中位，逐臂）**：
+| 臂 | scoped | refresh ranges/帧 | flushes/帧 | refresh ms | asking ms | 提交总 ms |
+|---|---|---|---|---|---|---|
+| off1 | 0 | 14,101 | 40 | 10.4 | 3.5 | 83.4 |
+| off4 | 0 | 13,470 | 52 | 14.0 | 3.6 | 104.9 |
+| off5 | 0 | 12,961 | 43 | 12.0 | 3.6 | 91.7 |
+| off6 | 0 | 13,898 | 56 | 14.1 | 3.6 | 100.8 |
+| on1 | 1 | 9,255 | 29 | 10.9 | 3.3 | 93.3 |
+| on2 | 1 | 9,136 | 26 | 12.4 | 3.4 | 101.7 |
+| on3 | 1 | 8,560 | 27 | 9.9 | 3.4 | 85.5 |
+| on4 | 1 | 7,245 | 25 | 11.0 | 3.2 | 90.1 |
+| on5 | 1 | 8,510 | 29 | 11.1 | 3.5 | 111.6 |
+
+**机制结论（EXPERIMENTALLY-VERIFIED）**：scoped 臂的 refresh ranges/帧 **−37%**（off 平均 ~13.6k → on ~8.5k）、flushes/帧 **−43%**（~48 → ~27），asking 略降（3.5→3.4ms），refresh 时间略降（12.6→11.0ms，噪声内）——**“少重复问/扫”的机制确实成立**。
+
+**但没有可测的 CPU/帧收益**：提交总时间 off 平均 95.2ms vs on 96.4ms（无改善）；card term 45.1 vs 48.6ms；帧数据因**工作量漂移**不可配对：有效臂的 draws_median 从 off 的 4,509–4,668 变为 on 的 2,403–2,848（banded 比较大多落在不同 draw band，且 on 臂更慢：fps 4.29–5.75 vs off 5.22–6.74）。**这更像“每个精确范围写都查一次 view 表（别名守卫）”的成本抵消了省下的 sift/ask**，但没有直接计数器证明（UNKNOWN）。
+
+**决策：REVISE**（不是 accept）：
+- 保持 `VICTORY_AHEAD_SCOPED` 默认 off；**不进默认、不作为性能收益**；分类：**机制局部验证 / CPU 与帧收益未验证**。
+- 下一步（按成本排序）：(1) 给别名守卫加原子计数（每次 title_write 的 `shown_elsewhere_in` 调用/耗时）确认它是否吃掉收益；(2) 用更便宜的 gate：全局 `pages_twice==0` 时直接走 scoped（一次检查），否则全清；或把别名检查降到每提交一次而非每写一次；(3) 若仍无净收益，回退此原型，转 Phase B 备选 **declarations 线性扫描→二分**（更小但更安全，已有测试基础）。
+- 之前 pair 2/3/6 的无效原因（新 shader 文件、设备移除）属于已知环境类，与开关无关；on 臂全绿说明开关本身不引发崩溃。

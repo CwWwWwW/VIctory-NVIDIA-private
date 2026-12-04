@@ -4767,6 +4767,37 @@ impl Deferred {
         self.filled.clear();
         self.constants.clear();
     }
+
+    /// [`HostList::title_written`] for a write of known extent: with
+    /// [`ahead_scoped`], only the answers whose title range the write touches are dropped (a
+    /// refresh of a range outside it would still find the same bytes); otherwise as before.
+    fn title_written_at(&mut self, at: usize, len: usize) {
+        self.title_written_at_scoped(at, len, ahead_scoped());
+    }
+
+    /// [`HostList::title_written_at`] with the switch passed in (tests take the scoped path
+    /// without the process-wide switch).
+    fn title_written_at_scoped(&mut self, at: usize, len: usize, scoped: bool) {
+        // A page shown at several addresses can carry this write to a range this one does not
+        // touch; the view table is the only authority on that, so scoping falls back to the full
+        // clear whenever the range is aliased (also for pages in more than MANY_VIEWS views,
+        // which the view query leaves out).
+        //
+        // `gpu_written` is still cleared whole: declarations are cheap and the reason the old
+        // path cleared it on every write is not documented (task-97 F4).
+        if !scoped || title_write_aliased(at, len) {
+            return self.title_written();
+        }
+        self.refreshed
+            .retain(|&(_, a, n)| !title_write_touches(at, len, a, a.saturating_add(n)));
+        self.filled
+            .retain(|&(a, n), _| !title_write_touches(at, len, a, a.saturating_add(n as usize)));
+        self.constants
+            .retain(|&(a, n), _| !title_write_touches(at, len, a, a.saturating_add(n)));
+        self.gpu_written.clear();
+        // `textures` is deliberately not touched: the old full clear left these first-use keys
+        // alone and they choose upload vs zeros for later copies (task-97 F3).
+    }
     /// Clears all recorded entries while preserving heap allocations for reuse.
     fn clear(&mut self) {
         give_chunks(std::mem::take(&mut self.plane_uploads));
@@ -12241,19 +12272,29 @@ impl HostList {
         // A copy that goes on where the one recorded just before it ended,
         // source and destination both: with `join_copies` the two are one
         // step.
-        if let Some(Step::Copy(d, s, n)) = deferred.copies.last_mut()
-            && continues((*d, *s, *n), (dst as usize, src as usize, len))
-        {
+        let joins = deferred.copies.last().is_some_and(|last| match last {
+            Step::Copy(d, s, n) => continues((*d, *s, *n), (dst as usize, src as usize, len)),
+            _ => false,
+        });
+        if joins {
             COPIES_JOINED[1].fetch_add(1, Ordering::Relaxed);
             if join_copies() {
-                *n += len;
+                // The joined step covers this copy's destination range too: invalidate it
+                // exactly as the unjoined path would before the lengths are joined
+                // (task-97 F1: the old full clear made the early return harmless).
+                deferred.title_written_at(dst as usize, len);
+                if let Some(Step::Copy(_, _, n)) = deferred.copies.last_mut() {
+                    *n += len;
+                }
                 return;
             }
         }
         deferred
             .copies
             .push(Step::Copy(dst as usize, src as usize, len));
-        deferred.title_written();
+        // A copy writes exactly this title range, so only its answers need dropping when the
+        // scoped switch is on (a refresh outside it would find the same bytes).
+        deferred.title_written_at(dst as usize, len);
         self.changed_something();
     }
 
@@ -13016,7 +13057,7 @@ impl HostList {
                         copies += 1;
                     }
                     batch.fill();
-                    batch.title_written();
+                    batch.title_written_at(dst, len);
                     // Into a heap's records: the rounds asked for earlier
                     // did not see it (`crate::heap_marks`).
                     if crate::heap_marks::on() && crate::descriptor::in_shader_heap(dst, len) {
@@ -13066,7 +13107,7 @@ impl HostList {
                     let free = !touches(air, p.src, p.src + p.len) && !touches(air, p.dst, p.dst + p.len);
                     batch.fill();
                     if free {
-                        batch.title_written();
+                        batch.title_written_at(p.dst, p.len);
                     }
                     let kept = batch.forwards.iter().any(|f| f.copy == (n, i));
                     match p.prepare(free, kept) {
@@ -13175,6 +13216,30 @@ fn next_epoch() -> u64 {
 
 /// A table by a copy's address.
 pub(crate) type ByCopy<T> = std::collections::HashMap<usize, T, std::hash::BuildHasherDefault<AddressHash>>;
+
+/// Whether a title write of `len` bytes at `at` overlaps `[a, b)`.
+fn title_write_touches(at: usize, len: usize, a: usize, b: usize) -> bool {
+    if len == 0 {
+        return false;
+    }
+    let hi = at.saturating_add(len);
+    a < hi && at < b
+}
+
+/// Drops the refreshed-ahead answers whose title span a write of `len` bytes at `at` touches
+/// ([`ahead_scoped`]).
+fn drop_ahead_outside(ahead: &mut ByCopy<(usize, usize)>, at: usize, len: usize) {
+    ahead.retain(|_, &mut (a, b)| !title_write_touches(at, len, a, b));
+}
+
+/// Whether the title range `[at, at + len)` is shown at other addresses (or in more than
+/// [`crate::watch::MANY_VIEWS`] views): a write there can change bytes outside its own range,
+/// so the scoped invalidation falls back to the full clear.
+fn title_write_aliased(at: usize, len: usize) -> bool {
+    let end = at.saturating_add(len);
+    !crate::inplace::shown_elsewhere_in([(at, end)]).is_empty()
+        || crate::inplace::shown_in_too_many_views_in([(at, end)])
+}
 
 /// A hash for addresses of ours: the bits that tell them apart, spread. The
 /// tables it serves are asked 40,000 times a frame, and hold no one's keys
@@ -13682,6 +13747,15 @@ fn front_sift() -> bool {
     *ON.get_or_init(|| crate::switch::on("VICTORY_FRONT_SIFT"))
 }
 
+/// A title write of known extent drops only the refresh answers whose title range it touches,
+/// keeping the rest (`VICTORY_AHEAD_SCOPED`; off by default, where every write clears them all).
+/// The watch journal has already been told the written range ([`crate::watch::wrote`]), so a
+/// kept answer for a range outside it still finds the same bytes.
+fn ahead_scoped() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| crate::switch::on("VICTORY_AHEAD_SCOPED"))
+}
+
 /// [`front_sift`]: the spans that may copy something, in their order.
 fn sift_front(spans: Vec<(std::sync::Arc<crate::shadow::Shadow>, usize, usize)>) -> Vec<(std::sync::Arc<crate::shadow::Shadow>, usize, usize)> {
     use std::sync::atomic::AtomicBool;
@@ -14097,6 +14171,23 @@ impl Batch {
     fn title_written(&mut self) {
         self.flush();
         self.ahead.clear();
+        self.textures.clear();
+    }
+
+    /// [`Batch::title_written`] for a write of known extent (`VICTORY_AHEAD_SCOPED`): only the
+    /// copies whose refreshed-ahead span the write touches lose their answer.
+    fn title_written_at(&mut self, at: usize, len: usize) {
+        self.title_written_at_scoped(at, len, ahead_scoped());
+    }
+
+    /// [`Batch::title_written_at`] with the switch passed in (tests take the scoped path
+    /// without the process-wide switch).
+    fn title_written_at_scoped(&mut self, at: usize, len: usize, scoped: bool) {
+        if !scoped || title_write_aliased(at, len) {
+            return self.title_written();
+        }
+        self.flush();
+        drop_ahead_outside(&mut self.ahead, at, len);
         self.textures.clear();
     }
 
@@ -19621,6 +19712,64 @@ mod batch {   // Batch::texture_due lives here; `mod tests` is already taken at 
         let mut next = Batch::default();
         assert!(next.texture_due(&a));
     }
+
+    #[test]
+    fn a_scoped_title_write_drops_only_the_refresh_answers_it_touches() {
+        let mut d = super::Deferred::default();
+        d.refreshed.insert((1, 100, 10)); // inside the write
+        d.refreshed.insert((2, 200, 10)); // beside it
+        d.filled.insert((100, 10), 0); // inside the write
+        d.filled.insert((300, 10), 0); // beside it
+        d.gpu_written.insert((3, 200, 10)); // declarations are cleared whole
+        d.textures.insert(7); // first-use keys the old clear left alone (task-97 F3)
+        d.title_written_at_scoped(100, 10, true);
+        assert!(!d.refreshed.contains(&(1, 100, 10)), "the touched answer is dropped");
+        assert!(d.refreshed.contains(&(2, 200, 10)), "the answer beside it is kept");
+        assert!(!d.filled.contains_key(&(100, 10)), "the touched fill is dropped");
+        assert!(d.filled.contains_key(&(300, 10)), "the fill beside it is kept");
+        assert!(d.gpu_written.is_empty(), "declarations are cleared whole");
+        assert!(d.textures.contains(&7), "first-use keys are not touched");
+    }
+
+    #[test]
+    fn the_off_path_still_clears_everything_but_first_use_keys() {
+        let mut d = super::Deferred::default();
+        d.refreshed.insert((2, 200, 10));
+        d.filled.insert((300, 10), 0);
+        d.gpu_written.insert((3, 200, 10));
+        d.textures.insert(7);
+        d.title_written_at_scoped(100, 10, false);
+        assert!(d.refreshed.is_empty());
+        assert!(d.filled.is_empty());
+        assert!(d.gpu_written.is_empty());
+        assert!(d.textures.contains(&7));
+    }
+    #[test]
+    fn a_title_write_touches_only_the_ranges_it_overlaps() {
+        assert!(super::title_write_touches(100, 20, 110, 130), "inside");
+        assert!(super::title_write_touches(100, 20, 90, 105), "overlapping the start");
+        assert!(super::title_write_touches(100, 20, 115, 200), "overlapping the end");
+        assert!(super::title_write_touches(100, 20, 80, 200), "covering the write");
+        assert!(!super::title_write_touches(100, 20, 120, 130), "after, touching none");
+        assert!(!super::title_write_touches(100, 20, 80, 100), "before, touching none");
+        assert!(!super::title_write_touches(100, 0, 0, usize::MAX), "an empty write");
+    }
+
+    #[test]
+    fn a_scoped_write_keeps_the_refreshed_ahead_answers_beside_it() {
+        let mut ahead: super::ByCopy<(usize, usize)> = super::ByCopy::default();
+        ahead.insert(1, (100, 200));
+        ahead.insert(2, (200, 300));
+        ahead.insert(3, (50, 60));
+        super::drop_ahead_outside(&mut ahead, 150, 20);
+        assert_eq!(ahead.get(&1), None, "the answer the write lands in is dropped");
+        assert_eq!(ahead.get(&2), Some(&(200, 300)), "the next copy's answer is kept");
+        assert_eq!(ahead.get(&3), Some(&(50, 60)), "the earlier copy's answer is kept");
+        super::drop_ahead_outside(&mut ahead, 250, 10);
+        assert_eq!(ahead.get(&2), None, "a later write drops its own answer");
+        assert_eq!(ahead.get(&3), Some(&(50, 60)), "the untouched answer stays");
+    }
+
 
     /// The hashing a submission does for textures in physical-page memory,
     /// with every list checking the textures it samples (before) and with

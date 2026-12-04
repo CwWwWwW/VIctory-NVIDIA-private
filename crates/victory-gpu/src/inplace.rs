@@ -1563,6 +1563,33 @@ pub(crate) fn shown_elsewhere_in(spans: impl IntoIterator<Item = (usize, usize)>
     out
 }
 
+/// Whether any page of the spans is shown in more than [`crate::watch::MANY_VIEWS`] views, which
+/// [`shown_elsewhere_in`] leaves out: a scoped invalidation must then fall back to the full clear.
+pub(crate) fn shown_in_too_many_views_in(spans: impl IntoIterator<Item = (usize, usize)>) -> bool {
+    let v = views();
+    if v.pages_twice == 0 {
+        return false;
+    }
+    for (start, end) in spans {
+        if start >= end {
+            continue;
+        }
+        let first = v.views.range(..=start).next_back().filter(|(base, view)| *base + view.0 > start).map(|(base, _)| *base);
+        for (&base, &(bytes, section, offset)) in v.views.range(first.unwrap_or(start)..end) {
+            let from = start.max(base) & !(K64 - 1);
+            for page in (from..end.min(base + bytes)).step_by(K64) {
+                let Some(shown) = v.pages.get(&(section, offset + (page - base) as u64)) else {
+                    continue;
+                };
+                if shown.len() > crate::watch::MANY_VIEWS {
+                    return true;
+                }
+            }
+        }
+    }
+    false
+}
+
 /// If `[start, start + len)` (rounded up to 64 KiB pages) is completely mapped
 /// from one physical `Section` and at least one of its pages is currently
 /// aliased at another virtual address (`shown.len() >= 2`), returns
