@@ -331,16 +331,9 @@ task-94 用同一个 release 二进制（02C71620）重新翻译并对照 2026-1
 **已排除/不重复**：先取 hash（已是设计）、twin 字节（399MB，run 75 已移除）、fetch 去重（实测 0.0MB）、更大/batch fetch（已是每 landing 一个 list、~0.7–0.8MB/fetch）、默认 RELAY_COPY=1（launcher 已默认）。
 
 **下一步（按任务建议排序）**：
-## A.25 单遍合并 compare：shader+WARP 测试完成，wiring 遇到 batch/non-batch 路径问题（WIP，默认 off）
+## A.26 单遍 page compare 的 batch 版完成（WARP 等价测试通过），但开关臂仍 device removal（WIP）
 
-**已完成**：
-- `CARD_COMPARE_PAGE`（8 个 root constants）：一遍里对每 64 KiB piece 的 16 个 title 4 KiB 页各哈希一次（4 线程/页、16B 对齐交织），thread<16 比较/存储页 hash（存到 coarse hash 之后的 sub 区），并汇总页 hash 得到整 piece hash；thread0 写 coarse flag dword（bit0=mask!=0，其余为 folded）和第二半区 16-bit mask。mode 0/1/2 语义与粗 compare 一致。
-- `CardShared::page` pipeline（仅开关时创建）+ `card_pass` 的 page 模式（callers 已绑定的 slot 1/2/3 与 page RS 完全一致）。
-- 新 WARP 测试 `warp_card_compare_page_flags_pages_and_pieces`：mode 0/1/2、页位、flag==(mask!=0)、skew 映射全部通过；顺带修掉了一个 **groupshared 复用竞态**（page hash 与 mask bit 共用 `parts[]`，导致页 4–7 的 hash 被并发 bit 写入污染；两个 shader 都改为独立的 `page_hashes[16]` / `page_bits[16]`）；`victory-gpu` 套件 **1027 passed / 0 failed / 62 ignored**。
-
-**wiring 试验（未成功，开关默认 off）**：
-- 第一版把 switch-on 的 batch 路径关掉、改用 per-span page 非 batch 派发（sync+check）→ **两臂连续 device removal 0x887A0006**（C2、C3）。
-- 用 `VICTORY_SUBHASH_BISECT=nopage`（page 模式关闭、batch 恢复）复测 → **C4 有效通过**（world reached、failure 0、warm gate PASS）。
-- 结论（推断）：非 batch 的 compare 录制路径在当前代码里与 page/coarse 混绑时不稳定；且如果只替换部分 compare（batch 组仍走 coarse），mask 会缺失导致 relay 误取。因此单遍方案必须提供 **batch 版 page shader**（`CARD_COMPARE_PAGE_BATCH`，jobs 表驱动，替换 `CARD_COMPARE_BATCH` 的所有 dispatch），不能简单禁用 batch。
-
-**当前代码状态**：page shader、pipeline、card_pass page 模式、WARP 测试、groupshared 修复都在；`card_batch()` 已恢复原样（不再因 switch 关闭 batch）；switch-on 的完整 page 路径暂不可用（默认 off 不受影响）。下一步：实现 `CARD_COMPARE_PAGE_BATCH` + 在 sync/check 的 batch 分支替换 dispatch，然后同一 A/B 协议验证 check GPU ≈1.0–1.3 ms、fetch ≈3 MB。
+- 新增 `CARD_COMPARE_PAGE_BATCH`：与 `CARD_COMPARE_BATCH` 相同的 slot 布局（t0 copy、t1 jobs、u0 hashes、u1 differs），每 group 处理一个 `[piece, out_at]` job；constants 6 个（skew、size、job_base、compare、sub_base、mask_half），一遍内完成页 hash、页 mask、piece hash、coarse flag。`CardShared::page_batch` 仅开关时创建。sync/check 的 batch dispatch 在开关时改走 `card_page_batch_pass`（同绑定）。
+- 新 WARP 测试 `warp_card_compare_page_batch_matches_single_pass`：与 per-span page compare 的 coarse dword、mask、已存储 hash 逐字节相等；mode 0/1/2、页位、skew 全部通过。`victory-gpu` 套件 **1028 passed / 0 failed / 62 ignored**。
+- **开关臂仍失败**：C5 探针再次 0x887A0006 device removal（world_reached=False）。C4（nopage、batch 开）曾有效通过，说明问题出在 page 模式本身（page batch 或 page non-batch 某一路径），尚未定位到最小复现。
+- 当前状态：page shader/测试/管线/wiring 都在，**默认 off、默认路径不受影响**；开关打开路径尚不可用，已如实记录。下一步：用 `nopagebatch`/`nopagepass` 二选一 bisect 定位（page batch vs page non-batch），若不能稳定修好则归档为“未验证原型”并回退 wiring。

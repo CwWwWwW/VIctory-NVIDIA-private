@@ -1496,6 +1496,123 @@ void main() {
         assert_eq!(run(&mut warp, 1234, 1), vec![0, 0, 0]);
     }
 
+    /// The batched page compare ([`crate::host::CARD_COMPARE_PAGE_BATCH`]) must produce the same
+    /// coarse dwords, page masks and stored hashes as the per-span page compare, and its modes
+    /// must see changes exactly like it (jobs table, same bindings as the coarse batch).
+    #[test]
+    fn warp_card_compare_page_batch_matches_single_pass() {
+        let Some(gpu) = WarpHarness::new() else { return };
+        check_card_compare_page_batch(gpu);
+    }
+
+    fn check_card_compare_page_batch(mut warp: WarpHarness) {
+        let single = compile_cs(&warp.device, crate::host::CARD_COMPARE_PAGE).expect("CARD_COMPARE_PAGE must compile");
+        let batch = compile_cs(&warp.device, crate::host::CARD_COMPARE_PAGE_BATCH).expect("CARD_COMPARE_PAGE_BATCH must compile");
+        const PIECE: usize = 64 << 10;
+        const PIECES: u32 = 3;
+        let size = PIECE * PIECES as usize;
+        let sub_base = (size / PIECE + 2) * 16;
+        let hash_bytes = sub_base + (PIECES as usize + 2) * 256;
+        let masks = crate::host::SUB_MASKS as usize;
+        let (_now, now_ptr, now_gpu) = warp.shared_buffer(size as u64);
+        let (_hashes, hashes_ptr, hashes_gpu) = warp.shared_buffer(hash_bytes as u64);
+        let (_differs, differs_ptr, differs_gpu) = warp.shared_buffer((masks + 4 * PIECES as usize) as u64);
+        let (_jobs, jobs_ptr, jobs_gpu) = warp.shared_buffer(8 * PIECES as u64);
+        let content: Vec<u8> = (0..size).map(|i| (i * 31 + i / 251) as u8).collect();
+        // SAFETY: the mappings hold the buffers.
+        unsafe {
+            std::ptr::copy_nonoverlapping(content.as_ptr(), now_ptr, size);
+            for piece in 0..PIECES as usize {
+                jobs_ptr.cast::<u32>().add(piece * 2).write_volatile(piece as u32);
+                jobs_ptr.cast::<u32>().add(piece * 2 + 1).write_volatile((piece * 4) as u32);
+            }
+        }
+        let read = || -> (Vec<u32>, Vec<u32>) {
+            // SAFETY: as above.
+            unsafe {
+                let f = (0..PIECES as usize)
+                    .map(|piece| differs_ptr.cast::<u32>().add(piece).read_volatile())
+                    .collect();
+                let m = (0..PIECES as usize)
+                    .map(|piece| differs_ptr.cast::<u8>().add(masks + piece * 4).cast::<u32>().read_volatile())
+                    .collect();
+                (f, m)
+            }
+        };
+        let run_single = |warp: &mut WarpHarness, mode: u32| {
+            // SAFETY: our open list, live buffers; the mappings hold what is read and written.
+            unsafe {
+                warp.list.SetComputeRootSignature(&single.root);
+                warp.list.SetPipelineState(&single.pso);
+                let constants = [0u32, 0, size as u32, PIECES, 0, mode, sub_base as u32, masks as u32];
+                warp.list.SetComputeRoot32BitConstants(0, 8, constants.as_ptr().cast(), 0);
+                warp.list.SetComputeRootShaderResourceView(1, now_gpu);
+                warp.list.SetComputeRootUnorderedAccessView(2, hashes_gpu);
+                warp.list.SetComputeRootUnorderedAccessView(3, differs_gpu);
+                warp.list.Dispatch(PIECES, 1, 1);
+            }
+            warp.submit_and_wait();
+        };
+        let run_batch = |warp: &mut WarpHarness, skew: u32, mode: u32| {
+            // SAFETY: our open list, live buffers; the mappings hold what is read and written.
+            unsafe {
+                warp.list.SetComputeRootSignature(&batch.root);
+                warp.list.SetPipelineState(&batch.pso);
+                let constants = [skew, size as u32, 0, mode, sub_base as u32, masks as u32];
+                warp.list.SetComputeRoot32BitConstants(0, 6, constants.as_ptr().cast(), 0);
+                warp.list.SetComputeRootShaderResourceView(1, now_gpu);
+                warp.list.SetComputeRootShaderResourceView(2, jobs_gpu);
+                warp.list.SetComputeRootUnorderedAccessView(3, hashes_gpu);
+                warp.list.SetComputeRootUnorderedAccessView(4, differs_gpu);
+                warp.list.Dispatch(PIECES, 1, 1);
+            }
+            warp.submit_and_wait();
+        };
+        let reset = || unsafe {
+            // SAFETY: inside the mappings.
+            for piece in 0..PIECES as usize {
+                differs_ptr.cast::<u32>().add(piece).write_volatile(7);
+                differs_ptr.cast::<u8>().add(masks + piece * 4).cast::<u32>().write_volatile(7);
+            }
+            std::ptr::write_bytes(hashes_ptr, 0, hash_bytes);
+        };
+        // SAFETY: inside the mapping.
+        let set = |at: usize, value: u8| unsafe { now_ptr.add(at).write_volatile(value) };
+        let page_at = |piece: usize, k: usize| piece * PIECE + k * 4096 + 100;
+        // Mode 0 through the single pass, then mode 0 through the batch: the same bytes.
+        reset();
+        run_single(&mut warp, 0);
+        let (fs, ms) = read();
+        let single_hashes = unsafe { std::slice::from_raw_parts(hashes_ptr, hash_bytes).to_vec() };
+        reset();
+        run_batch(&mut warp, 0, 0);
+        let (fb, mb) = read();
+        let batch_hashes = unsafe { std::slice::from_raw_parts(hashes_ptr, hash_bytes).to_vec() };
+        assert_eq!(fs.iter().map(|d| d & 1).collect::<Vec<_>>(), fb.iter().map(|d| d & 1).collect::<Vec<_>>());
+        assert_eq!(ms, mb);
+        assert_eq!(single_hashes, batch_hashes);
+        // Mode 1 over what mode 0 stored: nothing changed.
+        let (f, m) = { run_batch(&mut warp, 0, 1); read() };
+        assert_eq!(f.iter().map(|d| d & 1).collect::<Vec<_>>(), vec![0, 0, 0]);
+        assert_eq!(m, vec![0, 0, 0]);
+        // A change in page 4 of the second piece: the batch flags its bit and the piece.
+        set(page_at(1, 4), content[page_at(1, 4)] ^ 0x40);
+        let (f, m) = { run_batch(&mut warp, 0, 2); read() };
+        assert_eq!(f.iter().map(|d| d & 1).collect::<Vec<_>>(), vec![0, 1, 0]);
+        assert_eq!(m, vec![0, 1 << 4, 0]);
+        let (f, m) = { run_batch(&mut warp, 0, 2); read() };
+        assert_eq!(f.iter().map(|d| d & 1).collect::<Vec<_>>(), vec![0, 0, 0]);
+        assert_eq!(m, vec![0, 0, 0]);
+        // A copy starting 1234 bytes into its first piece: a change inside the first piece's
+        // page 1 is that page's bit through the batch too.
+        let inside = 4096 - 1234 + 2000;
+        reset();
+        run_batch(&mut warp, 1234, 0);
+        set(inside, content[inside] ^ 0x40);
+        let (f, m) = { run_batch(&mut warp, 1234, 1); read() };
+        assert_eq!(f.iter().map(|d| d & 1).collect::<Vec<_>>(), vec![1, 0, 0]);
+        assert_eq!(m, vec![1 << 1, 0, 0]);
+    }
     /// The single-pass page compare ([`crate::host::CARD_COMPARE_PAGE`]): one pass writes the
     /// coarse flag dword (bit 0) and the 16-bit page mask, hashes every title 4 KiB page and
     /// derives the piece hash from them; modes 0/1/2 keep the hash semantics, and the flag is

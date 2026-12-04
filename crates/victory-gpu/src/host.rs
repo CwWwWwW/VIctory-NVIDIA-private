@@ -4208,6 +4208,8 @@ struct CardShared {
     sub: Option<(ID3D12RootSignature, ID3D12PipelineState)>,
     /// The single-pass page compare ([`CARD_COMPARE_PAGE`]) when `VICTORY_CARD_SUBHASH_KB=4`.
     page: Option<(ID3D12RootSignature, ID3D12PipelineState)>,
+    /// The batched variant ([`CARD_COMPARE_PAGE_BATCH`]) for the same switch.
+    page_batch: Option<(ID3D12RootSignature, ID3D12PipelineState)>,
     /// Batched piece-table variant ([`CARD_COMPARE_BATCH`]): collapses many
     /// scattered spans of one copy into a single dispatch.
     batch_root: ID3D12RootSignature,
@@ -4532,6 +4534,88 @@ void main(uint3 id : SV_GroupID, uint thread : SV_GroupIndex) {
 }
 "#;
 
+
+/// The batched variant of [`CARD_COMPARE_PAGE`]: one dispatch over a `[piece, out_at_bytes]` jobs
+/// table (same root signature slots as [`CARD_COMPARE_BATCH`]: t0 copy, t1 jobs, u0 hashes,
+/// u1 differs), one group a job, so the page and piece hashes are made once per piece and all
+/// consumers keep their bindings.
+pub(crate) const CARD_COMPARE_PAGE_BATCH: &str = r#"
+#define RS "RootConstants(num32BitConstants=6, b0), SRV(t0), SRV(t1), UAV(u0), UAV(u1)"
+cbuffer Batch : register(b0) {
+    uint skew;      // where the copy starts in its piece 0
+    uint size;      // the copy's buffer, in bytes (a multiple of 64 KiB)
+    uint job_base;  // byte offset of the first uint2(piece, out_at_bytes) job in `jobs`
+    uint compare;   // 0: store hashes; 1: compare; 2: compare and store
+    uint sub_base;  // where the pieces' 16 page hashes lie in `hashes`, in bytes
+    uint mask_half; // where the page masks lie in `differs`, in bytes
+};
+ByteAddressBuffer now : register(t0);
+ByteAddressBuffer jobs : register(t1);
+RWByteAddressBuffer hashes : register(u0);
+RWByteAddressBuffer differs : register(u1);
+groupshared uint4 parts[64];
+groupshared uint4 page_hashes[16];
+groupshared uint page_bits[16];
+[RootSignature(RS)]
+[numthreads(64, 1, 1)]
+void main(uint3 id : SV_GroupID, uint thread : SV_GroupIndex) {
+    uint2 job = jobs.Load2(job_base + id.x * 8u);
+    uint piece = job.x;
+    uint out_at = job.y;
+    uint page = thread >> 2u;
+    uint quarter = thread & 3u;
+    int b0 = int(piece * 65536u + page * 4096u) - int(skew);
+    int b1 = b0 + 4096;
+    int lo = max(b0, 0);
+    int hi = min(b1, int(size));
+    uint4 h = uint4(0x9E3779B9u, 0x85EBCA6Bu, 0xC2B2AE35u, 0x27D4EB2Fu) + (page * 4u + quarter);
+    if (lo < hi) {
+        uint lo16 = uint(lo) & ~15u;
+        uint hi16 = (uint(hi) + 15u) & ~15u;
+        [loop]
+        for (uint at = lo16 + quarter * 16u; at < hi16; at += 64u) {
+            h = (h ^ now.Load4(at)) * uint4(0x01000193u, 0x9E3779B1u, 0x85EBCA77u, 0xC2B2AE3Du);
+            h = h.yzwx ^ (h >> 15);
+        }
+    }
+    parts[thread] = h;
+    GroupMemoryBarrierWithGroupSync();
+    if (thread < 16u) {
+        uint4 s = parts[thread * 4u];
+        s = (s ^ parts[thread * 4u + 1u]) * uint4(0x01000193u, 0x9E3779B1u, 0x85EBCA77u, 0xC2B2AE3Du);
+        s = s.yzwx ^ (s >> 15);
+        s = (s ^ parts[thread * 4u + 2u]) * uint4(0x01000193u, 0x9E3779B1u, 0x85EBCA77u, 0xC2B2AE3Du);
+        s = s.yzwx ^ (s >> 15);
+        s = (s ^ parts[thread * 4u + 3u]) * uint4(0x01000193u, 0x9E3779B1u, 0x85EBCA77u, 0xC2B2AE3Du);
+        s = s.yzwx ^ (s >> 15);
+        uint at = sub_base + piece * 256u + thread * 16u;
+        uint bit = 0u;
+        if (compare != 0u) {
+            if (any(s != hashes.Load4(at))) bit = 1u;
+        }
+        if (compare == 0u || compare == 2u) hashes.Store4(at, s);
+        page_hashes[thread] = s;
+        page_bits[thread] = bit;
+    }
+    GroupMemoryBarrierWithGroupSync();
+    if (thread == 0u) {
+        uint4 p = uint4(0u, 0u, 0u, 0u);
+        [unroll]
+        for (uint s = 0u; s < 16u; ++s) {
+            p = (p ^ page_hashes[s]) * uint4(0x01000193u, 0x9E3779B1u, 0x85EBCA77u, 0xC2B2AE3Du);
+            p = p.yzwx ^ (p >> 15);
+        }
+        uint mask = 0u;
+        [unroll]
+        for (uint s = 0u; s < 16u; ++s) mask |= page_bits[s] << s;
+        if (compare == 0u || compare == 2u) hashes.Store4(piece * 16u, p);
+        uint folded = p.x ^ (p.y * 3u) ^ (p.z * 5u) ^ (p.w * 7u);
+        differs.Store(out_at, (folded << 1u) | ((compare != 0u && mask != 0u) ? 1u : 0u));
+        differs.Store(mask_half + out_at, mask);
+    }
+}
+"#;
+
 /// The hash [`CARD_COMPARE`] gives of a piece with its flag.
 #[cfg(test)]
 pub(crate) fn piece_hash(bytes: &[u8]) -> u32 {
@@ -4756,6 +4840,39 @@ void main(uint3 id : SV_GroupID, uint thread : SV_GroupIndex) {
     }
 }
 "#;
+
+/// Dispatches `count` pre-written `[piece, out_at_bytes]` entries via
+/// [`CARD_COMPARE_PAGE_BATCH`] (the single-pass page compare over the jobs table).
+///
+/// # Safety
+/// The list is open with the page batch's root signature, pipeline and buffers bound, and all
+/// job entries lie within `now`, `hashes`, and `differs`.
+#[allow(dead_code)]
+unsafe fn card_page_batch_pass(
+    list: &ID3D12GraphicsCommandList,
+    skew: u32,
+    size: u32,
+    first_job: u32,
+    count: u32,
+    mode: u32,
+) -> u64 {
+    const MOST: u32 = D3D12_CS_DISPATCH_MAX_THREAD_GROUPS_PER_DIMENSION;
+    let sub_base = crate::shadow::card_hash_coarse_bytes(u64::from(size)) as u32;
+    let mut done = 0u32;
+    let mut dispatches = 0u64;
+    while done < count {
+        let n = (count - done).min(MOST);
+        let constants = [skew, size, (first_job + done) * 8, mode, sub_base, SUB_MASKS];
+        // SAFETY: the caller's list and buffers.
+        unsafe {
+            list.SetComputeRoot32BitConstants(0, 6, constants.as_ptr().cast(), 0);
+            list.Dispatch(n, 1, 1);
+        }
+        done += n;
+        dispatches += 1;
+    }
+    dispatches
+}
 
 /// Whether multi-span rehash and compare passes on a carded copy are batched
 /// through [`CARD_COMPARE_BATCH`] (`VICTORY_CARD_BATCH=0`: off, per-span
@@ -8442,6 +8559,22 @@ impl Host {
             } else {
                 None
             };
+            let page_batch = if card_subhash() && !subhash_bisect("nopipe") {
+                let code = crate::hlsl::compile_for("card compare page batch", CARD_COMPARE_PAGE_BATCH, "main", "cs_5_1")?;
+                let bytes = code.as_slice();
+                let root: ID3D12RootSignature = self.device.CreateRootSignature(0, bytes)?;
+                let pso: ID3D12PipelineState = self.device.CreateComputePipelineState(&D3D12_COMPUTE_PIPELINE_STATE_DESC {
+                    pRootSignature: std::mem::transmute_copy(&root),
+                    CS: D3D12_SHADER_BYTECODE {
+                        pShaderBytecode: bytes.as_ptr().cast(),
+                        BytecodeLength: bytes.len(),
+                    },
+                    ..Default::default()
+                })?;
+                Some((root, pso))
+            } else {
+                None
+            };
             let sub = if card_subhash() && !subhash_bisect("nopipe") {
                 let sub_code = crate::hlsl::compile_for("card compare sub", CARD_COMPARE_SUB, "main", "cs_5_1")?;
                 let sub_bytes = sub_code.as_slice();
@@ -8465,6 +8598,7 @@ impl Host {
                     pso,
                     sub,
                     page,
+                    page_batch,
                     batch_root,
                     batch_pso,
                     jobs: (jobs, jobs_data as usize, JOBS),
@@ -8787,7 +8921,21 @@ impl Host {
                                     out = out.add(1);
                                 }
                             }
-                            let dispatches = card_batch_pass(list, runs[0].skew, size as u32, first_job, total_pieces, 0);
+                            let dispatches = if let Some((root, pso)) = shared
+                                .page_batch
+                                .as_ref()
+                                .filter(|_| !subhash_bisect("nopage"))
+                            {
+                                // SAFETY: the caller's list and buffers (the same slots as the
+                                // coarse batch).
+                                unsafe {
+                                    list.SetComputeRootSignature(root);
+                                    list.SetPipelineState(pso);
+                                    card_page_batch_pass(list, runs[0].skew, size as u32, first_job, total_pieces, 0)
+                                }
+                            } else {
+                                card_batch_pass(list, runs[0].skew, size as u32, first_job, total_pieces, 0)
+                            };
                             CARD_PASSES[0].fetch_add(dispatches, Ordering::Relaxed);
                         } else {
                             if bound_batch != Some(false) {
@@ -9033,8 +9181,21 @@ impl Host {
                                         out = out.add(1);
                                     }
                                 }
-                                let dispatches =
-                                    card_batch_pass(list, key.skew, key.size, first_job, total_pieces, key.mode);
+                                let dispatches = if let Some((root, pso)) = shared
+                                    .page_batch
+                                    .as_ref()
+                                    .filter(|_| !subhash_bisect("nopage"))
+                                {
+                                    // SAFETY: the caller's list and buffers (the same slots as the
+                                    // coarse batch).
+                                    unsafe {
+                                        list.SetComputeRootSignature(root);
+                                        list.SetPipelineState(pso);
+                                        card_page_batch_pass(list, key.skew, key.size, first_job, total_pieces, key.mode)
+                                    }
+                                } else {
+                                    card_batch_pass(list, key.skew, key.size, first_job, total_pieces, key.mode)
+                                };
                                 CARD_PASSES[2].fetch_add(dispatches, Ordering::Relaxed);
                             } else {
                                 if bound_batch != Some(false) {
