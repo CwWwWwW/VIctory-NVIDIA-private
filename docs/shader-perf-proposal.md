@@ -177,3 +177,8 @@ D3D12 内存语义（可见性/同步）出错会产生随机花屏/崩溃，必
 - shader 语料锚与 census：C:\work\victory-test\stage0-*.txt、census-*.tsv、hoist2-*.txt
 - A/B 协议脚本：C:\work\victory-test\ab5-protocol.ps1、ab7-protocol.ps1、ab8-protocol.ps1、run-perf.ps1、perf-stats.ps1、arm-compare.ps1
 - 关键测量口径与 cache/key 详情：docs/gdkx-shader-perf.md §2/§11/§12
+---
+
+## 10. 修正（2026-12-04，Phase A 审计）：P3 的 11.55% / 8.98× 是过期工件
+
+本报告 §0/§4 的“8 个 wave64 compute 程序 = 11.55% emitted IR、8.98× 膨胀”来自 2026-12-01 保存的旧翻译 `.dxil` 工件，不是当前 HEAD 的翻译器。Phase A 的 shader-lowering 审计用同一 release 二进制重新翻译后得到：同样 8 个程序在 HEAD 是 289,142 IR = 3.70%、聚合 2.20×；HEAD 的 wave64 程序整体 2.28×（低于 wave32 的 2.32×），guard_select 仅 0.87% IR；v_movreld 的 `4edee813` 仍然真实（959/1,929 selects，单程序可约 −34% IR），但语料总量 <0.05%。因此 P3 不应按“11.55% 可省”开工作线；任何 emitted-code 统计必须重新翻译或使用 `census-base447.tsv` 家族，不要引用 `shaders-r2\*.dxil` 旧工件。详见 `docs/perf-audit-phase-a.md` A.12。

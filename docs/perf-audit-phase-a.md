@@ -17,7 +17,7 @@
 
 ## A.2 计时定义（SOURCE-CONFIRMED，crates/victory-gpu/src/host.rs）
 
-帧率报告行：当 present 后经过 ≥1 s 时打印（host.rs:15684-15705）。`fps = frames/elapsed`，`ms = elapsed*1000/frames`，其中 frames = 该窗口的 present 次数、elapsed 自上次报告起算。**ms/frame 是 present-to-present 间隔（含我们提交线程的工作和卡空闲），不是 GPU 执行时间**。
+帧率报告行：**每 5 s 打印一次**（host.rs:15874-15875 的 5 s 门），但行内数值来自**最近约 1 s** 的窗口（1 s 门在 host.rs:15686-15689 计算并 swap 计数器；其余 4/5 样本被丢弃、不做平均）。`fps = frames/elapsed`，`ms = elapsed*1000/frames`，frames = 该 1 s 内 present 次数。**ms/frame 是 present-to-present 间隔（含我们提交线程的工作和卡空闲），不是 GPU 执行时间**。独立的 1 s 行是 `frame times:` 和 card clock 行。
 
 | 报告字段 | 来源计数器 | 定义（源码） |
 |---|---|---|
@@ -60,3 +60,161 @@
 2. 按 bench-audit 的配方，在内存条件允许时跑一次低开销诊断，确认当前 card idle behind us、各 PREPARING/COPY_BACK 值的现状。
 3. 从 CPU 低风险 reuse（ranges/declarations）中选 1 个做 Phase B 原型；shader 侧先用 per-pipeline card meter 确立热度（Phase C 前置）。
 4. 按目标要求为每个原型保留 revert/开关，并单独 A/B。
+## A.7 task-92 结论（branch/copy-bridge/memory-separation 审计；只读，已完成）
+
+### A.7.1 ref 拓扑（EXPERIMENTALLY-VERIFIED，本地 git）
+- private/feat/copy-bridge-elimination（32b0748）与 private/feat/gpu-memory-separation（4fb7197）**内容完全相同**（tree 都是 da958428…），只是历史不同（16-commit phase 历史 vs 3-commit squash）；两者与 HEAD 无 merge base（历史不同源）。
+- 真正的“移植”发生在 userfork/main（63b902fe）→ 主线 829188e 之上的三个内容适配 commit：c9887c4、53094eb、56dd8d8（ps：56dd8d8 是 HEAD 的祖先）；**没有任何 private commit 进入 HEAD 历史**，HEAD 在此基础上另有 755 个后续 commit（2026-11-29→12-04）。
+- 符号级核对：private 的机制在 HEAD 全部存活且被扩展（openability、SectionView、place_fallback、NoDirect、HeapClass、title_memory_freeing、defer_gpu_write、PLACED、VICTORY_INPLACE 等）；HEAD 另有 PRIVATE_REGIONS、section_heaps、in_place_let_go_now、release_placed 等后续新增。**没有 private 实现被移植丢失。**
+
+### A.7.2 HEAD 当前默认与已完成工作（DOCUMENT-SUPPORTED，仓库运行记录；代码点 SOURCE-CONFIRMED）
+- Direct class **默认开启**（VICTORY_INPLACE=3；inplace.rs:93-99，170d667 于 12-01 打开）。交错 A/B：on 44/48 windows、288/310 MB placed、失败 0；off 0 placed；曾因整 512MB run 尺寸导致 0x887A0005，已用 16MiB heap cap + admission min(2/3 free,15% budget) 修复。
+- 稀疏 pre-state / 文件后备 arena **已发货**（shadow.rs:781-790；“shipping: sparse” 打印于 host.rs:16170）；no-mirror class 默认开（1,348 copies/518MB 无 CPU 侧，promoted 2,304/397MB，mirrors 351MB 文件分配，失败 0）。S4.2 删除了 eager dense mirror。
+- 窗口网格：默认 4MiB→256KiB（windows 943/5,768MB → 6,179/2,650MB；PC 内 copies 4,750→2,518MB，+20s，失败 0），后续 §50 的 64KiB 已 opt-in。
+- Send-cluster Tier-1 经 launcher 默认（play.rs:63）：calls −63…−77%，card part −4…−8ms。
+- 负结果（全部 off，不得无新证据重试）：carded Direct 7,438 ms/帧；mapped class 505/515 ms/帧（控件 banded 161.2/408.6）；send-direct V1′ 291s 到世界；send spans take 不变（10.2/10.9→11.0/11.0ms）；heap-sync G1 +18% 且 removal 不降；due-index 降 waits 不降帧；slot-evict 无帧收益；S2 list writer、exact-word differential sends。
+- **card term 已在底部**：44.3/54.8/62.9 ms/帧 = send take 29.2/30.1/45.2ms（18.3/21.7/19.8MB）+ recording；take 的 setup 16.4–22.8ms **全部是 declarations**（declare_pre_state 15.8–18.6ms，占 75–95%）；并行声明填充已测无效并回退；GPU busy 57–84%，idle-behind-us 10–20ms/帧。
+- 设备移除类 0x887A0006 仍 OPEN；同控重复跑可差 ~2×（identical controls 5.84–10.83 fps），跨主机不能直接比较。
+
+### A.7.3 剩余/未完成（与当前实现对照后）
+1. **Composed placement**：整窗口无法 cover 有洞的 page-pool 窗口（1,335 次请求中 959 有洞、250 无 section view、63 分散、0 import/commit/host）；Direct 已放 288–310MB，下一步是多 part 组合放置（direct-class-review §4、design §44）。
+2. **把 placement.rs 策略接进分配路径**（目前是 dead code，仅 residency.rs:815 打一行）：用 RTX 5050 Laptop 实测 bus 表（Direct 9.9/2.1 GB/s vs Device 340/108，34–51×）替代尺寸阈值与“永久拒绝”latch（shadow.rs:1875）。
+3. **copy-back/landing 与 finer hashes**：landing 线程 20–23.6ms busy + 35ms waiting，copy-back 8.9–19ms，piece 64KiB；需要先做 read-watch class 诊断，再试 4KiB sub-hash（U0/U2/U6）。
+4. **Declarations off the submitting thread**：15.8–29.5ms/帧，是最大可减 CPU 项；并行填充失败，需要先做 merge/pending/relay 的顺序证明，再做成可回退 switch。
+5. U1 card-steps refusal 收口（未 256 对齐、texture reads、source-distance/step 限制）。
+6. U3 单侧 mapped class（VICTORY_WC_BAR/VICTORY_WINDOWS_BAR_MB 存在、off、无 e2e 结果）。
+7. 窗口 64KiB + tails 的安静机器测量与窗口身份正确性评审。
+8. by-address one-buffer/device-local arena（VICTORY_ARENA_ONE 默认 off）。
+9. **文档卫生**：copy-bridges.md / memory-separation.md / memory-separation-window-budget.md 自 56dd8d8（11-29）后未更新，已与 HEAD 相差 755 commit，其中 “switches off by default”、“VICTORY_INPLACE default 0”、“REGION_MOST 512MiB” 等已过时；unified-memory-audit.md 锚定的 tree 32ecacf 在本 clone 不存在。
+
+### A.7.4 对后续 Phase 的影响
+- 内存/复制方向的“大机制”大多已试过并多为负（见 A.7.2），剩余机会集中在 composed placement、placement policy 接线、declarations 调度、copy-back/finer hash、card-steps refusal 这 5 项；其中 **declarations** 与 **copy-back/landing** 属 P1/P3，需先有低开销诊断与正确性论证。
+- 本机器同一控制臂可差 ~2×，因此任何单臂或短序列结果都不足为证；Phase B/C 的 A/B 必须沿用严格 gate 与 banded 统计，且优先选择“机制清楚、可开关、影响可计数”的改动。
+## A.8 task-96（benchmark/measurement 审计）结论与 Phase A 诊断配方
+
+### A.8.1 计时/计数器精确语义（SOURCE-CONFIRMED，host.rs；EXPERIMENTALLY-VERIFIED 用 ab8 日志复核）
+- **fps 行：每 5 s 打印、数值是最近 1 s 的单样本**（5 s 门 host.rs:15874-15875；1 s 门 :15686-15689 计算/swap；:15719-15736）。此前“每秒打印”的注释/文档是错的。
+- **frame times 行：真 1 s**（:15482-15501，:15692 打印）；N=该秒 present 次数，重场景 n≈7–8 → p95 与 p99 都等于最大值（n≤8 时 p99=max；n≤11 时 p95=max）。
+- **card clock 行：1 s**（:1691-1699，:15766 打印）；idle=[0]、behind=[1]（card idle behind us，唯一可靠的 CPU 暴露指标）、stood=[2]；busy%=100*(1-idle/ms)。卡 meter 只计经 card_sent 的直接队列（copy queue/title compute 不计），idle 因唤醒延迟略被低估。
+- **on the GPU = SUBMISSION_US[1] = 等待 GPU 的 CPU 时间**（含 relay/async settle），不是 GPU 执行时间；cardmeter 行才是 per-list GPU 时间（默认开、1 s、延迟 1000 ms 读回、ring 满丢对）。
+- **preparing = SUBMISSION_US[0]**（started→prepared 减 settle 等待），**包含 copies+textures**（大多嵌套）；copies=PREPARING[0]/[1]，textures=PREPARING[2]/[3]（并行 refresh 时二者非严格不相交，见 host.rs:14216-14221/14306-14316）。copy-back=COPY_BACK[0]/[1]（relay 路径计整个 landing span，sync 路径只计 copy-back，定义不一致）。
+- **5× 除数陷阱确认真实**：READ_STAT/READ_BUCKETS/SMALL_READERS/READ_SITES、send SPAN_CENSUS/SPAN_STATS 计数器只在 5 s 块里 drain（host.rs:16314-16361；send.rs:655-727），却除以最近 1 s 的 frames → 所有“每帧”绝对值约高 5×；比值（ns/call、MB/call）不受影响。
+- **procmem 常开开销**：每 5 s 一次地址空间 VirtualQuery 全走（procmem.rs:194-215），实测 140–577 ms（中位 361 ms）/5 s ≈ 单核 7%，是默认跑里最大的 instrumentation。
+- **always-on**：process memory + host ledger 5 s、card meter 1 s、present budget 1 s、memory, the same bytes in host copies ~10 s。diagnostics feature 才有 copystat/waiting-for-pipelines 等；**发布构建没有 waiting for pipelines**。
+
+### A.8.2 harness 现状与缺陷（SOURCE-CONFIRMED）
+- run-perf.ps1：支持 -Preload/-CacheDir/-WarmGate（阈值 MinHits/MaxMisses/MinLibraryBytes/MinEarlyPipelines/MinPipelinesLoaded）；-CacheDir **只做文件统计，不设置 VICTORY_CACHE_DIR**（调用方必须自己经 --set/env 传入）。
+- world 检测：auto-enter 读标题栏 draws/frame，首次 ≥200 记 worldAt，之后还需 >30 s 才写 “world reached”；layer 自己的 `the world:` 行可兜底但 summary 的 world_reached 仍为 False。
+- **无效跑判定不完整**：failure_lines 会统计但不 gate；只有字面 `device removed` 成为 failure_class，OOM（E_OUTOFMEMORY/out of memory）**不会**让 gate 失败；ms_median/ms_p95 是整轮（含加载/菜单/stall），不能当 A/B 指标；card_idle_ms/card_busy_pct 只取最后一条 1 s line。
+- Summary 的 ^key= 解析与多字段一行（cache_lines=… cache_hits=…）冲突，导致 ab4/6/7/8 的 cache_hits=?；before/after shader 文件比较 O(n²) 约 +10–20 s wall。
+- 窗口统计（perf-stats/arm-compare）：world=首个 draws≥500 的 5 s 行，窗口=world+30 s→日志末；frame_ms_weighted=Σ(med·n)/Σn；p95_median=各 1 s p95 的中位；split-stats/t1-stats 是整轮中位、不可用。
+- **MDE（最重要）**：同配置重复块 CV 12–32%，n=6–8 时 MDE(80%) ≈24–59%；同控重复实测 2.6–3.3× 差（df-ctrl1..6 119.2–313.7 ms；dq-ctrl1..8 114.9–380.4 ms）。<15% 的帧率结论不可信，<2% 需 700–4,800 runs/arm。**Phase A 单跑只能描述现状，不能宣称改进。**
+- 无效跑历史：939 个 summary 中 864 world-reached（92%）、166 有 failure_lines（17.7%）、75 no-world（8.0%）；当前 exe 的 14 个 summary 里 gate 4 PASS/10 FAIL。
+- **现成预热控制缓存**：C:\work\victory-test\ab5-cache-ctl = 25,850 shader 文件 + host-pipelines.bin 20,542,212 B + early-pipelines 2,051 行（ab8 gate 曾 PASS，new files=0）。
+
+### A.8.3 推荐的单跑诊断（本轮正在执行）
+- 内容：复制 ab5-cache-ctl 到 C:\work\victory-test\diag-phaseA-cache（保留 A/B 缓存原样）→ run-perf.ps1 -Name phaseA-diag-1 -Fps 120 -GameplaySeconds 45 -MaxSeconds 700 -Route '5-10:W,10-12:L,12-18:W' -CacheDir <diag cache> -WarmGate -ExtraSet 'VICTORY_CACHE_DIR=<diag cache>,VICTORY_MEMORY_TRACE=1,VICTORY_PREP_WHO=1,VICTORY_LIBRARY_SAVE_BUSY_S=600'。
+- 读：summary（world/failure/warm_gate/invalid_reasons/hits/misses/early/library）、perf-stats（frame_ms_weighted/p95/prep/gpu/draws/window）、card clock 行（busy%、idle、behind、stood）、preparing per frame 行、PREP_WHO 的 card term 拆分、frame_times 1 s、cardmeter by-kind/table、procmem + memory trace、cache/pipeline 行。
+- 有效性过滤（全部满足才解释）：exe hash 02C7…；world_reached 或 layer_world_frame>0；failure_lines=0（OOM 要人工排除）；warm_gate=PASS（或仅 new_shader_files 小 N 且 misses=0/hits≥2000，则只用于 in-world）；window_secs≥40 且 ≥10 条 frame times；draws_median 在 3,000–5,000；内存压力过滤：PC free ≥1,000 MB 占 ≥80% 样本、commit <~17 GB；否则标 INVALID (OOM-risk)/pressure-degraded。
+- 预期：历史 A–F（DOCUMENT-SUPPORTED，待本次复核）preparing 71.7–76.9ms = copies 12.2–14.1ms/34–38MB + textures 0.5–2.5ms；copy-back 8.9–11.4ms/1.1–1.2MB；card 57–84% busy、idle-behind-us 10–20ms；card term 44–63ms = setup 16–29（declarations 15.8–18.6）+ take + recording。
+
+### A.8.4 值得加的计数器（按价值/成本排序，全部为加法 atomics，无语义改动）
+1. **打印已存在但被丢弃的 CARD_STATS[0..6]**（shadow.rs:2001 定义；host.rs:8304-8305/8993/9131-9134/9449 递增；consumers 只用到 [7]/[8]）：每帧 ranges 发送/哈希/比较/取回/wait µs —— 免费得到“扫描 vs 变化 vs 字节”三个关键量。
+2. procmem 增加 PageFaultCount 与系统空闲内存到 5 s 行 → 让“paging 导致 invalid”可自动判定。
+3. shader cache hits/misses 每 5 s 打印（目前只在 2 的幂帧、≥256）→ 暖度不再靠稀疏样本。
+4. 把 VICTORY_SPARSE_DECL_CHECK 的廉价计数（declaration passes、pieces already there 即 cache hits、GPU_RO_LEFT）提升为常开 atomics，进 5 s 报告。
+5. refresh 的 copied vs skipped bytes 计数（copystat 有 SkippedBytes，但 diagnostics-only）→ “省了多少工作”的度量。
+6. card_clock_line 增加分阶段 idle（preparing/copy-back/pipeline-wait/lock-wait），把单一 “idle behind us 10–20ms” 拆成各杠杆可认领的预算。
+7. Phase C 才开 VICTORY_CARD_METER_PIPELINES=1 做逐 pipeline 热度；默认的 per-list name 表（256 帧）是免费粗代理。
+
+### A.8.5 测量风险排序（最高优先）
+1. 本机内存压力/OOM/removal（标题 commit 曾 16.6 GB、free 0.5–1.7 GB；gate 曾 OOM；removal 16.5% 保存运行）——paging 下帧时间与 card-idle 反映环境而非代码。
+2. MDE 远大于目标收益（见 A.8.2）。
+3. 5× 除数陷阱。
+4. 5 s fps 行是单 1 s 样本；1 s p95/p99 接近最大值。
+5. 缓存暖度漂移/gate 严格（treatment 臂常 1–27 个新 shader 文件）。
+6. 场景/路线非确定性（同 exe draws 3,145–5,834；load-to-world 52–58 s）。
+7. harness 指标缺陷（整轮 median、单样本 busy、failure 不 gate 等）。
+8. instrumentation 自扰动（procmem 0.36 s/5 s、card meter per-list、read-stat 等）。
+9. 定义重叠/时钟偏差（preparing ⊇ copies+textures；behind ⊂ idle；stood 与 on-GPU 重叠）。
+10. 二进制/缓存不匹配（release 02C7 vs stale diag exe；按 exe SHA+缓存目录锚定）。
+## A.9 Phase A 诊断结果（一次有效跑，2026-12-04 21:00 本地；EXPERIMENTALLY-VERIFIED）
+
+**跑法**：复制 ab5-cache-ctl → diag-phaseA-cache（25,850 shaders / lib 20,542,212 B / early 2,051），`run-perf.ps1 -Name phaseA-diag-1 -Fps 120 -GameplaySeconds 45 -MaxSeconds 700 -Route '5-10:W,10-12:L,12-18:W' -CacheDir <diag> -WarmGate -ExtraSet 'VICTORY_CACHE_DIR=<diag>,VICTORY_MEMORY_TRACE=1,VICTORY_PREP_WHO=1,VICTORY_LIBRARY_SAVE_BUSY_S=600'`。
+
+**有效性**：world_reached=True、layer_world_frame=3644、failure_lines=0、**warm_gate=PASS**（hits/misses 满足、new shader files=0、library loaded 20,542,212、early 2,051）、first frame 5,016ms、exe 02C71620。窗口（world+30s→日志末）50.6s / 348 frames / draws_median 3,791。**注意内存压力**：窗口内 PC free 中位 1,627MB、最小 650MB；进程 resident 中位 8.4GB、commit 中位 30.9GB（最大 32.9GB / 限额约 37GB）→ 该跑为 pressure-degraded，只能描述现状，不能当作干净基线做 A/B 归因。
+
+**窗口内阶段值（中位）**：
+| 指标 | 值 | 来源 |
+|---|---|---|
+| fps_weighted / frame_ms_weighted / p95_median | 6.88 / 120.4 ms / 323.3 ms | perf-stats |
+| prep_median / gpu(wait)_median | 83.3 / 106.2 ms | perf-stats |
+| card busy / idle / **idle behind us** / stood | 40% / 94.6 ms / **39.3 ms** / 134.9 ms | card clock 行 |
+| preparing（提交线程总） | 92.9 ms | split 行 |
+| — asking write watch | 3.5 ms | split |
+| — lists' steps | 21.9 ms | split |
+| — refreshes | 12.5 ms（约 16.2k ranges/frame、41 flushes、92–93% known to copy nothing、~8.1k 多线程） | split |
+| — copies and fills | 3.5 ms | split |
+| — **card term（for copies in card's memory）** | **46.4 ms** | split |
+| — sending the lists | 1.5 ms | split |
+| PREP_WHO: setup / take / record | 19.9 / 15.2 / 6.3 ms | PREP_WHO 行 |
+| — of setup: **declarations** / hashes | **17.5** / 0 ms | PREP_WHO |
+| descriptor sync | 273.8 changed pages、335,217 slots looked、15,047 mirrored、22.6 ms（1.1 ms waited） | descriptor 行 |
+| relay | 17.3 flights、waited 26 ms、landing all 35.2 ms | relay 行 |
+
+**与历史对照**：card term 46.4 vs 历史 44–63 ✓；declarations 17.5 vs 15.8–18.6 ✓（setup 的 88%）；lists 21.9 / refresh 12.5 vs 历史 17–37 / 12–16 ✓；copy back（relay landing 35.2 中的 frame-line 部分）+ textures 未单列（见日志）；**idle-behind-us 39.3 ms 明显高于历史的 10–20 ms**，与内存压力/paging 一致；卡 busy 40% 也低于历史稳态 57–84%。这给出 HEAD 当前的“描述性基线”，也印证了先前的风险：压力下 CPU/提交线程变慢会抬高 behind，不能把该跑的帧时间当性能证据。
+
+## A.10 task-93（CPU 关键路径审计）要点
+
+- **计时映射**：card term = `SPLIT[4]`（host.rs:10404）；setup = `PREP_WHO[1]`；declarations = `PREP_WHO[5]`（host.rs:8142-8149 → shadow.rs:9040 `declare_pre_state`）；lists = `SPLIT[2]`；refresh = `SPLIT[6]`（⊂ lists）；heaps = `SPLIT[14]`+`[15]`，与 descriptor 行的 `SYNCED[3]/[6]` 是不同计数器（本跑 22.6ms 在 sync 线程 / 1.1ms 提交线程等待）。历史“heaps 13–16”无法唯一映射，需按行名引用。
+- **嵌套关系**（勿相加）：PREP_WHO 各段在 `SPLIT[4]` 内；`SPLIT[6]/[7]/[9]/[10]` 在 `SPLIT[2]` 内；PREPARING 的 copies/textures 与 split 的 steps 是同一工作在两个粒度上的重叠；card meter/relay/heap-sync 在别的线程或 GPU，与 submit split 重叠。
+- **R1 declarations（15.8–18.6ms；本跑 17.5ms）**：`declare_pre_state`→`ensure_declared` 对每个 64KiB piece 做 BTreeMap 探测、**线性 `earlier.iter().any` 扫描**（shadow.rs:9132）、以及非 earlier piece 的 `copy_mapped` 填充（9184）。并行填充已证无效。建议顺序：(1) 给未用的 `PREP_WHO[7]` 加计时/计数（scan vs fill bytes），(2) 线性扫描改二分（结果等价、现有随机差分测试），(3) 用 title-epoch/merged 位跳过多余 refill（较大，需 watch marks + 生成号）。
+- **R3 refresh 扫描**：每帧 ~12–16k ranges（本跑 16.2k/41 flushes），92–94% known-to-copy-nothing；检测已很便宜（~1.5–3ms 可回收上限，不是 20ms）；真正贵的是剩余 6–8% 的强制数据移动。可先 A/B 现有开关 `VICTORY_NEW_BATCH=1` / `VICTORY_FRONT_SIFT=1` / `VICTORY_FLUSH_SIFT=1`。
+- **R4 heap sync**：descriptor sync 线程 22.6ms、提交线程仅 1.1ms 等待；把整 64KiB 块读出比较 32B records（~17–20MB 读、29–44 万 records，找 ~1.4 万变化）；消除路径 `VICTORY_HEAP_HOOKS=1`（精确 journal，需要 loader 钩子）已存在但默认关；可先 A/B `VICTORY_SYNC_IN_PLACE=1`。
+- **R5 heap buffer pass**：~1 pass、10–16.7ms（本跑未单列），min/max span over-approx（R6/R7 见报告）；仅 diagnostics 构建可拆分。
+- **未做**：allocator 计数（temp allocations UNKNOWN）；VICTORY_TABLE_CENSUS 不存在。
+
+## A.11 task-95（内存/复制路径审计）要点
+
+- **refresh 请求膨胀（最大确认浪费）**：diagnostics 跑 `run-tl-a` 显示每帧 **23,176 次 refresh 请求约 11,828.5 MB span**，checked 6,556.7 MB，**实际复制 42.9 MB（0.36%）**；askings 43.37ms、refresh CPU 8–21ms（坏窗口 330–413ms）。构成 UNKNOWN（heap pass 只占 1.3–1.5GB；root view/`refresh_tail` 的“rest of buffer”是主要嫌疑）。
+- **copy-back 不重建视图/metadata**：持久 `before` snapshot / sparse pre-state / 128-bit hash before 都常驻；每帧重复的是 per-flight range 分组与 248 hash + 331 compare 次 dispatch 录制；by-address arenas 很小（6 pages/1 arena/80MB，0.02–0.035ms/frame）。
+- **heap sync 有过度读取**：(a) 64KiB 块粒度读出 17–20MB/帧只为找 ~0.45MB 变化 records（精确 journal `VICTORY_HEAP_HOOKS` 已实现但 off）；(b) bindless heap pass 每帧请求 1.3–1.5GB min/max span，而 exact per-slot ranges 已在手（`HeapRanges.dense`），min/max join 过度覆盖。
+- **dirty/version 覆盖**：Shadow 用唯一 `id`（地址重用安全）；HostHeap 用 id+generation；write-watch 用 4KiB parts/guard blocks/remap 通知；**但** `Deferred::refreshed`/`Batch.ahead` 以 Arc pointer+address 为键，任何 title write 会**全局清空**（host.rs:4764-4769、14097-14101），使已问过且仍有效的答案被丢弃、后续 flush 重新 ask/walk。
+- **推荐的最小可逆原型**：`VICTORY_AHEAD_SCOPED`（默认 off）——对 `Step::Copy`/`Step::Fill` 等**精确目标范围**的写，只失效与写范围相交的 `ahead`/`refreshed` 条目，保留其余；未知范围写保持全清。预期把 11.8–12.4GB/帧的请求和 askings 显著降下来（INFERRED）。已有测试：`refreshed_ranges_hold_title_memory`、`unchanged_ranges_are_known`、`landings_title_writes_and_light_refreshes_at_once`、`only_what_the_title_wrote_goes_up` 及 watch/land 的相应测试；需加随机化差分（保守路径 vs scoped 路径逐字节比较）和 6+6 A/B（读 requested bytes/askings/SPLIT[6]/frames/p95/card clock）。
+- **不要重复**：carded Direct（7438ms/7 frames，单位有歧义）、mapped（505/515ms）、V1′（291s load）、HEAP_SYNC_BUFFERS（+18%）、SUBMIT_FRAMES=2（−5.3%）、send span batching（take 不变）、并行声明（−2%）、present gate/queue lock/DUE_INDEX 当帧杠杆。
+## A.12 task-94（shader lowering 审计）——P3 的历史前提被证伪（EXPERIMENTALLY-VERIFIED）
+
+task-94 用同一个 release 二进制（02C71620）重新翻译并对照 2026-12-01 保存的 `.dxil` 工件，得到关键修正：
+
+1. **历史“8 个 wave64 compute 程序 = 1,139,422 IR = 11.55%、膨胀 8.98×”是旧翻译产物的测量，不是 HEAD。** 那 8 个 `.dxil` 是 2026-12-01 由更早版本的翻译器保存的（文件 mtime 2026-12-01T05:57Z）；在 HEAD 上同样 8 个容器是 **289,142 IR = 3.70%、聚合 2.20×**。旧数字在旧文件上可精确复现（估计 1,130,727 = −0.8%，均值 8.97× vs 8.98×），所以三组历史数字彼此自洽、但属于旧工件。
+2. **HEAD 上 wave64 没有整体膨胀**：1,498/1,970 个程序是 wave64，3,566,381 IR = 45.6%，膨胀 2.28×，反而略低于 wave32 的 2.32×；只有 16 个 wave64 CS 程序 ≥5×，合计 41,874 IR = **0.54%**。
+3. **guard_select 只有 68,368 = 0.87% IR**；“guard IR 是 tag 的 3–10×”只对旧工件成立（旧 select 329,315 vs HEAD 51,675 = 6.37×）。
+4. **v_movreld 是真的但很小**：`4edee813f2d43b22`（284 条 console、74 VGPR、wave64 CS）HEAD 为 1,929 IR、**959 selects（该程序 49.7%）**、guard_select=0；24 个 movreld site 各产生 O(vgprs−dreg) 个 select；语料里仅 6 个程序/60 个 site，`4edee813` 占 24 个。M0-bound 收窄（证明 M0≤B 时跳过 k>B 的 select）在该程序上可约 −34% 程序 IR，但语料总量 **<0.05%**，GPU 效果在 MDE 下不可测。
+5. **wave64 折叠路径**：`v_movrel*` 明确不在 fold 支持列表（fold.rs:1218 “a call or a relative register move”），folded 优先、local waves 其次；`VICTORY_WAVE_WHY=1` 可对 16 个 outlier 做一次廉价分类。
+
+**结论：P3 的“11.55% IR 可省”前提在 HEAD 不成立，不要据此开 wave64 IR 工作线。** shader 侧当前唯一可辩护的小原型是 `v_movreld` M0-bound 收窄，但必须先测其语料命中率且要证明程序热；其余（guard 物化等）都在 0.5–0.9% IR 尺度，低于帧 MDE 可测门槛。附带一个方法论警告：未来任何需要 emitted-code 统计的审计都必须**重新翻译**（或用 `census-base447.tsv` 家族），`shaders-r2\*.dxil` 是过期工件，会复现错误的 11.55%/8.98×。
+
+## A.13 Phase A 完成清单与最终瓶颈排序（证据驱动）
+
+**已完成的 Phase A 交付**：仓库/分支审计（A.1、A.7）；计时定义（A.2、A.8.1）；历史数字到当前实现的逐条映射（A.3、A.7、A.8.2、A.10、A.11）；一次有效诊断（A.9）；5 路只读审计（task-92/93/94/95/96 全部回收）。
+
+**排序后的瓶颈清单**（按“可回收的每帧 CPU/GPU 时间 × 证据强度 ÷ 风险”）：
+
+| 排名 | 瓶颈 | 实测（本机 HEAD 窗口/审计证据） | 可挖空间 | 风险/验证 |
+|---|---|---|---|---|
+| 1 | **declarations 填充**（card term setup 的主体） | 17.5 ms/帧（setup 19.9 的 88%）；per-64KiB-piece BTreeMap 探测 + 线性 `earlier.iter().any` + `copy_mapped` 填充；并行填充已证无效 | 线性扫描→二分（结果等价，几个 ms 级）；refill 跳过需 title-epoch/merge 位（较大） | 中：字节可见性；有现成 sparse 测试 + 随机差分 |
+| 2 | **refresh 请求膨胀** | 每帧 23k 请求 / ~11.8 GB span，checked 6.3–7.8 GB，**实际只复制 30–43 MB（0.26–0.36%）**；refresh CPU 12.5 ms、askings 3.5 ms；16.2k ranges/41 flushes，92–93% 不复制 | 范围化失效（AHEAD_SCOPED）可减少重复 ask/walk；per-site 归因缺失（heap pass 只占 1.3–1.5GB；root view/tail 是主要嫌疑） | 中高：字节可见性；现有 refreshed/landing/watch 测试 + 随机差分 + 6+6 A/B |
+| 3 | **descriptor heap record sync** | sync 线程 22.6 ms、提交线程只等 1.1 ms；273.8 changed pages、335k slots、15k mirrored；读 17–20MB 64KiB 块找 ~0.45MB 变化 | 精确 journal `VICTORY_HEAP_HOOKS=1`（已实现、默认 off、需 loader 钩子）；或 `VICTORY_SYNC_IN_PLACE=1` 先 A/B | 高（新 hook 面）/中（先 switch-only） |
+| 4 | **bindless heap pass** | ~1 pass、10–16.7 ms；请求 1.3–1.5 GB/帧 min/max span，exact per-slot ranges 已在手 | 用 exact ranges 替代 min/max join | 低中 |
+| 5 | **card recording/compare/hash** | 2.7–9.5 ms；248 hash + 331 compare passes/帧、~0.5–1MB changed | `VICTORY_CARD_REHASH_RUNS=1` switch A/B；相邻 CopyBufferRegion 合并原型 | 低（switch 先验证） |
+| 6 | **v_movreld M0-bound** | 4edee813：959/1,929 selects；该程序可 −34% IR | 语料 <0.05%；GPU 效果需热度证明 | 中（新范围分析） |
+| —（已排除） | wave64 重收敛/guard 物化 | HEAD 无 11.55% 膨胀（3.70%、2.20×），guard_select 0.87% | ~0 | 不立项（旧前提证伪） |
+
+**负结果清单（不要重试，除非有新证据）**：carded Direct（单位有歧义的历史 7,438）、mapped（505/515 ms）、V1′（291 s load）、HEAP_SYNC_BUFFERS（+18%）、SUBMIT_FRAMES=2（−5.3%）、send span batching（take 不变）、并行声明（−2%）、present gate/queue lock/DUE_INDEX 当帧杠杆、wave64 IR-size 工作线（前提证伪）。
+
+## A.14 Phase B 计划（下一步实现）
+
+1. **测量增强先行（零风险，Phase B step 0）**：打印已被计数但丢弃的 `CARD_STATS`（ranges 发送/哈希/比较/取回/wait µs）；为 refresh 增加 per-site requested/checked/copied 计数与 ahead 失效/保留计数；为 declarations 增加 scan-vs-fill 计时（`PREP_WHO[7]` 未用）。这些是量化“请求 11.8GB 只复制 40MB”和 declarations 真实构成的前提。
+2. **第一个低风险 CPU 优化（switch 保护、默认 off）**：优先 `VICTORY_AHEAD_SCOPED`——对 `Step::Copy`/`Step::Fill` 等精确目标范围的 title 写，只失效与写范围相交的 `Batch.ahead`/`Deferred.refreshed` 条目，其余保留；未知范围写保持全清。已有测试：`refreshed_ranges_hold_title_memory`、`unchanged_ranges_are_known`、`landings_title_writes_and_light_refreshes_at_once`、`only_what_the_title_wrote_goes_up`、watch/land 相关测试；需加“保守路径 vs scoped 路径逐字节比较”的随机差分测试，并跑全套件。
+3. **独立 A/B**：6+6 交错、固定 route/120 cap、两变体各自预热缓存并过 warm gate（hits≥2000/misses=0、new files=0、world、failure=0、无 OOM/removal），读 requested bytes/askings/SPLIT[6]/frame_ms_weighted/p95/card clock；内存条件必须干净（本轮诊断窗口 free 中位仅 1.6GB，commit 30.9GB，属于压力降级，不能作 A/B 基线）。
+4. 若 AHEAD_SCOPED 的收益被证伪（askings/requested 不降或字节可见性问题），回退 switch 并转向 declarations 线性扫描→二分（更小但更安全）。
