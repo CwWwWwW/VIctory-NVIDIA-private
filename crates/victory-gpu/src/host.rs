@@ -4206,6 +4206,8 @@ struct CardShared {
     /// The sub-page compare ([`CARD_COMPARE_SUB`]) when `VICTORY_CARD_SUBHASH_KB=4`: root
     /// signature and pipeline, made with the others.
     sub: Option<(ID3D12RootSignature, ID3D12PipelineState)>,
+    /// The single-pass page compare ([`CARD_COMPARE_PAGE`]) when `VICTORY_CARD_SUBHASH_KB=4`.
+    page: Option<(ID3D12RootSignature, ID3D12PipelineState)>,
     /// Batched piece-table variant ([`CARD_COMPARE_BATCH`]): collapses many
     /// scattered spans of one copy into a single dispatch.
     batch_root: ID3D12RootSignature,
@@ -4392,6 +4394,8 @@ ByteAddressBuffer now : register(t0);
 RWByteAddressBuffer hashes : register(u0);
 RWByteAddressBuffer differs : register(u1);
 groupshared uint4 parts[64];
+groupshared uint4 page_hashes[16];
+groupshared uint page_bits[16];
 [RootSignature(RS)]
 [numthreads(64, 1, 1)]
 void main(uint3 id : SV_GroupID, uint thread : SV_GroupIndex) {
@@ -4432,14 +4436,98 @@ void main(uint3 id : SV_GroupID, uint thread : SV_GroupIndex) {
             if (any(s != hashes.Load4(at))) bit = 1u;
         }
         if (compare == 0u || compare == 2u) hashes.Store4(at, s);
-        parts[thread] = uint4(bit, 0u, 0u, 0u);
+        page_bits[thread] = bit;
     }
     GroupMemoryBarrierWithGroupSync();
     if (thread == 0u) {
         uint mask = 0u;
         [unroll]
-        for (uint s = 0u; s < 16u; ++s) mask |= parts[s].x << s;
+        for (uint s = 0u; s < 16u; ++s) mask |= page_bits[s] << s;
         differs.Store(out_at + id.x * 4u, mask);
+    }
+}
+"#;
+
+/// With [`card_subhash`], the compare that replaces both passes: one pass hashes each title
+/// 4 KiB page of a 64 KiB piece once, compares/stores the page hashes (16 a piece, after the
+/// coarse ones), and derives the piece's coarse hash from them, so the coarse flag dword and
+/// the 16-bit page mask are written together without hashing the bytes a second time.
+pub(crate) const CARD_COMPARE_PAGE: &str = r#"
+#define RS "RootConstants(num32BitConstants=8, b0), SRV(t0), UAV(u0), UAV(u1)"
+cbuffer Span : register(b0) {
+    uint first;    // the first piece
+    uint skew;     // where the copy starts in its piece 0
+    uint size;     // the copy's buffer, in bytes (a multiple of 64 KiB)
+    uint pieces;
+    uint out_at;   // the first piece's coarse dword in `differs`, in bytes
+    uint compare;  // 0: the hashes are stored; else compared (2: and then stored)
+    uint sub_base; // where the pieces' 16 page hashes lie in `hashes`, in bytes
+    uint mask_at;  // the first piece's page-mask dword in `differs`, in bytes
+};
+ByteAddressBuffer now : register(t0);
+RWByteAddressBuffer hashes : register(u0);
+RWByteAddressBuffer differs : register(u1);
+groupshared uint4 parts[64];
+groupshared uint4 page_hashes[16];
+groupshared uint page_bits[16];
+[RootSignature(RS)]
+[numthreads(64, 1, 1)]
+void main(uint3 id : SV_GroupID, uint thread : SV_GroupIndex) {
+    uint piece = first + id.x;
+    uint page = thread >> 2u;
+    uint quarter = thread & 3u;
+    int b0 = int(piece * 65536u + page * 4096u) - int(skew);
+    int b1 = b0 + 4096;
+    int lo = max(b0, 0);
+    int hi = min(b1, int(size));
+    uint4 h = uint4(0x9E3779B9u, 0x85EBCA6Bu, 0xC2B2AE35u, 0x27D4EB2Fu) + (page * 4u + quarter);
+    if (lo < hi) {
+        // The page's bytes, widened to 16 as the coarse compare widens a piece; every load
+        // is 16-aligned.
+        uint lo16 = uint(lo) & ~15u;
+        uint hi16 = (uint(hi) + 15u) & ~15u;
+        [loop]
+        for (uint at = lo16 + quarter * 16u; at < hi16; at += 64u) {
+            h = (h ^ now.Load4(at)) * uint4(0x01000193u, 0x9E3779B1u, 0x85EBCA77u, 0xC2B2AE3Du);
+            h = h.yzwx ^ (h >> 15);
+        }
+    }
+    parts[thread] = h;
+    GroupMemoryBarrierWithGroupSync();
+    if (thread < 16u) {
+        // This page's four quarters, into one hash; compared and stored.
+        uint4 s = parts[thread * 4u];
+        s = (s ^ parts[thread * 4u + 1u]) * uint4(0x01000193u, 0x9E3779B1u, 0x85EBCA77u, 0xC2B2AE3Du);
+        s = s.yzwx ^ (s >> 15);
+        s = (s ^ parts[thread * 4u + 2u]) * uint4(0x01000193u, 0x9E3779B1u, 0x85EBCA77u, 0xC2B2AE3Du);
+        s = s.yzwx ^ (s >> 15);
+        s = (s ^ parts[thread * 4u + 3u]) * uint4(0x01000193u, 0x9E3779B1u, 0x85EBCA77u, 0xC2B2AE3Du);
+        s = s.yzwx ^ (s >> 15);
+        uint at = sub_base + piece * 256u + thread * 16u;
+        uint bit = 0u;
+        if (compare != 0u) {
+            if (any(s != hashes.Load4(at))) bit = 1u;
+        }
+        if (compare == 0u || compare == 2u) hashes.Store4(at, s);
+        page_hashes[thread] = s;
+        page_bits[thread] = bit;
+    }
+    GroupMemoryBarrierWithGroupSync();
+    if (thread == 0u) {
+        // The piece's coarse hash from its page hashes: one pass, no second hashing of bytes.
+        uint4 p = uint4(0u, 0u, 0u, 0u);
+        [unroll]
+        for (uint s = 0u; s < 16u; ++s) {
+            p = (p ^ page_hashes[s]) * uint4(0x01000193u, 0x9E3779B1u, 0x85EBCA77u, 0xC2B2AE3Du);
+            p = p.yzwx ^ (p >> 15);
+        }
+        uint mask = 0u;
+        [unroll]
+        for (uint s = 0u; s < 16u; ++s) mask |= page_bits[s] << s;
+        if (compare == 0u || compare == 2u) hashes.Store4(piece * 16u, p);
+        uint folded = p.x ^ (p.y * 3u) ^ (p.z * 5u) ^ (p.w * 7u);
+        differs.Store(out_at + id.x * 4u, (folded << 1u) | ((compare != 0u && mask != 0u) ? 1u : 0u));
+        differs.Store(mask_at + id.x * 4u, mask);
     }
 }
 "#;
@@ -4459,13 +4547,52 @@ pub(crate) fn piece_hash(bytes: &[u8]) -> u32 {
 /// set, and the pieces lie in the buffer.
 unsafe fn card_pass(list: &ID3D12GraphicsCommandList, span: &crate::shadow::CardSpan, size: u32, at: u32, mode: u32) {
     const MOST: u32 = D3D12_CS_DISPATCH_MAX_THREAD_GROUPS_PER_DIMENSION;
+    // With the sub-page hashes: one pass of [`CARD_COMPARE_PAGE`] replaces the coarse compare, so
+    // the page hashes are made once and the piece hash follows from them (the callers bound the
+    // same buffers: the copy at slot 1, the hashes at 2 and `differs` at 3).
+    let fits = at as usize + span.pieces as usize <= (SUB_MASKS / 4) as usize;
+    let page = if card_subhash() && fits && !subhash_bisect("nopage") {
+        CARD_SHARED.get().and_then(|s| s.page.as_ref())
+    } else {
+        None
+    };
+    if let Some((root, pso)) = page {
+        // SAFETY: the caller's list and buffers.
+        unsafe {
+            list.SetComputeRootSignature(root);
+            list.SetPipelineState(pso);
+        }
+    } else if let Some(shared) = CARD_SHARED.get() {
+        // The coarse compare again (a caller's cached bindings may have been replaced by a
+        // page pass): its own root signature and pipeline.
+        // SAFETY: the caller's list and buffers.
+        unsafe {
+            list.SetComputeRootSignature(&shared.root);
+            list.SetPipelineState(&shared.pso);
+        }
+    }
+    let sub_base = crate::shadow::card_hash_coarse_bytes(u64::from(size)) as u32;
     let mut done = 0;
     while done < span.pieces {
         let n = (span.pieces - done).min(MOST);
-        let constants = [span.first + done, span.skew, size, n, (at + done) * 4, mode];
         // SAFETY: the caller's.
         unsafe {
-            list.SetComputeRoot32BitConstants(0, 6, constants.as_ptr().cast(), 0);
+            if page.is_some() {
+                let constants = [
+                    span.first + done,
+                    span.skew,
+                    size,
+                    n,
+                    (at + done) * 4,
+                    mode,
+                    sub_base,
+                    (SUB_MASKS / 4 + at + done) * 4,
+                ];
+                list.SetComputeRoot32BitConstants(0, 8, constants.as_ptr().cast(), 0);
+            } else {
+                let constants = [span.first + done, span.skew, size, n, (at + done) * 4, mode];
+                list.SetComputeRoot32BitConstants(0, 6, constants.as_ptr().cast(), 0);
+            }
             list.Dispatch(n, 1, 1);
         }
         done += n;
@@ -4504,6 +4631,45 @@ unsafe fn card_pass_sub(
         // SAFETY: the caller's.
         unsafe {
             list.SetComputeRoot32BitConstants(0, 7, constants.as_ptr().cast(), 0);
+            list.Dispatch(n, 1, 1);
+        }
+        done += n;
+    }
+}
+
+/// One pass of [`CARD_COMPARE_PAGE`] over a span's pieces: the coarse flag at dword `at` of
+/// `differs`, the page masks at dword `SUB_MASKS/4 + at`, and the page hashes after the coarse
+/// ones in the same buffer (`sub_base`).
+///
+/// # Safety
+/// The list is open with the page compare's root signature, pipeline and buffers set, and the
+/// pieces lie in the buffer.
+#[allow(dead_code)]
+unsafe fn card_pass_page(
+    list: &ID3D12GraphicsCommandList,
+    span: &crate::shadow::CardSpan,
+    size: u32,
+    sub_base: u32,
+    at: u32,
+    mode: u32,
+) {
+    const MOST: u32 = D3D12_CS_DISPATCH_MAX_THREAD_GROUPS_PER_DIMENSION;
+    let mut done = 0;
+    while done < span.pieces {
+        let n = (span.pieces - done).min(MOST);
+        let constants = [
+            span.first + done,
+            span.skew,
+            size,
+            n,
+            (at + done) * 4,
+            mode,
+            sub_base,
+            (SUB_MASKS / 4 + at + done) * 4,
+        ];
+        // SAFETY: the caller's.
+        unsafe {
+            list.SetComputeRoot32BitConstants(0, 8, constants.as_ptr().cast(), 0);
             list.Dispatch(n, 1, 1);
         }
         done += n;
@@ -8260,6 +8426,22 @@ impl Host {
             name(&pso, || crate::replay::play::COMPARE.into());
             #[cfg(feature = "diagnostics")]
             name(&batch_pso, || crate::replay::play::COMPARE_BATCH.into());
+            let page = if card_subhash() && !subhash_bisect("nopipe") {
+                let page_code = crate::hlsl::compile_for("card compare page", CARD_COMPARE_PAGE, "main", "cs_5_1")?;
+                let page_bytes = page_code.as_slice();
+                let page_root: ID3D12RootSignature = self.device.CreateRootSignature(0, page_bytes)?;
+                let page_pso: ID3D12PipelineState = self.device.CreateComputePipelineState(&D3D12_COMPUTE_PIPELINE_STATE_DESC {
+                    pRootSignature: std::mem::transmute_copy(&page_root),
+                    CS: D3D12_SHADER_BYTECODE {
+                        pShaderBytecode: page_bytes.as_ptr().cast(),
+                        BytecodeLength: page_bytes.len(),
+                    },
+                    ..Default::default()
+                })?;
+                Some((page_root, page_pso))
+            } else {
+                None
+            };
             let sub = if card_subhash() && !subhash_bisect("nopipe") {
                 let sub_code = crate::hlsl::compile_for("card compare sub", CARD_COMPARE_SUB, "main", "cs_5_1")?;
                 let sub_bytes = sub_code.as_slice();
@@ -8282,6 +8464,7 @@ impl Host {
                     root,
                     pso,
                     sub,
+                    page,
                     batch_root,
                     batch_pso,
                     jobs: (jobs, jobs_data as usize, JOBS),
@@ -8622,22 +8805,7 @@ impl Host {
                                 card_pass(list, &run, size as u32, 0, 0);
                             }
                         }
-                        if card_subhash() && !subhash_bisect("nosync") {
-                            if let Some((sub_root, sub_pso)) = &shared.sub {
-                                list.SetComputeRootSignature(sub_root);
-                                list.SetPipelineState(sub_pso);
-                                list.SetComputeRootUnorderedAccessView(3, differs_gpu);
-                                list.SetComputeRootShaderResourceView(1, shadow.buffer_gpu());
-                                list.SetComputeRootUnorderedAccessView(2, before_gpu);
-                                let sub_base = crate::shadow::card_hash_coarse_bytes(size) as u32;
-                                for run in &runs {
-                                    card_pass_sub(list, run, size as u32, sub_base, 0, 0);
-                                }
-                                // The sub compare left its own root signature and pipeline
-                                // bound: the next copy's coarse compare must bind again.
-                                bound_batch = None;
-                            }
-                        }
+
                     }
                     crate::cardmeter::end(list, timed);
                     list.Close()?;
@@ -8914,33 +9082,7 @@ impl Host {
                             CARD_PASSES[2].fetch_add(1, Ordering::Relaxed);
                         }
                     }
-                    if card_subhash() && !subhash_bisect("nocheck") {
-                        if let Some((sub_root, sub_pso)) = &shared.sub {
-                            list.SetComputeRootSignature(sub_root);
-                            list.SetPipelineState(sub_pso);
-                            list.SetComputeRootUnorderedAccessView(3, differs_gpu);
-                            let mut last_bound = (0u64, 0u64, 0u64);
-                            for r in plan.ranges.iter().filter(|r| r.compared) {
-                                let (Some(before_gpu), size) =
-                                    (r.shadow.card_before_gpu(), r.shadow.card_hash_size())
-                                else {
-                                    continue;
-                                };
-                                let buf_gpu = r.shadow.buffer_gpu();
-                                if last_bound != (buf_gpu, before_gpu, size) {
-                                    list.SetComputeRootShaderResourceView(1, buf_gpu);
-                                    list.SetComputeRootUnorderedAccessView(2, before_gpu);
-                                    last_bound = (buf_gpu, before_gpu, size);
-                                }
-                                if r.at as usize + r.span.pieces as usize > (SUB_MASKS / 4) as usize {
-                                    continue;
-                                }
-                                let mode = if r.lazy || flown && !r.picked { 2 } else { 1 };
-                                let sub_base = crate::shadow::card_hash_coarse_bytes(size) as u32;
-                                card_pass_sub(list, &r.span, size as u32, sub_base, r.at, mode);
-                            }
-                        }
-                    }
+
                     crate::cardmeter::end(list, timed);
                     list.Close()?;
                     list.cast()

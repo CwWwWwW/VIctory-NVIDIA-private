@@ -331,27 +331,16 @@ task-94 用同一个 release 二进制（02C71620）重新翻译并对照 2026-1
 **已排除/不重复**：先取 hash（已是设计）、twin 字节（399MB，run 75 已移除）、fetch 去重（实测 0.0MB）、更大/batch fetch（已是每 landing 一个 list、~0.7–0.8MB/fetch）、默认 RELAY_COPY=1（launcher 已默认）。
 
 **下一步（按任务建议排序）**：
-## A.24 P1 两遍式原型 A/B 结果：fetch −62% 达成，但 check 列表 GPU 时间 +1.4–2.1 ms/帧 → 决定改单遍合并
+## A.25 单遍合并 compare：shader+WARP 测试完成，wiring 遇到 batch/non-batch 路径问题（WIP，默认 off）
 
-**A/B 块（exe `EE7D358B…`，6 臂交替 off/on，20 s gameplay，warm cache + per-arm gate）**：
-- 有效臂：off1、on1（完整一对）；off2 PASS；on3 PASS；**on2 无效**（new_shader_cache_files_1 + failure_class = device removal）；**off3 无效**（new shader file）。
-- 重窗口（sent ≥ 5 MB 的 CARD 行，中位）：
-  | 臂 | fetch MB/帧 | wait ms/帧 | mask bits/piece |
-  |---|---|---|---|
-  | off1 | 8.90 | 3.23 | — |
-  | off2 | 8.90 | 3.12 | — |
-  | on1 | **3.00** | 2.51 | 3.32 |
-  | on3 | **3.20** | 2.33 | 3.52 |
-  → **fetch −62%…−66%**，relay copy-queue 等待小幅下降（~−0.5…−0.7 ms）。这与 M0 预测和 B19 首臂一致。
-- **新发现（关键负面证据）**：card meter 的重窗口行（title GPU ≥ 15 ms）中位：
-  - off1：title 45.5 ms，sync 0.3 ms，**check 1.0 ms**
-  - off2：title 40.0 ms，sync 0.3 ms，**check 1.0 ms**
-  - on1：title 43.0 ms，sync 0.3 ms，**check 2.4 ms**
-  - on3：title 41.5 ms，sync 0.4 ms，**check 3.1 ms**
-  → 子 compare 是**独立第二遍全量哈希**，把 check 列表 GPU 时间从 ~1.0 抬到 2.4–3.1 ms/帧（**+1.4…+2.1 ms/帧**）；而 fetch 减少 5.9 MB/帧按 ~14 GB/s 只值 ~0.4 ms DMA。**当前两遍版净 GPU 时间是退步的**。
-- 帧时间不可比：off 臂中位 266–348 ms、on 臂 207–550 ms，且只有一对完整有效臂，远低于 MDE，**不能声称 fps 收益**。
+**已完成**：
+- `CARD_COMPARE_PAGE`（8 个 root constants）：一遍里对每 64 KiB piece 的 16 个 title 4 KiB 页各哈希一次（4 线程/页、16B 对齐交织），thread<16 比较/存储页 hash（存到 coarse hash 之后的 sub 区），并汇总页 hash 得到整 piece hash；thread0 写 coarse flag dword（bit0=mask!=0，其余为 folded）和第二半区 16-bit mask。mode 0/1/2 语义与粗 compare 一致。
+- `CardShared::page` pipeline（仅开关时创建）+ `card_pass` 的 page 模式（callers 已绑定的 slot 1/2/3 与 page RS 完全一致）。
+- 新 WARP 测试 `warp_card_compare_page_flags_pages_and_pieces`：mode 0/1/2、页位、flag==(mask!=0)、skew 映射全部通过；顺带修掉了一个 **groupshared 复用竞态**（page hash 与 mask bit 共用 `parts[]`，导致页 4–7 的 hash 被并发 bit 写入污染；两个 shader 都改为独立的 `page_hashes[16]` / `page_bits[16]`）；`victory-gpu` 套件 **1027 passed / 0 failed / 62 ignored**。
 
-**结论与决定**：机制（4 KiB mask 正确、fetch −62%）已实验验证；但两遍式实现把 compare 的 GPU 成本翻倍，**REVISE**：
-1. 保持开关默认 off，当前两遍版不作为收益候选；作为“带宽/PCIe 优化 + 已验证机制”的记录保留（若将来 GPU 侧不是瓶颈，它仍有价值）。
-2. **下一步实现单遍合并 compare**（task-98 原方向）：一遍哈希页面同时产出 16 个页 hash 与整 piece hash（由页 hash 归并），同时写 coarse flag dword0 和第二半区 mask，避免重复哈希；预计 check ≈1.0–1.3 ms（只比现状多 ~0.2 ms mask 开销），与 fetch −0.4 ms DMA 大致抵消，且省 PCIe/DMA 带宽。需要：改 CARD_COMPARE/_BATCH 或新增 combined shader、保留 mode 0/1/2 语义、更新 WARP 测试（页 hash 归并后的 coarse hash 语义）、torn/folded 字段的兼容性审查。
-3. 稳定性：on 臂出现过 1 次 device removal（on2，同时有新 shader file，不能归因）；单遍版实现后需要连续多次有效跑确认。
+**wiring 试验（未成功，开关默认 off）**：
+- 第一版把 switch-on 的 batch 路径关掉、改用 per-span page 非 batch 派发（sync+check）→ **两臂连续 device removal 0x887A0006**（C2、C3）。
+- 用 `VICTORY_SUBHASH_BISECT=nopage`（page 模式关闭、batch 恢复）复测 → **C4 有效通过**（world reached、failure 0、warm gate PASS）。
+- 结论（推断）：非 batch 的 compare 录制路径在当前代码里与 page/coarse 混绑时不稳定；且如果只替换部分 compare（batch 组仍走 coarse），mask 会缺失导致 relay 误取。因此单遍方案必须提供 **batch 版 page shader**（`CARD_COMPARE_PAGE_BATCH`，jobs 表驱动，替换 `CARD_COMPARE_BATCH` 的所有 dispatch），不能简单禁用 batch。
+
+**当前代码状态**：page shader、pipeline、card_pass page 模式、WARP 测试、groupshared 修复都在；`card_batch()` 已恢复原样（不再因 switch 关闭 batch）；switch-on 的完整 page 路径暂不可用（默认 off 不受影响）。下一步：实现 `CARD_COMPARE_PAGE_BATCH` + 在 sync/check 的 batch 分支替换 dispatch，然后同一 A/B 协议验证 check GPU ≈1.0–1.3 ms、fetch ≈3 MB。

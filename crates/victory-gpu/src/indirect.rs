@@ -1496,6 +1496,117 @@ void main() {
         assert_eq!(run(&mut warp, 1234, 1), vec![0, 0, 0]);
     }
 
+    /// The single-pass page compare ([`crate::host::CARD_COMPARE_PAGE`]): one pass writes the
+    /// coarse flag dword (bit 0) and the 16-bit page mask, hashes every title 4 KiB page and
+    /// derives the piece hash from them; modes 0/1/2 keep the hash semantics, and the flag is
+    /// set exactly when the mask is not zero.
+    #[test]
+    fn warp_card_compare_page_flags_pages_and_pieces() {
+        let Some(gpu) = WarpHarness::new() else { return };
+        check_card_compare_page(gpu);
+    }
+
+    fn check_card_compare_page(mut warp: WarpHarness) {
+        let page = compile_cs(&warp.device, crate::host::CARD_COMPARE_PAGE).expect("the page compare must compile");
+        const PIECE: usize = 64 << 10;
+        const PIECES: u32 = 3;
+        let size = PIECE * PIECES as usize;
+        let sub_base = (size / PIECE + 2) * 16;
+        let hash_bytes = sub_base + (PIECES as usize + 2) * 256;
+        let (_now, now_ptr, now_gpu) = warp.shared_buffer(size as u64);
+        let (_hashes, _hashes_ptr, hashes_gpu) = warp.shared_buffer(hash_bytes as u64);
+        let masks = crate::host::SUB_MASKS as usize;
+        let (_differs, differs_ptr, differs_gpu) = warp.shared_buffer((masks + 4 * PIECES as usize) as u64);
+        let content: Vec<u8> = (0..size).map(|i| (i * 31 + i / 251) as u8).collect();
+        // SAFETY: the mapping holds `size` bytes.
+        unsafe { std::ptr::copy_nonoverlapping(content.as_ptr(), now_ptr, size) };
+        let run = |warp: &mut WarpHarness, skew: u32, mode: u32| -> (Vec<u32>, Vec<u32>) {
+            // SAFETY: our open list, live buffers, the compare's own root signature; the
+            // mappings hold what is read and written.
+            unsafe {
+                for piece in 0..PIECES as usize {
+                    differs_ptr.cast::<u32>().add(piece).write_volatile(7);
+                    differs_ptr.cast::<u8>().add(masks + piece * 4).cast::<u32>().write_volatile(7);
+                }
+                warp.list.SetComputeRootSignature(&page.root);
+                warp.list.SetPipelineState(&page.pso);
+                let constants = [
+                    0u32,
+                    skew,
+                    size as u32,
+                    PIECES,
+                    0,
+                    mode,
+                    sub_base as u32,
+                    masks as u32,
+                ];
+                warp.list.SetComputeRoot32BitConstants(0, 8, constants.as_ptr().cast(), 0);
+                warp.list.SetComputeRootShaderResourceView(1, now_gpu);
+                warp.list.SetComputeRootUnorderedAccessView(2, hashes_gpu);
+                warp.list.SetComputeRootUnorderedAccessView(3, differs_gpu);
+                warp.list.Dispatch(PIECES, 1, 1);
+            }
+            warp.submit_and_wait();
+            // SAFETY: as above.
+            let flags = (0..PIECES as usize)
+                .map(|piece| unsafe { differs_ptr.cast::<u32>().add(piece).read_volatile() })
+                .collect();
+            let found = (0..PIECES as usize)
+                .map(|piece| unsafe { differs_ptr.cast::<u8>().add(masks + piece * 4).cast::<u32>().read_volatile() })
+                .collect();
+            (flags, found)
+        };
+        // SAFETY (each): inside the mapping.
+        let set = |at: usize, value: u8| unsafe { now_ptr.add(at).write_volatile(value) };
+        let page_at = |piece: usize, k: usize| piece * PIECE + k * 4096 + 100;
+        // 0: stored; the flag and mask of every piece are clear.
+        let (f, m) = run(&mut warp, 0, 0);
+        assert_eq!(f.iter().map(|d| d & 1).collect::<Vec<_>>(), vec![0, 0, 0]);
+        assert_eq!(m, vec![0, 0, 0]);
+        // 1: still clear.
+        let (f, m) = run(&mut warp, 0, 1);
+        assert_eq!(f.iter().map(|d| d & 1).collect::<Vec<_>>(), vec![0, 0, 0]);
+        assert_eq!(m, vec![0, 0, 0]);
+        // Page 5 of the second piece: its bit and the piece's flag.
+        set(page_at(1, 5), content[page_at(1, 5)] ^ 0x40);
+        let (f, m) = run(&mut warp, 0, 1);
+        assert_eq!(f.iter().map(|d| d & 1).collect::<Vec<_>>(), vec![0, 1, 0]);
+        assert_eq!(m, vec![0, 1 << 5, 0]);
+        // With 1 the old hash stays: flagged again; the flag is set exactly when the mask is.
+        let (f, m) = run(&mut warp, 0, 1);
+        assert_eq!(f.iter().map(|d| d & 1).collect::<Vec<_>>(), vec![0, 1, 0]);
+        assert_eq!(m, vec![0, 1 << 5, 0]);
+        // Changed back: with 1 the old hash still matches.
+        set(page_at(1, 5), content[page_at(1, 5)]);
+        let (f, m) = run(&mut warp, 0, 1);
+        assert_eq!(f.iter().map(|d| d & 1).collect::<Vec<_>>(), vec![0, 0, 0]);
+        assert_eq!(m, vec![0, 0, 0]);
+        // With 2 the change is flagged once, then the piece and page hashes are the new ones.
+        set(page_at(1, 2), content[page_at(1, 2)] ^ 0x40);
+        let (f, m) = run(&mut warp, 0, 2);
+        assert_eq!(f.iter().map(|d| d & 1).collect::<Vec<_>>(), vec![0, 1, 0]);
+        assert_eq!(m, vec![0, 1 << 2, 0]);
+        let (f, m) = run(&mut warp, 0, 2);
+        assert_eq!(f.iter().map(|d| d & 1).collect::<Vec<_>>(), vec![0, 0, 0]);
+        assert_eq!(m, vec![0, 0, 0]);
+        // Changed back: flagged, where 1 saw nothing.
+        set(page_at(1, 2), content[page_at(1, 2)]);
+        let (f, _) = run(&mut warp, 0, 2);
+        assert_eq!(f.iter().map(|d| d & 1).collect::<Vec<_>>(), vec![0, 1, 0]);
+        // A copy starting 1234 bytes into its first piece: a change inside the first piece's
+        // page 1 is that page's bit.
+        let _ = run(&mut warp, 1234, 0);
+        let inside = 4096 - 1234 + 2000;
+        set(inside, content[inside] ^ 0x40);
+        let (f, m) = run(&mut warp, 1234, 1);
+        assert_eq!(f.iter().map(|d| d & 1).collect::<Vec<_>>(), vec![1, 0, 0]);
+        assert_eq!(m, vec![1 << 1, 0, 0]);
+        set(inside, content[inside]);
+        let (f, m) = run(&mut warp, 1234, 1);
+        assert_eq!(f.iter().map(|d| d & 1).collect::<Vec<_>>(), vec![0, 0, 0]);
+        assert_eq!(m, vec![0, 0, 0]);
+    }
+
     /// [`crate::host::CARD_COMPARE_BATCH`] produces bit-exact identical
     /// `differs` dwords (hash + flag) and stored `hashes` to
     /// [`crate::host::CARD_COMPARE`] across modes 0/1/2, non-zero `skew`,
