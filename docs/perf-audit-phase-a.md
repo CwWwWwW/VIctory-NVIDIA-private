@@ -306,3 +306,15 @@ task-94 用同一个 release 二进制（02C71620）重新翻译并对照 2026-1
 **新线索（Phase D/P3 候选）**：取回 7–8 MB/帧只为比较 200 多个 pieces，而帧行显示真正改写回标题内存的只有 ~0.8–1.3 MB/帧——**约 6–7 倍的回读放大 + 2.5–3 ms/帧等待**。下一步值得查：比较是否必须整 piece 取回（还是可以先取 16 B hash、只在 hash 变化时取 piece），以及比较/取回能否与提交重叠；需要读 host.rs 的 `card_back`/compare 路径（~8330–8720、9160–9180、9520–9540）并用 CARD_STATS 逐项验证。
 
 **测量基础设施收益**：这条线补上了“扫描量/变化量/复制量”的算术依据（之前只有一个“copies X ms Y MB”的粗值），后续任何 CPU/卡侧优化都能用它判定是否真的减少了工作。
+## A.20 declarations 拆分实测：线性扫描只值 0.1 ms（候选被否），真正成本在 fill；CARD 回读放大复现
+
+**实现**：给 `PREP_WHO` 未用的第 7 槽加计时（`host::prep_who_add` 供 shadow 调用），在 `shadow::ensure_declared` 里只包住“找 earlier flight 持有范围”那段（`pending`/`flights` 收集 + `ranges_held_before`），并把它打印进 `card term's parts per frame`：`of which {:.1} ms finding the ranges an earlier flight holds`。
+
+**首测（有效臂：world reached、failure 0、new shader files 0、warm gate PASS）**：
+- declarations 每帧 **20.1–31.2 ms**（本窗口波动大，与场景/负载相关）
+- 其中“找 earlier flight 范围”只有 **0.1 ms/帧**
+- 同臂的 CARD_STATS：**6.7–8.7 MB fetched/帧**、206–250 pieces compared、9–10 fetches、**2.3–2.7 ms waiting**（与 A.19 一致复现）
+
+**结论 1（EXPERIMENTALLY-VERIFIED）**：A.13/A.10 里“declarations 的线性 `earlier.iter().any` 扫描→二分”这个 Phase B 备选**基本没有价值**——扫描本身 0.1 ms，省不出东西。declarations 的真实成本在 **per-piece 的 BTreeMap 探测 + 非 earlier piece 的 `copy_mapped` 填充（refill）**。若要继续做，方向是“避免重复 refill”（需要 title-epoch/merge 代际标记，改动更大、正确性风险更高），或先给 fill 加字节/次数计时算账（下一步）。
+
+**结论 2**：CARD 回读放大在多个场景下稳定存在（6.7–8.7 MB/帧取回，~2.3–2.7 ms 等待），是当前最具体的 P3/D 目标；等 card-readback 审计（task-98）给出“取回的是什么、能否 hash-first/减少 piece 大小/重叠等待”的结论后再决定原型。

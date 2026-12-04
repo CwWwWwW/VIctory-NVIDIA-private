@@ -9096,6 +9096,7 @@ impl Shadow {
         // 150). The relay's per-range counts are the authority - a range this submission declares
         // again is counted twice there while pending holds it once - and pending minus this
         // declaration covers what the counts missed.
+        let scan_started = std::time::Instant::now();
         let pending: Vec<(usize, usize)> = if self.has_pending.load(Ordering::Acquire) {
             self.pending.lock().unwrap_or_else(|e| e.into_inner()).clone()
         } else {
@@ -9107,6 +9108,8 @@ impl Shadow {
             Vec::new()
         };
         let earlier = ranges_held_before(PREPARED.load(Ordering::Relaxed), flights, &pending, declared);
+        // The part of a declaration that finds what an earlier flight holds (not the fill).
+        crate::host::prep_who_add(7, scan_started.elapsed().as_nanos() as u64);
         if check {
             DECL_CHECK[0].fetch_add(1, Ordering::Relaxed);
         }

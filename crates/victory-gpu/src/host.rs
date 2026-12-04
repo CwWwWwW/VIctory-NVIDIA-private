@@ -5410,6 +5410,12 @@ fn split_send() -> bool {
 /// (the copy's CPU side brought up to date: dirty ranges, declarations, hashes),
 /// [2] `send::take` itself (taking the title's bytes), [3] recording the card's
 /// lists (the sync list and the compare list). Zero cost when off (a flag load).
+/// Adds `ns` to one of [`PREP_WHO`]'s parts from another module (the declaration scan is timed in
+/// `shadow::ensure_declared`).
+pub(crate) fn prep_who_add(index: usize, ns: u64) {
+    PREP_WHO[index].fetch_add(ns, Ordering::Relaxed);
+}
+
 static PREP_WHO: [std::sync::atomic::AtomicU64; 8] = [const { std::sync::atomic::AtomicU64::new(0) }; 8];
 
 /// Whether [`PREP_WHO`] is measured (`VICTORY_PREP_WHO=1`; off by default).
@@ -13478,19 +13484,20 @@ fn submit_split_line(frames: f64) {
         ms[15],
     );
     if prep_who() {
-        let [before, setup, take, record, dirty, decl, twin] =
-            [0, 1, 2, 3, 4, 5, 6].map(|i| PREP_WHO[i].swap(0, Ordering::Relaxed));
+        let [before, setup, take, record, dirty, decl, twin, scan] =
+            [0, 1, 2, 3, 4, 5, 6, 7].map(|i| PREP_WHO[i].swap(0, Ordering::Relaxed));
         let per = |n: u64| n as f64 / 1e6 / frames;
         tracing::info!(
             "the card term's parts per frame (VICTORY_PREP_WHO): {:.1} ms before the card's lists, {:.1} ms setting the take up, \
              {:.1} ms taking the title's bytes, {:.1} ms recording the card's lists; of the setup {:.1} ms what changed, {:.1} ms \
-             the declarations, {:.1} ms the hashes' first bytes",
+             the declarations (of which {:.1} ms finding the ranges an earlier flight holds), {:.1} ms the hashes' first bytes",
             per(before),
             per(setup),
             per(take),
             per(record),
             per(dirty),
             per(decl),
+            per(scan),
             per(twin),
         );
     }
