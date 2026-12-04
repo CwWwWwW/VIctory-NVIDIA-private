@@ -70,6 +70,51 @@ pub(crate) fn skip_on() -> bool {
     *ON.get_or_init(|| std::env::var_os("VICTORY_LAND_SKIP").is_some_and(|v| v == "1"))
 }
 
+/// With `VICTORY_LAND_GRANULAR=1`: count, before merging, the 1 KiB and 256-byte sub-blocks
+/// whose bytes differ from what the CPU holds, the fetch a sub-piece hash layout would ask for
+/// (measurement only; no merge or fetch change).
+fn granular_on() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_LAND_GRANULAR").is_some_and(|v| v == "1"))
+}
+
+/// The sub-blocks that differ in `[from, from + n)` of the piece at `title`: those aligned to
+/// 1 KiB and 256-byte boundaries of title memory (the layout a sub-piece hash would use).
+/// Measurement only (VICTORY_LAND_GRANULAR), before the merge changes `held`.
+///
+/// # Safety
+/// `now` and `held` are the fetched and held bytes of the piece, `n` of them.
+unsafe fn count_granular(title: usize, from: usize, now: *const u8, held: *const u8, n: usize) {
+    let at = title + from;
+    let end = at + n;
+    let mut block = at & !1023;
+    let mut one_k = 0u64;
+    let mut bytes_256 = 0u64;
+    while block < end {
+        let lo = block.max(at);
+        let hi = (block + 1024).min(end);
+        // SAFETY: inside the piece's bytes.
+        if unsafe { crate::safecopy::differ(now.add(lo - at), held.add(lo - at), hi - lo) } {
+            one_k += 1;
+            let mut sub = lo & !255;
+            while sub < hi {
+                let a = sub.max(lo);
+                let b = (sub + 256).min(hi);
+                // SAFETY: inside the piece's bytes.
+                if unsafe { crate::safecopy::differ(now.add(a - at), held.add(a - at), b - a) } {
+                    bytes_256 += (b - a) as u64;
+                }
+                sub += 256;
+            }
+        }
+        block += 1024;
+    }
+    if one_k > 0 {
+        count(stat::NEW_1K, one_k);
+        count(stat::NEW_256, bytes_256);
+    }
+}
+
 /// Since the last frame-rate line; microseconds first.
 pub(crate) mod stat {
     /// Which pieces to fetch; their list recorded and sent.
@@ -116,7 +161,11 @@ pub(crate) mod stat {
     pub(crate) const HAD_BYTES: usize = 24;
     /// Jobs.
     pub(crate) const JOBS: usize = 25;
-    pub(crate) const COUNT: usize = 26;
+    /// The fetch a sub-piece layout would ask for (VICTORY_LAND_GRANULAR): 1 KiB sub-blocks
+    /// with a differing byte, and the bytes of their differing 256-byte sub-blocks.
+    pub(crate) const NEW_1K: usize = 26;
+    pub(crate) const NEW_256: usize = 27;
+    pub(crate) const COUNT: usize = 28;
 }
 
 static STATS: [AtomicU64; stat::COUNT] = [const { AtomicU64::new(0) }; stat::COUNT];
@@ -196,6 +245,14 @@ pub(crate) fn log(frames: f64) {
         mb(s[stat::HAD_BYTES]),
         u8::from(skip_on()),
     );
+    if granular_on() && s[stat::NEW_1K] > 0.0 {
+        tracing::info!(
+            "the fetch a sub-piece layout would ask for, per frame (VICTORY_LAND_GRANULAR): {:.1} MB in {:.0} 1 KiB sub-blocks with a differing byte, {:.1} MB in their differing 256-byte sub-blocks",
+            mb(s[stat::NEW_1K] * 1024.0),
+            s[stat::NEW_1K],
+            mb(s[stat::NEW_256]),
+        );
+    }
 }
 
 /// Threads kept for landing, and the work they are at.
@@ -656,6 +713,11 @@ unsafe fn piece_at(
         pages += 1;
         if !differing[(title + from) / PAGE - base] {
             return;
+        }
+        if granular_on() {
+            // SAFETY: the fetched and held bytes of this part (read before the merge changes
+            // `held`).
+            unsafe { count_granular(title, from, now.add(from), held.add(from), n) };
         }
         // SAFETY: the caller's; title memory, by an address that shows it
         // (`beside`) or the title's own.

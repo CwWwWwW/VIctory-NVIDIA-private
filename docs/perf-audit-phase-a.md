@@ -331,7 +331,20 @@ task-94 用同一个 release 二进制（02C71620）重新翻译并对照 2026-1
 **已排除/不重复**：先取 hash（已是设计）、twin 字节（399MB，run 75 已移除）、fetch 去重（实测 0.0MB）、更大/batch fetch（已是每 landing 一个 list、~0.7–0.8MB/fetch）、默认 RELAY_COPY=1（launcher 已默认）。
 
 **下一步（按任务建议排序）**：
-1. **M0 测量（低风险，先做）**：在 `safecopy::merge` 返回 32B 变化块 bitmask，land 计数出 1KiB/256B 的预期 fetch 量，决定 1KiB 是否值得；默认 off，无行为变化。
-2. **P1 = 4KiB 子 hash 原型（推荐第一个实现）**：预计 fetch 7.4 → 2.6–2.9 MB/帧，merge 输入 −63%，等待再省 ~0.3ms，**net 估计 −0.5…−1.5 ms/帧 + DMA/PCIe 缓解**；主要价值是带宽/延迟余量，帧时间低于 MDE 不能当 FPS 证据。
-3. P2 = 1KiB 子 hash（等 M0）；P3 = fetch 往返批量化（预计省 1.0–1.5ms，但有 landing 延迟风险，P1 之后再看）。
-4. 验证：扩展 WARP compare 测试（逐页 mask、各 mode、skew、页边界）、CPU mirror 测试、host filter/merge/land 测试；title A/B 用同一 probe 协议，读 CARD 行的 fetched MB（目标 2.5–3.1MB）、land PAGES/NEW_PAGES、copying back 不变、及有效性过滤；`victory replay --skip-hash-passes` 确认 compare pass 成本不升。
+## A.22 M0 实测：子 piece 粒度到底能省多少（修正后数据）；决定实现 P1 = 4 KiB 子 hash
+
+**实现（测量-only，默认 off）**：`VICTORY_LAND_GRANULAR=1` 时，在合并每个 fetched piece 的 4KiB page 之前，用 `safecopy::differ`（只读、不写）按 **1 KiB 绝对地址对齐**统计“有差异字节的 1KiB 子块”，再对每个差异 1KiB 子块统计其 256B 子块差异；计数进 `land::stat::NEW_1K/NEW_256`，并打印一行 `the fetch a sub-piece layout would ask for, per frame`。首次实现有一个指针偏移 bug（用了 `now`/`held` 基址而非 `now.add(from)`），导致第一版数字偏小；修正后加了 sanity check（1KiB 子块数必须 ≥ 4KiB changed pages）。
+
+**修正后实测（有效臂：world reached、failure 0、new shader files 0、warm gate PASS；20s gameplay）**：
+| 粒度 | 每帧 fetch 量 | 相对现状 |
+|---|---|---|
+| 现状（64 KiB piece） | **6.9–7.3 MB**（215–223 pieces） | — |
+| 4 KiB 子块 | **2.5–2.6 MB**（641–666 pages） | **−64%** |
+| 1 KiB 子块 | **1.4–1.5 MB**（1,407–1,581 子块） | **−79%** |
+| 256 B 子块 | **0.9–1.0 MB** | −86% |
+
+（同臂 land 行：223 pieces、217 个有新字节、1,844 pages 中 666 有变化；0.8MB 在 32B 块、0.6MB 真正写成 dwords。）
+
+**结论**：M0 支持 task-98 的方向且比预期更好（4KiB −64%、1KiB −79%）。hash 存储成本：4KiB +4.5MB（256B/piece）、1KiB +17MB、256B 需要 >70MB（128-bit）——**决定先做 P1 = 4KiB 子 hash**（hash 内存 +4.5MB 可接受，fetch 降到 ~2.6MB，预计 net −0.5…−1.5 ms/帧 + DMA/PCIe 缓解）；1KiB/256B 留作后续（若带宽收益值得 +17MB/更大 hash 存储）。
+
+**下一步（P1 实现要点，来自 task-98）**：compare shader 改为每 64KiB piece 存 16×128-bit 子 hash（按 title 4KiB 页对齐切分），differs 第二 dword 存 16-bit mask；bit0 保留“整体有无变化”兼容现有消费者；fetch 按 mask 只取变化的 4KiB 子块；merge key 变子范围；空/失败路径保持整 piece fallback（`VICTORY_FETCH_CHECK`）；开关 `VICTORY_CARD_SUBHASH_KB=4` 默认 off，关闭即回旧布局（无数据迁移）。测试：WARP compare 两个测试扩展（逐页 mask、mode 0/1/2、skew、页边界）、CPU mirror、host filter/merge/land 测试；验证用同一 probe 协议读 CARD 行 fetched MB（目标 2.5–3.1MB）与 land PAGES/NEW_PAGES，`victory replay --skip-hash-passes` 确认 compare cost 不升。
