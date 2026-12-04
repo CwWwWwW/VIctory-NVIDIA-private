@@ -4191,9 +4191,21 @@ pub(crate) fn make_or_free_and_retry<T>(
 /// Upload buffers made on the second try ([`make_or_free_and_retry`]).
 static UPLOAD_RETRIED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
+/// Where the sub-page masks start in [`CardShared::differs`], in bytes: the second half, the
+/// coarse flags taking the first (with `VICTORY_CARD_SUBHASH_KB`: [`CARD_COMPARE_SUB`]).
+pub(crate) const SUB_MASKS: u32 = 1 << 19;
+
+/// `VICTORY_CARD_SUBHASH_KB`'s masks at the relay's fetches, since the line was last printed:
+/// masks used [0], the bits they had [1], masks that sent the whole piece [2].
+static SUB_STATS: [std::sync::atomic::AtomicU64; 3] =
+    [const { std::sync::atomic::AtomicU64::new(0) }; 3];
+
 struct CardShared {
     root: ID3D12RootSignature,
     pso: ID3D12PipelineState,
+    /// The sub-page compare ([`CARD_COMPARE_SUB`]) when `VICTORY_CARD_SUBHASH_KB=4`: root
+    /// signature and pipeline, made with the others.
+    sub: Option<(ID3D12RootSignature, ID3D12PipelineState)>,
     /// Batched piece-table variant ([`CARD_COMPARE_BATCH`]): collapses many
     /// scattered spans of one copy into a single dispatch.
     batch_root: ID3D12RootSignature,
@@ -4359,6 +4371,79 @@ void main(uint3 id : SV_GroupID, uint thread : SV_GroupIndex) {
 }
 "#;
 
+/// With [`card_subhash`]: the compare of a piece's 16 title 4 KiB pages with the sub-hashes
+/// stored for them, written into a second region of `differs` as a 16-bit mask per piece
+/// (bit `s` set where page `s` differs from what was stored). Same piece/skew/size layout as
+/// [`CARD_COMPARE`]; the piece's 64 threads hash the pages four threads each (a quarter each),
+/// and threads 0-15 compare and store the page hashes. `sub_base` is where the piece hashes
+/// lie in the same buffer as the coarse ones, followed by 16 hashes of 16 bytes per piece.
+pub(crate) const CARD_COMPARE_SUB: &str = r#"
+#define RS "RootConstants(num32BitConstants=7, b0), SRV(t0), UAV(u0), UAV(u1)"
+cbuffer Span : register(b0) {
+    uint first;    // the first piece
+    uint skew;     // where the copy starts in its piece 0
+    uint size;     // the copy's buffer, in bytes (a multiple of 64 KiB)
+    uint pieces;
+    uint out_at;   // the first piece's mask dword in `differs`, in bytes
+    uint compare;  // 0: the sub-hashes are stored; else compared (2: and then stored)
+    uint sub_base; // where the pieces' 16 sub-hashes lie in `hashes`, in bytes
+};
+ByteAddressBuffer now : register(t0);
+RWByteAddressBuffer hashes : register(u0);
+RWByteAddressBuffer differs : register(u1);
+groupshared uint4 parts[64];
+[RootSignature(RS)]
+[numthreads(64, 1, 1)]
+void main(uint3 id : SV_GroupID, uint thread : SV_GroupIndex) {
+    uint piece = first + id.x;
+    uint page = thread >> 2u;
+    uint quarter = thread & 3u;
+    int b0 = int(piece * 65536u + page * 4096u) - int(skew);
+    int b1 = b0 + 4096;
+    int lo = max(b0, 0);
+    int hi = min(b1, int(size));
+    uint4 h = uint4(0x9E3779B9u, 0x85EBCA6Bu, 0xC2B2AE35u, 0x27D4EB2Fu) + (page * 4u + quarter);
+    if (lo < hi) {
+        // The page's bytes, widened to 16 as the coarse compare widens its piece, walked by
+        // the four threads of the page in 16-byte steps: every load is 16-aligned (a
+        // misaligned ByteAddressBuffer load faults the device).
+        uint lo16 = uint(lo) & ~15u;
+        uint hi16 = (uint(hi) + 15u) & ~15u;
+        [loop]
+        for (uint at = lo16 + quarter * 16u; at < hi16; at += 64u) {
+            h = (h ^ now.Load4(at)) * uint4(0x01000193u, 0x9E3779B1u, 0x85EBCA77u, 0xC2B2AE3Du);
+            h = h.yzwx ^ (h >> 15);
+        }
+    }
+    parts[thread] = h;
+    GroupMemoryBarrierWithGroupSync();
+    if (thread < 16u) {
+        // The four quarters of this page, into one hash.
+        uint4 s = parts[thread * 4u];
+        s = (s ^ parts[thread * 4u + 1u]) * uint4(0x01000193u, 0x9E3779B1u, 0x85EBCA77u, 0xC2B2AE3Du);
+        s = s.yzwx ^ (s >> 15);
+        s = (s ^ parts[thread * 4u + 2u]) * uint4(0x01000193u, 0x9E3779B1u, 0x85EBCA77u, 0xC2B2AE3Du);
+        s = s.yzwx ^ (s >> 15);
+        s = (s ^ parts[thread * 4u + 3u]) * uint4(0x01000193u, 0x9E3779B1u, 0x85EBCA77u, 0xC2B2AE3Du);
+        s = s.yzwx ^ (s >> 15);
+        uint at = sub_base + piece * 256u + thread * 16u;
+        uint bit = 0u;
+        if (compare != 0u) {
+            if (any(s != hashes.Load4(at))) bit = 1u;
+        }
+        if (compare == 0u || compare == 2u) hashes.Store4(at, s);
+        parts[thread] = uint4(bit, 0u, 0u, 0u);
+    }
+    GroupMemoryBarrierWithGroupSync();
+    if (thread == 0u) {
+        uint mask = 0u;
+        [unroll]
+        for (uint s = 0u; s < 16u; ++s) mask |= parts[s].x << s;
+        differs.Store(out_at + id.x * 4u, mask);
+    }
+}
+"#;
+
 /// The hash [`CARD_COMPARE`] gives of a piece with its flag.
 #[cfg(test)]
 pub(crate) fn piece_hash(bytes: &[u8]) -> u32 {
@@ -4381,6 +4466,44 @@ unsafe fn card_pass(list: &ID3D12GraphicsCommandList, span: &crate::shadow::Card
         // SAFETY: the caller's.
         unsafe {
             list.SetComputeRoot32BitConstants(0, 6, constants.as_ptr().cast(), 0);
+            list.Dispatch(n, 1, 1);
+        }
+        done += n;
+    }
+}
+
+/// One pass of [`CARD_COMPARE_SUB`] over a span's pieces, writing the 16-bit page masks into
+/// `differs`' second half from dword `at` on (`sub_base`: where the sub-hashes start in the
+/// buffer the coarse compare uses).
+///
+/// # Safety
+/// The list is open with the sub compare's root signature, pipeline and buffers set, and the
+/// pieces lie in the buffer.
+#[allow(dead_code)]
+unsafe fn card_pass_sub(
+    list: &ID3D12GraphicsCommandList,
+    span: &crate::shadow::CardSpan,
+    size: u32,
+    sub_base: u32,
+    at: u32,
+    mode: u32,
+) {
+    const MOST: u32 = D3D12_CS_DISPATCH_MAX_THREAD_GROUPS_PER_DIMENSION;
+    let mut done = 0;
+    while done < span.pieces {
+        let n = (span.pieces - done).min(MOST);
+        let constants = [
+            span.first + done,
+            span.skew,
+            size,
+            n,
+            (SUB_MASKS / 4 + at + done) * 4,
+            mode,
+            sub_base,
+        ];
+        // SAFETY: the caller's.
+        unsafe {
+            list.SetComputeRoot32BitConstants(0, 7, constants.as_ptr().cast(), 0);
             list.Dispatch(n, 1, 1);
         }
         done += n;
@@ -4474,6 +4597,21 @@ void main(uint3 id : SV_GroupID, uint thread : SV_GroupIndex) {
 fn card_batch() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| std::env::var_os("VICTORY_CARD_BATCH").is_none_or(|v| v != "0"))
+}
+
+/// With `VICTORY_CARD_SUBHASH_KB=4` (off by default): the compare also hashes each 4 KiB
+/// title page of a 64 KiB piece, so that only the pages that changed are fetched (the
+/// sub-piece layout of task-98; the measured fetch is 2.5-2.6 MB/frame instead of 6.9-8.7).
+pub(crate) fn card_subhash() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_CARD_SUBHASH_KB").is_some_and(|v| v == "4"))
+}
+
+/// `VICTORY_SUBHASH_BISECT`: one part of the sub-page path left out, to find which part a
+/// device removal comes from (`nosync`: no initial store, `nocheck`: no compare passes,
+/// `nofetch`: the relay keeps its whole pieces).
+pub(crate) fn subhash_bisect(part: &str) -> bool {
+    std::env::var_os("VICTORY_SUBHASH_BISECT").is_some_and(|v| v == "none" || v == part)
 }
 
 /// Dispatches `count` pre-written `[piece, out_at_bytes]` entries starting at
@@ -8122,10 +8260,28 @@ impl Host {
             name(&pso, || crate::replay::play::COMPARE.into());
             #[cfg(feature = "diagnostics")]
             name(&batch_pso, || crate::replay::play::COMPARE_BATCH.into());
+            let sub = if card_subhash() && !subhash_bisect("nopipe") {
+                let sub_code = crate::hlsl::compile_for("card compare sub", CARD_COMPARE_SUB, "main", "cs_5_1")?;
+                let sub_bytes = sub_code.as_slice();
+                let sub_root: ID3D12RootSignature = self.device.CreateRootSignature(0, sub_bytes)?;
+                let sub_pso: ID3D12PipelineState = self.device.CreateComputePipelineState(&D3D12_COMPUTE_PIPELINE_STATE_DESC {
+                    pRootSignature: std::mem::transmute_copy(&sub_root),
+                    CS: D3D12_SHADER_BYTECODE {
+                        pShaderBytecode: sub_bytes.as_ptr().cast(),
+                        BytecodeLength: sub_bytes.len(),
+                    },
+                    ..Default::default()
+                })?;
+                tracing::info!("the sub-page compare is made (VICTORY_CARD_SUBHASH_KB=4)");
+                Some((sub_root, sub_pso))
+            } else {
+                None
+            };
             Ok((
                 CardShared {
                     root,
                     pso,
+                    sub,
                     batch_root,
                     batch_pso,
                     jobs: (jobs, jobs_data as usize, JOBS),
@@ -8462,8 +8618,24 @@ impl Host {
                             upcheck::note_uav_va("compare before", before_gpu, u64::from(size));
                             list.SetComputeRootUnorderedAccessView(2, before_gpu);
                             CARD_PASSES[0].fetch_add(runs.len() as u64, Ordering::Relaxed);
-                            for run in runs {
+                            for run in &runs {
                                 card_pass(list, &run, size as u32, 0, 0);
+                            }
+                        }
+                        if card_subhash() && !subhash_bisect("nosync") {
+                            if let Some((sub_root, sub_pso)) = &shared.sub {
+                                list.SetComputeRootSignature(sub_root);
+                                list.SetPipelineState(sub_pso);
+                                list.SetComputeRootUnorderedAccessView(3, differs_gpu);
+                                list.SetComputeRootShaderResourceView(1, shadow.buffer_gpu());
+                                list.SetComputeRootUnorderedAccessView(2, before_gpu);
+                                let sub_base = crate::shadow::card_hash_coarse_bytes(size) as u32;
+                                for run in &runs {
+                                    card_pass_sub(list, run, size as u32, sub_base, 0, 0);
+                                }
+                                // The sub compare left its own root signature and pipeline
+                                // bound: the next copy's coarse compare must bind again.
+                                bound_batch = None;
                             }
                         }
                     }
@@ -8742,6 +8914,33 @@ impl Host {
                             CARD_PASSES[2].fetch_add(1, Ordering::Relaxed);
                         }
                     }
+                    if card_subhash() && !subhash_bisect("nocheck") {
+                        if let Some((sub_root, sub_pso)) = &shared.sub {
+                            list.SetComputeRootSignature(sub_root);
+                            list.SetPipelineState(sub_pso);
+                            list.SetComputeRootUnorderedAccessView(3, differs_gpu);
+                            let mut last_bound = (0u64, 0u64, 0u64);
+                            for r in plan.ranges.iter().filter(|r| r.compared) {
+                                let (Some(before_gpu), size) =
+                                    (r.shadow.card_before_gpu(), r.shadow.card_hash_size())
+                                else {
+                                    continue;
+                                };
+                                let buf_gpu = r.shadow.buffer_gpu();
+                                if last_bound != (buf_gpu, before_gpu, size) {
+                                    list.SetComputeRootShaderResourceView(1, buf_gpu);
+                                    list.SetComputeRootUnorderedAccessView(2, before_gpu);
+                                    last_bound = (buf_gpu, before_gpu, size);
+                                }
+                                if r.at as usize + r.span.pieces as usize > (SUB_MASKS / 4) as usize {
+                                    continue;
+                                }
+                                let mode = if r.lazy || flown && !r.picked { 2 } else { 1 };
+                                let sub_base = crate::shadow::card_hash_coarse_bytes(size) as u32;
+                                card_pass_sub(list, &r.span, size as u32, sub_base, r.at, mode);
+                            }
+                        }
+                    }
                     crate::cardmeter::end(list, timed);
                     list.Close()?;
                     list.cast()
@@ -9012,24 +9211,68 @@ impl Host {
                     for &(_, piece) in flagged_in_range(&fetched, copy, r.span.first, r.span.pieces) {
                         let p = piece - r.span.first;
                         let (lo, hi) = r.shadow.card_piece(&r.span, p);
-                        if lo < hi && !seen.contains(&(copy, lo, hi)) {
-                            let key = (r.shadow.id(), r.shadow.span().0 as usize + lo, hi - lo);
-                            if fetch.as_ref().is_some_and(|f| f.had.holds(behind, key)) {
-                                land::count(land::stat::HAD, 1);
-                                land::count(land::stat::HAD_BYTES, (hi - lo) as u64);
-                                if land::skip_on() {
-                                    continue;
+                        if lo >= hi {
+                            continue;
+                        }
+                        // With VICTORY_CARD_SUBHASH_KB=4: fetch only the 4 KiB pages whose bit
+                        // the sub compare set (its mask dword beside the plan's ranges); a
+                        // mask of zero (not compared yet, or a mismatch the coarse flag saw)
+                        // keeps the whole piece.
+                        let mut ranges: Vec<(usize, usize)> = Vec::new();
+                        if card_subhash()
+                            && !subhash_bisect("nofetch")
+                            && r.compared
+                            && r.at as usize + r.span.pieces as usize <= (SUB_MASKS / 4) as usize
+                        {
+                            let mask_at = (SUB_MASKS / 4) as usize + r.at as usize + p as usize;
+                            if let Some(&mask) = differs.get(mask_at) {
+                                SUB_STATS[0].fetch_add(1, Ordering::Relaxed);
+                                SUB_STATS[1].fetch_add(u64::from(mask.count_ones()), Ordering::Relaxed);
+                                if mask == 0 {
+                                    SUB_STATS[2].fetch_add(1, Ordering::Relaxed);
+                                }
+                                let skew = i64::from(r.span.skew);
+                                for k in 0..16u32 {
+                                    if mask & (1 << k) == 0 {
+                                        continue;
+                                    }
+                                    let start =
+                                        i64::from(r.span.first + p) * 65536 + i64::from(k) * 4096 - skew;
+                                    let end = start + 4096;
+                                    if end <= 0 {
+                                        continue;
+                                    }
+                                    let a = lo.max(start.max(0) as usize);
+                                    let b = hi.min(end as usize);
+                                    if a < b {
+                                        ranges.push((a, b));
+                                    }
                                 }
                             }
-                            if land::leave::on() && land::leave::leaves(key.1, key.2) {
-                                continue;
+                        }
+                        if ranges.is_empty() {
+                            ranges.push((lo, hi));
+                        }
+                        for (lo, hi) in ranges {
+                            if !seen.contains(&(copy, lo, hi)) {
+                                let key = (r.shadow.id(), r.shadow.span().0 as usize + lo, hi - lo);
+                                if fetch.as_ref().is_some_and(|f| f.had.holds(behind, key)) {
+                                    land::count(land::stat::HAD, 1);
+                                    land::count(land::stat::HAD_BYTES, (hi - lo) as u64);
+                                    if land::skip_on() {
+                                        continue;
+                                    }
+                                }
+                                if land::leave::on() && land::leave::leaves(key.1, key.2) {
+                                    continue;
+                                }
+                                if upcheck::on() {
+                                    upcheck::fetched(r.shadow.id(), lo);
+                                }
+                                seen.insert((copy, lo, hi));
+                                pieces.push((r.shadow.clone(), lo, hi, total));
+                                total += (hi - lo) as u64;
                             }
-                            if upcheck::on() {
-                                upcheck::fetched(r.shadow.id(), lo);
-                            }
-                            seen.insert((copy, lo, hi));
-                            pieces.push((r.shadow.clone(), lo, hi, total));
-                            total += (hi - lo) as u64;
                         }
                     }
                     crate::shadow::CARD_STATS[2].fetch_add(u64::from(r.span.pieces), Ordering::Relaxed);
@@ -16020,6 +16263,19 @@ impl Meter {
                 card[8] >> 20,
                 card[9] >> 20,
             );
+            if card_subhash() {
+                let [masks, bits, whole] =
+                    [0, 1, 2].map(|i| SUB_STATS[i].swap(0, Ordering::Relaxed));
+                if masks > 0 {
+                    tracing::info!(
+                        "sub-page masks at the relay's fetches per frame: {:.0} pieces asked ({} bits, {:.2} a piece), {:.0} with no bit (the whole piece fetched)",
+                        masks as f64 / frames,
+                        bits,
+                        bits as f64 / masks.max(1) as f64,
+                        whole as f64 / frames,
+                    );
+                }
+            }
         }
         #[cfg(feature = "diagnostics")]
         let slow = crate::watch::slow_asks();

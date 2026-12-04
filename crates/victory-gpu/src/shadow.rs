@@ -2163,6 +2163,14 @@ pub(crate) fn card_stats() -> [u64; 10] {
 /// for each 64 KiB piece (a copy that does not start on a piece boundary
 /// has one piece more).
 pub(crate) fn card_hash_bytes(size: u64) -> u64 {
+    let pieces = size / PIECE as u64 + 2;
+    let sub = crate::host::card_subhash() && !crate::host::subhash_bisect("noalloc");
+    card_hash_coarse_bytes(size) + if sub { pieces * 256 } else { 0 }
+}
+
+/// The bytes of the coarse hashes alone at the start of a copy's before buffer (`16` a piece):
+/// where the sub-page hashes begin with `VICTORY_CARD_SUBHASH_KB=4`.
+pub(crate) fn card_hash_coarse_bytes(size: u64) -> u64 {
     (size / PIECE as u64 + 2) * 16
 }
 

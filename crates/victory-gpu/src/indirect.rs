@@ -1415,6 +1415,87 @@ void main() {
         assert_eq!(run(&mut warp, 2), [0, 0, 0]);
     }
 
+    /// The sub-page compare ([`crate::host::CARD_COMPARE_SUB`]) on the software adapter: the mask
+    /// it writes says which of a piece's 16 title 4 KiB pages changed, mode 2 stores so a change
+    /// back is seen again, and a non-zero skew shifts the pages with the copy.
+    #[test]
+    fn warp_card_compare_sub_flags_the_pages_that_changed() {
+        let Some(gpu) = WarpHarness::new() else { return };
+        check_card_compare_sub(gpu);
+    }
+
+    fn check_card_compare_sub(mut warp: WarpHarness) {
+        let sub = compile_cs(&warp.device, crate::host::CARD_COMPARE_SUB).expect("the sub compare must compile");
+        const PIECE: usize = 64 << 10;
+        const PIECES: u32 = 3;
+        const SUB: usize = 16 * 16;
+        let size = PIECE * PIECES as usize;
+        let sub_base = (size / PIECE + 2) * 16;
+        let hash_bytes = sub_base + (PIECES as usize + 2) * 256;
+        let (_now, now_ptr, now_gpu) = warp.shared_buffer(size as u64);
+        let (_hashes, _hashes_ptr, hashes_gpu) = warp.shared_buffer(hash_bytes as u64);
+        let masks = crate::host::SUB_MASKS as usize;
+        let (_differs, differs_ptr, differs_gpu) = warp.shared_buffer((masks + 4 * PIECES as usize) as u64);
+        assert_eq!(SUB, 256);
+        let content: Vec<u8> = (0..size).map(|i| (i * 31 + i / 251) as u8).collect();
+        // SAFETY: the mapping holds `size` bytes.
+        unsafe { std::ptr::copy_nonoverlapping(content.as_ptr(), now_ptr, size) };
+        let run = |warp: &mut WarpHarness, skew: u32, mode: u32| -> Vec<u32> {
+            // SAFETY: our open list, live buffers, the compare's own root signature; the
+            // mappings hold what is read and written.
+            unsafe {
+                for piece in 0..PIECES as usize {
+                    differs_ptr.cast::<u8>().add(masks + piece * 4).cast::<u32>().write_volatile(7);
+                }
+                warp.list.SetComputeRootSignature(&sub.root);
+                warp.list.SetPipelineState(&sub.pso);
+                let constants = [0u32, skew, size as u32, PIECES, masks as u32, mode, sub_base as u32];
+                warp.list.SetComputeRoot32BitConstants(0, 7, constants.as_ptr().cast(), 0);
+                warp.list.SetComputeRootShaderResourceView(1, now_gpu);
+                warp.list.SetComputeRootUnorderedAccessView(2, hashes_gpu);
+                warp.list.SetComputeRootUnorderedAccessView(3, differs_gpu);
+                warp.list.Dispatch(PIECES, 1, 1);
+            }
+            warp.submit_and_wait();
+            // SAFETY: as above.
+            (0..PIECES as usize)
+                .map(|piece| unsafe { differs_ptr.cast::<u8>().add(masks + piece * 4).cast::<u32>().read_volatile() })
+                .collect()
+        };
+        // SAFETY (each): inside the mapping.
+        let set = |at: usize, value: u8| unsafe { now_ptr.add(at).write_volatile(value) };
+        let page = |piece: usize, k: usize| piece * PIECE + k * 4096 + 100;
+        // 0: the sub-hashes are stored and nothing is flagged.
+        assert_eq!(run(&mut warp, 0, 0), vec![0, 0, 0]);
+        assert_eq!(run(&mut warp, 0, 1), vec![0, 0, 0]);
+        // A change in page 5 of the second piece: bit 5 of its mask, and with 1 the old hash
+        // stays, so the page is flagged again.
+        set(page(1, 5), content[page(1, 5)] ^ 0x40);
+        assert_eq!(run(&mut warp, 0, 1), vec![0, 1 << 5, 0]);
+        assert_eq!(run(&mut warp, 0, 1), vec![0, 1 << 5, 0]);
+        // Changed back: with 1 the old hash still matches.
+        set(page(1, 5), content[page(1, 5)]);
+        assert_eq!(run(&mut warp, 0, 1), vec![0, 0, 0]);
+        // With 2 the change is flagged once, then the page's hash is the new one.
+        set(page(1, 2), content[page(1, 2)] ^ 0x40);
+        assert_eq!(run(&mut warp, 0, 2), vec![0, 1 << 2, 0]);
+        assert_eq!(run(&mut warp, 0, 2), vec![0, 0, 0]);
+        // Changed back: flagged, where 1 saw nothing.
+        set(page(1, 2), content[page(1, 2)]);
+        assert_eq!(run(&mut warp, 0, 2), vec![0, 1 << 2, 0]);
+        assert_eq!(run(&mut warp, 0, 2), vec![0, 0, 0]);
+        // A copy starting 1234 bytes into its first 64 KiB piece: the first piece's page 0
+        // covers the first 4096-1234 buffer bytes, so a change inside page 1 (buffer offset
+        // 4096-1234 + 2000) is the first piece's page 1. (At a page edge the widened hash
+        // may flag both pages, which is safe: the fetch is clipped to the page.)
+        assert_eq!(run(&mut warp, 1234, 0), vec![0, 0, 0]);
+        let inside_page_1 = 4096 - 1234 + 2000;
+        set(inside_page_1 as usize, content[inside_page_1 as usize] ^ 0x40);
+        assert_eq!(run(&mut warp, 1234, 1), vec![1 << 1, 0, 0]);
+        set(inside_page_1 as usize, content[inside_page_1 as usize]);
+        assert_eq!(run(&mut warp, 1234, 1), vec![0, 0, 0]);
+    }
+
     /// [`crate::host::CARD_COMPARE_BATCH`] produces bit-exact identical
     /// `differs` dwords (hash + flag) and stored `hashes` to
     /// [`crate::host::CARD_COMPARE`] across modes 0/1/2, non-zero `skew`,

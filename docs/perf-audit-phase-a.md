@@ -331,20 +331,27 @@ task-94 用同一个 release 二进制（02C71620）重新翻译并对照 2026-1
 **已排除/不重复**：先取 hash（已是设计）、twin 字节（399MB，run 75 已移除）、fetch 去重（实测 0.0MB）、更大/batch fetch（已是每 landing 一个 list、~0.7–0.8MB/fetch）、默认 RELAY_COPY=1（launcher 已默认）。
 
 **下一步（按任务建议排序）**：
-## A.22 M0 实测：子 piece 粒度到底能省多少（修正后数据）；决定实现 P1 = 4 KiB 子 hash
+## A.23 P1 原型落地：4 KiB 子 hash（默认 off）——fetch 从 ~7 MB 降到 2.4–3.0 MB/帧，并修掉两个 device-removal bug
 
-**实现（测量-only，默认 off）**：`VICTORY_LAND_GRANULAR=1` 时，在合并每个 fetched piece 的 4KiB page 之前，用 `safecopy::differ`（只读、不写）按 **1 KiB 绝对地址对齐**统计“有差异字节的 1KiB 子块”，再对每个差异 1KiB 子块统计其 256B 子块差异；计数进 `land::stat::NEW_1K/NEW_256`，并打印一行 `the fetch a sub-piece layout would ask for, per frame`。首次实现有一个指针偏移 bug（用了 `now`/`held` 基址而非 `now.add(from)`），导致第一版数字偏小；修正后加了 sanity check（1KiB 子块数必须 ≥ 4KiB changed pages）。
+**实现**（全部在 `VICTORY_CARD_SUBHASH_KB=4` 开关后，默认 off；关闭即完全走旧路径）：
+- `CARD_COMPARE_SUB`（host.rs）：每个 64 KiB piece 按 **title 4 KiB 页**再哈希 16 个子块（4 线程/页，各 1 KiB，16B 对齐交织遍历），每 piece 写一个 16-bit mask 到 `differs` 第二半区（`SUB_MASKS = 1<<19` 字节起）；mode 0 存、1 比、2 比+存，与 coarse 语义一致。
+- before buffer：`card_hash_bytes` 在 coarse 16B/piece 之后追加 256B/piece 的子 hash 区（`card_hash_coarse_bytes` 给出 `sub_base`），accounting 一并包含。
+- 录制：sync list（before buffer 创建后的整拷贝初始 store，mode 0）与 check list（按 range mode 1/2）都在粗 compare 之后追加子 compare dispatch；新增 `CardShared::sub`（root+PSO，仅开关时创建）。
+- relay fetch：读到 coarse flag 的 piece 后按 mask 把它拆成 4 KiB 子范围（与 `card_piece` 的 buffer 偏移/`skew` 对齐），只 fetch 有变化的子块；mask 为 0/未比较/超出半区容量时回退整 piece；merge/dedupe/Had/leave 的 key 改为子范围。
+- WARP 测试：`warp_card_compare_sub_flags_the_pages_that_changed`（mode 0/1/2、页位、skew 映射；软件适配器）。
 
-**修正后实测（有效臂：world reached、failure 0、new shader files 0、warm gate PASS；20s gameplay）**：
-| 粒度 | 每帧 fetch 量 | 相对现状 |
-|---|---|---|
-| 现状（64 KiB piece） | **6.9–7.3 MB**（215–223 pieces） | — |
-| 4 KiB 子块 | **2.5–2.6 MB**（641–666 pages） | **−64%** |
-| 1 KiB 子块 | **1.4–1.5 MB**（1,407–1,581 子块） | **−79%** |
-| 256 B 子块 | **0.9–1.0 MB** | −86% |
+**bring-up 中发现并修掉的两个真实 bug**：
+1. **misaligned `ByteAddressBuffer.Load4`**：第一版子 hash 遍历的 4 线程分段步长不是 16 的倍数，GPU 上非法访问 → 0x887A0006 device removal（B9/B10 两臂复现）。改为 16B 对齐的交织遍历（每线程走 16B、步长 64），WARP 测试保持通过。
+2. **sync list 里的 PSO/root signature 缓存失效**：sync list 是 `for (shadow, ranges) in &dirty` 循环处理多个拷贝，`bound_batch` 缓存跨迭代；子 compare 切换了 root/PSO 后，下一次迭代的 coarse compare 以为还绑着粗 pipeline，用错误状态 dispatch → 数秒后 device removal。**只跑 sync pass 的 bisect 臂 2/2 稳定复现**；修复是在子 compare 之后 `bound_batch = None` 强制重绑（仅开关时）。修后完整开关臂 B19 有效通过。
 
-（同臂 land 行：223 pieces、217 个有新字节、1,844 pages 中 666 有变化；0.8MB 在 32B 块、0.6MB 真正写成 dwords。）
+**首个有效臂结果**（exe `BF68873E…`；world reached、failure_lines=0、new shader files=0、warm gate PASS；20 s gameplay 窗口）：
+- relay 处子 mask：每帧 218–279 个 pieces 被问，**3.0–4.0 bits/piece**，**0 个整 piece 回退**（说明初始 store 覆盖到位、mask 有意义）
+- CARD 行 fetch：**2.4–3.0 MB/帧**（基线开关关时 6.9–8.7 MB/帧）→ **约 −58%…−65%**，与 M0 预测（4 KiB 粒度 2.5–2.6 MB）一致
+- copy-queue 等待：1.67–2.38 ms/帧（基线 2.3–3.1 ms），fetches 7–12 次/帧基本不变
+- 卡内拷贝 2476 份 / 1046 MB（与基线同量级）
 
-**结论**：M0 支持 task-98 的方向且比预期更好（4KiB −64%、1KiB −79%）。hash 存储成本：4KiB +4.5MB（256B/piece）、1KiB +17MB、256B 需要 >70MB（128-bit）——**决定先做 P1 = 4KiB 子 hash**（hash 内存 +4.5MB 可接受，fetch 降到 ~2.6MB，预计 net −0.5…−1.5 ms/帧 + DMA/PCIe 缓解）；1KiB/256B 留作后续（若带宽收益值得 +17MB/更大 hash 存储）。
+**正确性状态**：正确性未完全验证（没有做游戏 A/B，也没有视觉/长时间一致性验证），默认 off；已记录的**前置不变量**：子 hash 必须在首次 compare 前初始化（sync list 的整拷贝 mode 0 store 承担这个职责；`VICTORY_SUBHASH_BISECT=nosync` 会跳过初始化、mask 可能无意义，只能用于诊断，不能当正确配置）。B19 之后 `cargo test -p victory-gpu --lib` = **1026 passed / 0 failed / 62 ignored**。
 
-**下一步（P1 实现要点，来自 task-98）**：compare shader 改为每 64KiB piece 存 16×128-bit 子 hash（按 title 4KiB 页对齐切分），differs 第二 dword 存 16-bit mask；bit0 保留“整体有无变化”兼容现有消费者；fetch 按 mask 只取变化的 4KiB 子块；merge key 变子范围；空/失败路径保持整 piece fallback（`VICTORY_FETCH_CHECK`）；开关 `VICTORY_CARD_SUBHASH_KB=4` 默认 off，关闭即回旧布局（无数据迁移）。测试：WARP compare 两个测试扩展（逐页 mask、mode 0/1/2、skew、页边界）、CPU mirror、host filter/merge/land 测试；验证用同一 probe 协议读 CARD 行 fetched MB（目标 2.5–3.1MB）与 land PAGES/NEW_PAGES，`victory replay --skip-hash-passes` 确认 compare cost 不升。
+**诊断开关**：`VICTORY_SUBHASH_BISECT=none|nosync|nocheck|nofetch|noalloc|nopipe`（默认不设），保留用于将来定位；子 mask 统计行走 CARD 行之后（仅开关时打印）。
+
+**下一步**：同一协议做 3–6 对 on/off A/B（warm cache、per-arm gate），用 counter（fetch MB、wait ms、land pages、copy-back 不变）而不是 fps 下结论；检查 GPU compare 成本（子 compare 对每个 declared piece 再哈希一遍，可能明显增加 GPU 时间，需 `victory replay --skip-hash-passes` 或 CARD 行对比确认）；确认无渲染异常/device removal 后再决定 retain/revise/revert。
