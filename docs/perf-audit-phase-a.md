@@ -331,27 +331,27 @@ task-94 用同一个 release 二进制（02C71620）重新翻译并对照 2026-1
 **已排除/不重复**：先取 hash（已是设计）、twin 字节（399MB，run 75 已移除）、fetch 去重（实测 0.0MB）、更大/batch fetch（已是每 landing 一个 list、~0.7–0.8MB/fetch）、默认 RELAY_COPY=1（launcher 已默认）。
 
 **下一步（按任务建议排序）**：
-## A.23 P1 原型落地：4 KiB 子 hash（默认 off）——fetch 从 ~7 MB 降到 2.4–3.0 MB/帧，并修掉两个 device-removal bug
+## A.24 P1 两遍式原型 A/B 结果：fetch −62% 达成，但 check 列表 GPU 时间 +1.4–2.1 ms/帧 → 决定改单遍合并
 
-**实现**（全部在 `VICTORY_CARD_SUBHASH_KB=4` 开关后，默认 off；关闭即完全走旧路径）：
-- `CARD_COMPARE_SUB`（host.rs）：每个 64 KiB piece 按 **title 4 KiB 页**再哈希 16 个子块（4 线程/页，各 1 KiB，16B 对齐交织遍历），每 piece 写一个 16-bit mask 到 `differs` 第二半区（`SUB_MASKS = 1<<19` 字节起）；mode 0 存、1 比、2 比+存，与 coarse 语义一致。
-- before buffer：`card_hash_bytes` 在 coarse 16B/piece 之后追加 256B/piece 的子 hash 区（`card_hash_coarse_bytes` 给出 `sub_base`），accounting 一并包含。
-- 录制：sync list（before buffer 创建后的整拷贝初始 store，mode 0）与 check list（按 range mode 1/2）都在粗 compare 之后追加子 compare dispatch；新增 `CardShared::sub`（root+PSO，仅开关时创建）。
-- relay fetch：读到 coarse flag 的 piece 后按 mask 把它拆成 4 KiB 子范围（与 `card_piece` 的 buffer 偏移/`skew` 对齐），只 fetch 有变化的子块；mask 为 0/未比较/超出半区容量时回退整 piece；merge/dedupe/Had/leave 的 key 改为子范围。
-- WARP 测试：`warp_card_compare_sub_flags_the_pages_that_changed`（mode 0/1/2、页位、skew 映射；软件适配器）。
+**A/B 块（exe `EE7D358B…`，6 臂交替 off/on，20 s gameplay，warm cache + per-arm gate）**：
+- 有效臂：off1、on1（完整一对）；off2 PASS；on3 PASS；**on2 无效**（new_shader_cache_files_1 + failure_class = device removal）；**off3 无效**（new shader file）。
+- 重窗口（sent ≥ 5 MB 的 CARD 行，中位）：
+  | 臂 | fetch MB/帧 | wait ms/帧 | mask bits/piece |
+  |---|---|---|---|
+  | off1 | 8.90 | 3.23 | — |
+  | off2 | 8.90 | 3.12 | — |
+  | on1 | **3.00** | 2.51 | 3.32 |
+  | on3 | **3.20** | 2.33 | 3.52 |
+  → **fetch −62%…−66%**，relay copy-queue 等待小幅下降（~−0.5…−0.7 ms）。这与 M0 预测和 B19 首臂一致。
+- **新发现（关键负面证据）**：card meter 的重窗口行（title GPU ≥ 15 ms）中位：
+  - off1：title 45.5 ms，sync 0.3 ms，**check 1.0 ms**
+  - off2：title 40.0 ms，sync 0.3 ms，**check 1.0 ms**
+  - on1：title 43.0 ms，sync 0.3 ms，**check 2.4 ms**
+  - on3：title 41.5 ms，sync 0.4 ms，**check 3.1 ms**
+  → 子 compare 是**独立第二遍全量哈希**，把 check 列表 GPU 时间从 ~1.0 抬到 2.4–3.1 ms/帧（**+1.4…+2.1 ms/帧**）；而 fetch 减少 5.9 MB/帧按 ~14 GB/s 只值 ~0.4 ms DMA。**当前两遍版净 GPU 时间是退步的**。
+- 帧时间不可比：off 臂中位 266–348 ms、on 臂 207–550 ms，且只有一对完整有效臂，远低于 MDE，**不能声称 fps 收益**。
 
-**bring-up 中发现并修掉的两个真实 bug**：
-1. **misaligned `ByteAddressBuffer.Load4`**：第一版子 hash 遍历的 4 线程分段步长不是 16 的倍数，GPU 上非法访问 → 0x887A0006 device removal（B9/B10 两臂复现）。改为 16B 对齐的交织遍历（每线程走 16B、步长 64），WARP 测试保持通过。
-2. **sync list 里的 PSO/root signature 缓存失效**：sync list 是 `for (shadow, ranges) in &dirty` 循环处理多个拷贝，`bound_batch` 缓存跨迭代；子 compare 切换了 root/PSO 后，下一次迭代的 coarse compare 以为还绑着粗 pipeline，用错误状态 dispatch → 数秒后 device removal。**只跑 sync pass 的 bisect 臂 2/2 稳定复现**；修复是在子 compare 之后 `bound_batch = None` 强制重绑（仅开关时）。修后完整开关臂 B19 有效通过。
-
-**首个有效臂结果**（exe `BF68873E…`；world reached、failure_lines=0、new shader files=0、warm gate PASS；20 s gameplay 窗口）：
-- relay 处子 mask：每帧 218–279 个 pieces 被问，**3.0–4.0 bits/piece**，**0 个整 piece 回退**（说明初始 store 覆盖到位、mask 有意义）
-- CARD 行 fetch：**2.4–3.0 MB/帧**（基线开关关时 6.9–8.7 MB/帧）→ **约 −58%…−65%**，与 M0 预测（4 KiB 粒度 2.5–2.6 MB）一致
-- copy-queue 等待：1.67–2.38 ms/帧（基线 2.3–3.1 ms），fetches 7–12 次/帧基本不变
-- 卡内拷贝 2476 份 / 1046 MB（与基线同量级）
-
-**正确性状态**：正确性未完全验证（没有做游戏 A/B，也没有视觉/长时间一致性验证），默认 off；已记录的**前置不变量**：子 hash 必须在首次 compare 前初始化（sync list 的整拷贝 mode 0 store 承担这个职责；`VICTORY_SUBHASH_BISECT=nosync` 会跳过初始化、mask 可能无意义，只能用于诊断，不能当正确配置）。B19 之后 `cargo test -p victory-gpu --lib` = **1026 passed / 0 failed / 62 ignored**。
-
-**诊断开关**：`VICTORY_SUBHASH_BISECT=none|nosync|nocheck|nofetch|noalloc|nopipe`（默认不设），保留用于将来定位；子 mask 统计行走 CARD 行之后（仅开关时打印）。
-
-**下一步**：同一协议做 3–6 对 on/off A/B（warm cache、per-arm gate），用 counter（fetch MB、wait ms、land pages、copy-back 不变）而不是 fps 下结论；检查 GPU compare 成本（子 compare 对每个 declared piece 再哈希一遍，可能明显增加 GPU 时间，需 `victory replay --skip-hash-passes` 或 CARD 行对比确认）；确认无渲染异常/device removal 后再决定 retain/revise/revert。
+**结论与决定**：机制（4 KiB mask 正确、fetch −62%）已实验验证；但两遍式实现把 compare 的 GPU 成本翻倍，**REVISE**：
+1. 保持开关默认 off，当前两遍版不作为收益候选；作为“带宽/PCIe 优化 + 已验证机制”的记录保留（若将来 GPU 侧不是瓶颈，它仍有价值）。
+2. **下一步实现单遍合并 compare**（task-98 原方向）：一遍哈希页面同时产出 16 个页 hash 与整 piece hash（由页 hash 归并），同时写 coarse flag dword0 和第二半区 mask，避免重复哈希；预计 check ≈1.0–1.3 ms（只比现状多 ~0.2 ms mask 开销），与 fetch −0.4 ms DMA 大致抵消，且省 PCIe/DMA 带宽。需要：改 CARD_COMPARE/_BATCH 或新增 combined shader、保留 mode 0/1/2 语义、更新 WARP 测试（页 hash 归并后的 coarse hash 语义）、torn/folded 字段的兼容性审查。
+3. 稳定性：on 臂出现过 1 次 device removal（on2，同时有新 shader file，不能归因）；单遍版实现后需要连续多次有效跑确认。
