@@ -275,3 +275,17 @@ task-94 用同一个 release 二进制（02C71620）重新翻译并对照 2026-1
 - 保持 `VICTORY_AHEAD_SCOPED` 默认 off；**不进默认、不作为性能收益**；分类：**机制局部验证 / CPU 与帧收益未验证**。
 - 下一步（按成本排序）：(1) 给别名守卫加原子计数（每次 title_write 的 `shown_elsewhere_in` 调用/耗时）确认它是否吃掉收益；(2) 用更便宜的 gate：全局 `pages_twice==0` 时直接走 scoped（一次检查），否则全清；或把别名检查降到每提交一次而非每写一次；(3) 若仍无净收益，回退此原型，转 Phase B 备选 **declarations 线性扫描→二分**（更小但更安全，已有测试基础）。
 - 之前 pair 2/3/6 的无效原因（新 shader 文件、设备移除）属于已知环境类，与开关无关；on 臂全绿说明开关本身不引发崩溃。
+## A.18 别名守卫成本实测：假设被否定（0.05 ms/帧），scoped 收益上限本来就很低
+
+**探针**：新 exe `3905AA30…`，一个 on 臂（20s gameplay，20–30s 窗口），读新加的 `scoped refresh invalidation per frame` 行。结果：
+- **每帧只问 56–73 次** title 写（不是 1.3 万：`title_written_at` 只在记录 `Step::Copy` 时调用，一次/page 范围，不是每 step）；
+- **0 次 cheap、全部 alias walk**（`any_page_shown_twice()` 为真，标题确实有别名页），但**总耗时只有 0.04–0.07 ms/帧**；
+- **56–73 次全部走 scoped，0 次因别名回退**（被写的范围本身不在别名页上）。
+
+**结论（EXPERIMENTALLY-VERIFIED）**：A.17 的“别名守卫成本抵消收益”假设**不成立**——守卫几乎免费。A/B 里没有 CPU/帧收益的真实原因更可能是：
+1. 被省掉的 refresh 请求/扫描本来就便宜（cpu-path 审计的 ceiling 估计只有 ~1.5–3 ms，且 92–93% 的 range 是“known to copy nothing”的廉价 sift）；实测 refresh 时间只从 ~12.6 降到 ~11.0 ms（噪声内），提交总时间不变。
+2. 帧层面被 draw 数漂移和 MDE 掩盖（A.17 已记录）。
+
+**最终决定（Phase B 候选 1）：REVISE → 归档为“机制局部验证、收益低于可测门槛”，保持默认 off，不默认开、不计入性能收益。** 不再继续投入 scoped 方向；下一步转向 Phase B 备选（declarations 线性扫描→二分，或先做 Phase C 的 per-pipeline GPU 热度确认）以及 Phase D 的 memory/copy 机会（descriptor heap sync 过度读取、bindless heap pass span、copy-back/landing）。
+
+**方法论收获**：本次完整走通了“实现→独立审查→修缺陷→重测→机制计数→否定假设→归档”的流程；这条流程和计数器（SCOPED_GATE、ANY_TWICE、scoped 行）都留在代码里作为后续测量基础设施。

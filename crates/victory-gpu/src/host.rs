@@ -4785,9 +4785,14 @@ impl Deferred {
         //
         // `gpu_written` is still cleared whole: declarations are cheap and the reason the old
         // path cleared it on every write is not documented (task-97 F4).
-        if !scoped || title_write_aliased(at, len) {
+        if !scoped {
             return self.title_written();
         }
+        if title_write_aliased(at, len) {
+            SCOPED_GATE[5].fetch_add(1, Ordering::Relaxed);
+            return self.title_written();
+        }
+        SCOPED_GATE[4].fetch_add(1, Ordering::Relaxed);
         self.refreshed
             .retain(|&(_, a, n)| !title_write_touches(at, len, a, a.saturating_add(n)));
         self.filled
@@ -13236,9 +13241,19 @@ fn drop_ahead_outside(ahead: &mut ByCopy<(usize, usize)>, at: usize, len: usize)
 /// [`crate::watch::MANY_VIEWS`] views): a write there can change bytes outside its own range,
 /// so the scoped invalidation falls back to the full clear.
 fn title_write_aliased(at: usize, len: usize) -> bool {
-    let end = at.saturating_add(len);
-    !crate::inplace::shown_elsewhere_in([(at, end)]).is_empty()
-        || crate::inplace::shown_in_too_many_views_in([(at, end)])
+    let started = std::time::Instant::now();
+    let aliased = if crate::inplace::any_page_shown_twice() {
+        SCOPED_GATE[3].fetch_add(1, Ordering::Relaxed);
+        let end = at.saturating_add(len);
+        !crate::inplace::shown_elsewhere_in([(at, end)]).is_empty()
+            || crate::inplace::shown_in_too_many_views_in([(at, end)])
+    } else {
+        SCOPED_GATE[2].fetch_add(1, Ordering::Relaxed);
+        false
+    };
+    SCOPED_GATE[0].fetch_add(1, Ordering::Relaxed);
+    SCOPED_GATE[1].fetch_add(started.elapsed().as_nanos() as u64, Ordering::Relaxed);
+    aliased
 }
 
 /// A hash for addresses of ours: the bits that tell them apart, spread. The
@@ -13288,6 +13303,11 @@ static AMONG: [std::sync::atomic::AtomicU64; 4] = [const { std::sync::atomic::At
 /// reads a submission, for the frame line's split of the submitting thread
 /// ([`submit_split_line`]).
 static SPLIT: [std::sync::atomic::AtomicU64; 16] = [const { std::sync::atomic::AtomicU64::new(0) }; 16];
+
+/// Scoped refresh invalidation work since the last split line (`VICTORY_AHEAD_SCOPED`): title
+/// writes asked [0], their ns [1], of those the cheap no-alias answer [2] and the alias walk [3],
+/// scoped invalidations taken [4] and full clears fallen back to because of aliases [5].
+static SCOPED_GATE: [std::sync::atomic::AtomicU64; 6] = [const { std::sync::atomic::AtomicU64::new(0) }; 6];
 
 /// [`SPLIT`]'s parts of a published submission done by the thread that sends
 /// it ([`Host::send_published`]), apart from the submitting thread's: what
@@ -13472,6 +13492,20 @@ fn submit_split_line(frames: f64) {
             per(dirty),
             per(decl),
             per(twin),
+        );
+    }
+    if ahead_scoped() {
+        let [asked, ns, cheap, walk, taken, fallback] =
+            [0, 1, 2, 3, 4, 5].map(|i| SCOPED_GATE[i].swap(0, Ordering::Relaxed));
+        let per = |n: u64| n as f64 / frames;
+        tracing::info!(
+            "scoped refresh invalidation per frame (VICTORY_AHEAD_SCOPED): {:.0} title writes asked ({:.0} cheap, {:.0} alias walks), {:.2} ms; {:.0} scoped, {:.0} fell back to the full clear",
+            per(asked),
+            per(cheap),
+            per(walk),
+            ns as f64 / 1e6 / frames,
+            per(taken),
+            per(fallback),
         );
     }
     if std::env::var_os("VICTORY_FLUSH_STAT").is_some_and(|v| v == "1") {
@@ -14183,9 +14217,14 @@ impl Batch {
     /// [`Batch::title_written_at`] with the switch passed in (tests take the scoped path
     /// without the process-wide switch).
     fn title_written_at_scoped(&mut self, at: usize, len: usize, scoped: bool) {
-        if !scoped || title_write_aliased(at, len) {
+        if !scoped {
             return self.title_written();
         }
+        if title_write_aliased(at, len) {
+            SCOPED_GATE[5].fetch_add(1, Ordering::Relaxed);
+            return self.title_written();
+        }
+        SCOPED_GATE[4].fetch_add(1, Ordering::Relaxed);
         self.flush();
         drop_ahead_outside(&mut self.ahead, at, len);
         self.textures.clear();

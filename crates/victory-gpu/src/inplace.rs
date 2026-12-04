@@ -1417,6 +1417,16 @@ static VIEWS: std::sync::RwLock<Views> = std::sync::RwLock::new(Views {
     whole: Vec::new(),
 });
 
+/// Whether any physical page is shown at more than one address at all, the cheap question the
+/// scoped refresh invalidation asks before walking the view table. Kept up to date where
+/// [`Views::pages_twice`] changes.
+static ANY_TWICE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Whether any page is shown twice anywhere (a lock-free read of [`ANY_TWICE`]).
+pub(crate) fn any_page_shown_twice() -> bool {
+    ANY_TWICE.load(std::sync::atomic::Ordering::Relaxed)
+}
+
 fn views() -> std::sync::RwLockReadGuard<'static, Views> {
     VIEWS.read().unwrap_or_else(|e| e.into_inner())
 }
@@ -1487,6 +1497,7 @@ pub fn title_memory_view(at: usize, len: usize, section: usize, offset: u64) {
             shown.push(at + k * K64);
             let twice = shown.len() == 2;
             v.pages_twice += usize::from(twice);
+        ANY_TWICE.store(v.pages_twice != 0, std::sync::atomic::Ordering::Relaxed);
         }
     }
     // This view is writable from now on: a guard over the same bytes at
@@ -1524,6 +1535,7 @@ pub(crate) fn views_gone(at: usize, len: usize) {
                     v.pages.remove(&key);
                 }
                 v.pages_twice = v.pages_twice.saturating_sub(usize::from(before >= 2 && after < 2));
+        ANY_TWICE.store(v.pages_twice != 0, std::sync::atomic::Ordering::Relaxed);
             }
         }
     }
